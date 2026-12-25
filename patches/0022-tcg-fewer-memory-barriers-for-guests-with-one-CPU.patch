@@ -1,0 +1,163 @@
+From cb19c7694da7f94d62d1426299b56790ad9a13c8 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:15:36 +0000
+Subject: [PATCH 22/34] tcg: fewer memory barriers for guests with one CPU
+
+Every x86 load and store had one. Programs outside ring 0 now have none,
+as they share nothing with device threads by way of RAM alone; the system
+and its drivers have one for the loads of a block and one for each store
+that isn't on the stack.
+---
+ include/tcg/tcg.h           |  4 ++++
+ target/i386/tcg/emit.c.inc  |  1 +
+ target/i386/tcg/translate.c |  4 ++++
+ tcg/arm/tcg-target.c.inc    |  5 ++++-
+ tcg/tcg-op-ldst.c           | 29 +++++++++++++++++++++++++++++
+ tcg/tcg.c                   |  3 +++
+ 6 files changed, 45 insertions(+), 1 deletion(-)
+
+diff --git a/include/tcg/tcg.h b/include/tcg/tcg.h
+index 19b70e5..1bc3a28 100644
+--- a/include/tcg/tcg.h
++++ b/include/tcg/tcg.h
+@@ -366,6 +366,10 @@ struct TCGContext {
+     int nb_ops;
+     TCGType addr_type;            /* TCG_TYPE_I32 or TCG_TYPE_I64 */
+     TCGBar guest_mo;
++    /* For blocks of a machine with one CPU: see tcg_gen_req_mo. */
++    bool mo_user;           /* not the system's own code */
++    bool mo_private;        /* the next access is to memory of the CPU's own */
++    bool mo_loads_ordered;  /* against those of earlier blocks */
+ 
+     TCGRegSet reserved_regs;
+     intptr_t current_frame_offset;
+diff --git a/target/i386/tcg/emit.c.inc b/target/i386/tcg/emit.c.inc
+index 7b2db98..7d11c23 100644
+--- a/target/i386/tcg/emit.c.inc
++++ b/target/i386/tcg/emit.c.inc
+@@ -85,6 +85,7 @@ static void gen_lea_modrm(DisasContext *s, X86DecodedInsn *decode)
+     }
+ 
+     gen_lea_v_seg(s, ea, mem->def_seg, s->override);
++    tcg_ctx->mo_private = mem->base == R_ESP && s->override < 0;
+ }
+ 
+ static inline int mmx_offset(MemOp ot)
+diff --git a/target/i386/tcg/translate.c b/target/i386/tcg/translate.c
+index 6fce3e5..7989859 100644
+--- a/target/i386/tcg/translate.c
++++ b/target/i386/tcg/translate.c
+@@ -644,6 +644,7 @@ static TCGv eip_cur_tl(DisasContext *s)
+ static void gen_lea_v_seg_dest(DisasContext *s, MemOp aflag, TCGv dest, TCGv a0,
+                                int def_seg, int ovr_seg)
+ {
++    tcg_ctx->mo_private = false;
+     switch (aflag) {
+ #ifdef TARGET_X86_64
+     case MO_64:
+@@ -2142,6 +2143,7 @@ static void gen_lea_ss_ofs(DisasContext *s, TCGv dest, TCGv src, target_ulong of
+         src = dest;
+     }
+     gen_lea_v_seg_dest(s, mo_stacksize(s), dest, src, R_SS, -1);
++    tcg_ctx->mo_private = true;
+ }
+ 
+ /* Generate a push. It depends on ss32, addseg and dflag.  */
+@@ -2552,6 +2554,7 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
+ 
+         tcg_gen_mov_tl(last_addr, ea);
+         gen_lea_v_seg(s, ea, decode->mem.def_seg, s->override);
++        tcg_ctx->mo_private = decode->mem.base == R_ESP && s->override < 0;
+ 
+ #ifdef X87_FAST
+         if (s->x87 & X87M_FAST) {
+@@ -3910,6 +3913,7 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
+ #ifndef CONFIG_USER_ONLY
+     dc->cpl = cpl;
+     dc->iopl = iopl;
++    tcg_ctx->mo_user = cpl == 3;
+ #endif
+ 
+     /* We make some simplifying assumptions; validate they're correct. */
+diff --git a/tcg/arm/tcg-target.c.inc b/tcg/arm/tcg-target.c.inc
+index 87a89e3..87ded53 100644
+--- a/tcg/arm/tcg-target.c.inc
++++ b/tcg/arm/tcg-target.c.inc
+@@ -182,6 +182,7 @@ typedef enum {
+     INSN_STRD_REG  = 0x000000f0,
+ 
+     INSN_DMB_ISH   = 0xf57ff05b,
++    INSN_DMB_ISHLD = 0xf57ff059,
+     INSN_DMB_MCR   = 0xee070fba,
+ 
+     INSN_MSRI_CPSR = 0x0360f000,
+@@ -1159,7 +1160,9 @@ static void tcg_out_br(TCGContext *s, TCGLabel *l)
+ static void tcg_out_mb(TCGContext *s, unsigned a0)
+ {
+     if (use_armv7_instructions) {
+-        tcg_out32(s, INSN_DMB_ISH);
++        /* ARMv8 has one for loads; to ARMv7 it means a full one. */
++        tcg_out32(s, a0 & (TCG_MO_ST_LD | TCG_MO_ST_ST) ? INSN_DMB_ISH
++                                                        : INSN_DMB_ISHLD);
+     } else {
+         tcg_out32(s, INSN_DMB_MCR);
+     }
+diff --git a/tcg/tcg-op-ldst.c b/tcg/tcg-op-ldst.c
+index 7716c3a..8d2bba5 100644
+--- a/tcg/tcg-op-ldst.c
++++ b/tcg/tcg-op-ldst.c
+@@ -126,8 +126,37 @@ static void gen_st_i64(TCGv_i64 v, TCGTemp *addr, MemOpIdx oi)
+     }
+ }
+ 
++/*
++ * With one CPU, only devices' threads can see its accesses out of order.
++ * A program outside the system's own mode shares nothing with those by way
++ * of RAM alone (mo_user). For the system and its drivers, there is a flag
++ * that says whose turn it is.
++ *
++ * Having read the flag, a driver branches on it before it looks at the rest,
++ * and a branch ends the block. So a load need only be kept behind those of
++ * earlier blocks, which takes one barrier in a block.
++ *
++ * To hand something over it stores the flag last, so every store has to
++ * stay behind all that went before. The exception is the CPU's stack, where
++ * devices have no business (mo_private).
++ *
++ * Asking a device by a port or a register takes QEMU's big lock, which is
++ * a barrier too.
++ */
+ static void tcg_gen_req_mo(TCGBar type)
+ {
++#ifndef CONFIG_USER_ONLY
++    if (!(tcg_ctx->gen_tb->cflags & CF_PARALLEL)) {
++        if (tcg_ctx->mo_user || tcg_ctx->mo_private) {
++            return;
++        }
++        if (!(type & (TCG_MO_LD_ST | TCG_MO_ST_ST))
++            && tcg_ctx->mo_loads_ordered) {
++            return;
++        }
++        tcg_ctx->mo_loads_ordered = true;
++    }
++#endif
+     type &= tcg_ctx->guest_mo;
+     type &= ~TCG_TARGET_DEFAULT_MO;
+     if (type) {
+diff --git a/tcg/tcg.c b/tcg/tcg.c
+index ef5c23a..5267bee 100644
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -1994,6 +1994,9 @@ void tcg_func_start(TCGContext *s)
+         }
+     }
+ 
++    s->mo_user = false;
++    s->mo_private = false;
++    s->mo_loads_ordered = false;
+ 
+     s->nb_ops = 0;
+     s->nb_labels = 0;
+-- 
+2.43.0
+

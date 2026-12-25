@@ -1,0 +1,465 @@
+From 0dff4256305299931dad4a939168a88bd9347b11 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 13:08:02 +0000
+Subject: [PATCH 28/34] i386, tcg/arm: fewer translations of the same code,
+ closer together
+
+- A paging kernel's code no longer depends on the x87's state and CR0.TS:
+  its x87 instructions get blocks of their own. The same code had been
+  translated up to 30 times over, until the buffer was full.
+- IRET drops RF when no breakpoint is set.
+- tcg/arm: TranslationBlocks go at the top of the buffer, away from code.
+---
+ accel/tcg/cpu-exec.c             | 13 +++++++++++
+ accel/tcg/internal-common.h      |  1 +
+ accel/tcg/translate-all.c        |  2 ++
+ target/i386/cpu.h                | 21 ++++++++++++++++++
+ target/i386/helper.h             |  3 +++
+ target/i386/tcg/decode-new.c.inc |  1 +
+ target/i386/tcg/emit.c.inc       |  4 ++++
+ target/i386/tcg/seg_helper.c     |  8 +++++++
+ target/i386/tcg/tb-lookup.c      | 37 +++++++++++++++++++++++++++-----
+ target/i386/tcg/tcg-cpu.c        |  5 ++++-
+ target/i386/tcg/translate.c      | 36 +++++++++++++++++++++++++++++--
+ tcg/arm/tcg-target.c.inc         | 28 ++++++------------------
+ tcg/arm/tcg-target.h             |  2 ++
+ tcg/tcg.c                        | 19 ++++++++++++++++
+ 14 files changed, 150 insertions(+), 30 deletions(-)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 0004c61..7ac9128 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -263,6 +263,19 @@ hit:
+     return tb;
+ }
+ 
++/* For a helper that knows better than get_tb_cpu_state() what it wants. */
++TranslationBlock *tb_find_or_gen(CPUState *cpu, TCGTBCPUState s)
++{
++    TranslationBlock *tb = tb_lookup(cpu, s);
++
++    if (!tb) {
++        mmap_lock();
++        tb = tb_gen_code(cpu, s);
++        mmap_unlock();
++    }
++    return tb;
++}
++
+ static void log_cpu_exec(vaddr pc, CPUState *cpu,
+                          const TranslationBlock *tb)
+ {
+diff --git a/accel/tcg/internal-common.h b/accel/tcg/internal-common.h
+index 2ee92e7..a617bcf 100644
+--- a/accel/tcg/internal-common.h
++++ b/accel/tcg/internal-common.h
+@@ -48,6 +48,7 @@ static inline bool cpu_plugin_mem_cbs_enabled(const CPUState *cpu)
+ }
+ 
+ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s);
++TranslationBlock *tb_find_or_gen(CPUState *cpu, TCGTBCPUState s);
+ void page_init(void);
+ void tb_htable_init(void);
+ void tb_reset_jump(TranslationBlock *tb, int n);
+diff --git a/accel/tcg/translate-all.c b/accel/tcg/translate-all.c
+index 21857fd..dab4bd5 100644
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -546,7 +546,9 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
+     if (unlikely(existing_tb != tb)) {
+         uintptr_t orig_aligned = (uintptr_t)gen_code_buf;
+ 
++#ifndef TCG_TARGET_TB_APART
+         orig_aligned -= ROUND_UP(sizeof(*tb), qemu_icache_linesize);
++#endif
+         qatomic_set(&tcg_ctx->code_gen_ptr, (void *)orig_aligned);
+         tcg_tb_remove(tb);
+         return existing_tb;
+diff --git a/target/i386/cpu.h b/target/i386/cpu.h
+index fe21fa5..4565e4d 100644
+--- a/target/i386/cpu.h
++++ b/target/i386/cpu.h
+@@ -1864,6 +1864,14 @@ typedef struct X87Fast {
+ #define X87M_ROUND_MASK (3 << 2)
+ /* or: will be fast once the inexact flag is up */
+ #define X87M_SOON       16
++/*
++ * In a TB's flags only. A kernel's code has little to do with the x87, and
++ * shouldn't be translated anew for each state of it: with X87M_ELSEWHERE the
++ * flags leave out that state and HF_TS, and an x87 instruction goes to a
++ * block of its own, with X87M_ONE, which has them. See gen_fp_gate().
++ */
++#define X87M_ELSEWHERE  32
++#define X87M_ONE        64
+ #define X87M_TOP_SHIFT  8       /* in a TB's flags only */
+ #endif
+ 
+@@ -2825,6 +2833,19 @@ void update_fp_status(CPUX86State *env);
+ #ifdef X87_FAST
+ void x87_settle(CPUX86State *env);
+ void x87_update_mode(CPUX86State *env);
++
++/*
++ * X87M_ELSEWHERE is for kernels. DOS programs and extenders at ring 0 do
++ * without paging, and may well do sums.
++ */
++static inline bool x87_elsewhere(const CPUX86State *env, uint32_t flags)
++{
++#ifdef TEST_X87_ELSEWHERE
++    return !(flags & HF_CPL_MASK);
++#else
++    return !(flags & HF_CPL_MASK) && (env->cr[0] & CR0_PG_MASK);
++#endif
++}
+ void x87_fast_init(void);
+ #else
+ static inline void x87_settle(CPUX86State *env)
+diff --git a/target/i386/helper.h b/target/i386/helper.h
+index 5a56336..a22b3ea 100644
+--- a/target/i386/helper.h
++++ b/target/i386/helper.h
+@@ -1,4 +1,7 @@
+ DEF_HELPER_FLAGS_1(x86_lookup_tb_ptr, TCG_CALL_NO_WG_SE, cptr, env)
++#ifdef X87_FAST
++DEF_HELPER_FLAGS_1(x86_lookup_fp, TCG_CALL_NO_WG, cptr, env)
++#endif
+ DEF_HELPER_2(x86_check_jump, void, env, ptr)
+ 
+ DEF_HELPER_FLAGS_4(cc_compute_all, TCG_CALL_NO_RWG_SE, tl, tl, tl, tl, int)
+diff --git a/target/i386/tcg/decode-new.c.inc b/target/i386/tcg/decode-new.c.inc
+index c9e9d5e..ac34f6e 100644
+--- a/target/i386/tcg/decode-new.c.inc
++++ b/target/i386/tcg/decode-new.c.inc
+@@ -2488,6 +2488,7 @@ static bool validate_vex(DisasContext *s, X86DecodedInsn *decode)
+         goto illegal;
+     }
+ 
++    gen_fp_gate(s);
+     if (s->flags & HF_TS_MASK) {
+         goto nm_exception;
+     }
+diff --git a/target/i386/tcg/emit.c.inc b/target/i386/tcg/emit.c.inc
+index 3f5260d..c673f94 100644
+--- a/target/i386/tcg/emit.c.inc
++++ b/target/i386/tcg/emit.c.inc
+@@ -511,6 +511,7 @@ static void gen_3dnow(DisasContext *s, X86DecodedInsn *decode)
+         gen_illegal_opcode(s);
+         return;
+     }
++    gen_fp_gate(s);
+     if (s->flags & HF_TS_MASK) {
+         gen_NM_exception(s);
+         return;
+@@ -2026,6 +2027,7 @@ static void gen_EXTRQ_r(DisasContext *s, X86DecodedInsn *decode)
+ 
+ static void gen_FXRSTOR(DisasContext *s, X86DecodedInsn *decode)
+ {
++    gen_fp_gate(s);
+     if ((s->flags & HF_EM_MASK) || (s->flags & HF_TS_MASK)) {
+         gen_NM_exception(s);
+     } else {
+@@ -2038,6 +2040,7 @@ static void gen_FXRSTOR(DisasContext *s, X86DecodedInsn *decode)
+ 
+ static void gen_FXSAVE(DisasContext *s, X86DecodedInsn *decode)
+ {
++    gen_fp_gate(s);
+     if ((s->flags & HF_EM_MASK) || (s->flags & HF_TS_MASK)) {
+         gen_NM_exception(s);
+     } else {
+@@ -4699,6 +4702,7 @@ static void gen_VZEROUPPER(DisasContext *s, X86DecodedInsn *decode)
+ 
+ static void gen_WAIT(DisasContext *s, X86DecodedInsn *decode)
+ {
++    gen_fp_gate(s);
+     if ((s->flags & (HF_MP_MASK | HF_TS_MASK)) == (HF_MP_MASK | HF_TS_MASK)) {
+         gen_NM_exception(s);
+     } else {
+diff --git a/target/i386/tcg/seg_helper.c b/target/i386/tcg/seg_helper.c
+index 227336c..513f943 100644
+--- a/target/i386/tcg/seg_helper.c
++++ b/target/i386/tcg/seg_helper.c
+@@ -2220,6 +2220,14 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
+             eflags_mask &= 0xffff;
+         }
+         cpu_load_eflags(env, new_eflags, eflags_mask);
++        /*
++         * RF hides code breakpoints from one instruction, which a fault
++         * there would save as set anyway. With none, it's better dropped:
++         * code has to be translated again for it.
++         */
++        if (!(env->dr[7] & 0xff)) {
++            env->eflags &= ~RF_MASK;
++        }
+     }
+     return;
+ 
+diff --git a/target/i386/tcg/tb-lookup.c b/target/i386/tcg/tb-lookup.c
+index e60f4a2..bf1f86c 100644
+--- a/target/i386/tcg/tb-lookup.c
++++ b/target/i386/tcg/tb-lookup.c
+@@ -17,6 +17,7 @@
+ #include "exec/fast-jump.h"
+ #include "accel/tcg/cpu-ops.h"
+ #include "../../../accel/tcg/tb-hash.h"
++#include "../../../accel/tcg/internal-common.h"
+ #include "tcg/tcg.h"
+ 
+ extern bool one_insn_per_tb;
+@@ -33,24 +34,27 @@ const void *HELPER(x86_lookup_tb_ptr)(CPUX86State *env)
+     uint32_t hash = ((tmp >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS))
+                      & TB_JMP_PAGE_MASK) | (tmp & TB_JMP_ADDR_MASK);
+     uint32_t x87 = 0;
++    uint32_t flags;
+ 
+     tb = qatomic_read(&jc->array[hash].tb);
+     if (unlikely(!tb) || unlikely((uint32_t)jc->array[hash].pc != pc)) {
+         goto slow;
+     }
+ 
++    flags = env->hflags | (env->eflags & (IOPL_MASK | TF_MASK | RF_MASK
++                                          | VM_MASK | AC_MASK));
+ #ifdef X87_FAST
+     x87 = env->x87_fast.mode;
+-    if (x87 & X87M_FAST) {
++    if (x87_elsewhere(env, flags)) {
++        x87 = X87M_ELSEWHERE;
++        flags &= ~HF_TS_MASK;
++    } else if (x87 & X87M_FAST) {
+         x87 |= env->fpstt << X87M_TOP_SHIFT;
+     }
+ #endif
+     if (unlikely((uint32_t)tb->cs_base != cs_base
+                  || (uint32_t)(tb->cs_base >> 32) != x87
+-                 || tb->flags != (env->hflags
+-                                  | (env->eflags & (IOPL_MASK | TF_MASK
+-                                                    | RF_MASK | VM_MASK
+-                                                    | AC_MASK)))
++                 || tb->flags != flags
+                  || tb_cflags(tb) != cpu->tcg_cflags)) {
+         goto slow;
+     }
+@@ -71,6 +75,29 @@ const void *HELPER(x86_lookup_tb_ptr)(CPUX86State *env)
+     return HELPER(lookup_tb_ptr)(env);
+ }
+ 
++#ifdef X87_FAST
++/* The block for one x87 instruction in a kernel: see X87M_ELSEWHERE. */
++const void *HELPER(x86_lookup_fp)(CPUX86State *env)
++{
++    CPUState *cpu = env_cpu(env);
++    uint32_t x87 = env->x87_fast.mode | X87M_ONE;
++    TCGTBCPUState s;
++
++    if (x87 & X87M_FAST) {
++        x87 |= env->fpstt << X87M_TOP_SHIFT;
++    }
++    s = (TCGTBCPUState){
++        .pc = (uint32_t)(env->segs[R_CS].base + env->eip),
++        .flags = env->hflags | (env->eflags & (IOPL_MASK | TF_MASK | RF_MASK
++                                               | VM_MASK | AC_MASK)),
++        .cs_base = (uint32_t)env->segs[R_CS].base | (uint64_t)x87 << 32,
++        .cflags = cpu->tcg_cflags | 1,
++    };
++    cpu->neg.can_do_io = true;
++    return tb_find_or_gen(cpu, s)->tc.ptr;
++}
++#endif
++
+ /* QEMU$JumpCheck: what the generated code found against the long way. */
+ void HELPER(x86_check_jump)(CPUX86State *env, void *code)
+ {
+diff --git a/target/i386/tcg/tcg-cpu.c b/target/i386/tcg/tcg-cpu.c
+index d76be46..77937b2 100644
+--- a/target/i386/tcg/tcg-cpu.c
++++ b/target/i386/tcg/tcg-cpu.c
+@@ -69,7 +69,10 @@ static TCGTBCPUState x86_get_tb_cpu_state(CPUState *cs)
+         /* CS bases have 32 bits, which leaves room. */
+         uint32_t x87 = env->x87_fast.mode;
+ 
+-        if (x87 & X87M_FAST) {
++        if (x87_elsewhere(env, flags)) {
++            x87 = X87M_ELSEWHERE;
++            flags &= ~HF_TS_MASK;
++        } else if (x87 & X87M_FAST) {
+             x87 |= env->fpstt << X87M_TOP_SHIFT;
+         }
+         return (TCGTBCPUState){ .pc = pc, .flags = flags,
+diff --git a/target/i386/tcg/translate.c b/target/i386/tcg/translate.c
+index 2dde0e8..63acfda 100644
+--- a/target/i386/tcg/translate.c
++++ b/target/i386/tcg/translate.c
+@@ -142,6 +142,7 @@ typedef struct DisasContext {
+ 
+ #ifdef X87_FAST
+     uint32_t x87;           /* X87M_*, from the TB's flags */
++    uint32_t x87_key;       /* the ones that are only there */
+     int x87_top;            /* all from here for X87M_FAST only */
+     int x87_round;          /* or X87_ROUND_UNKNOWN */
+     bool x87_unsure;        /* x87_top is a guess */
+@@ -416,7 +417,7 @@ static void gen_lookup_and_goto_ptr(DisasContext *s, bool same)
+         if (s->x87_unsure || s->x87_round == X87_ROUND_UNKNOWN) {
+             goto slow;
+         }
+-        cs_base |= (uint64_t)s->x87 << 32;
++        cs_base |= (uint64_t)(s->x87 | s->x87_key) << 32;
+         if (s->x87 & X87M_FAST) {
+             cs_base |= (uint64_t)s->x87_top << (32 + X87M_TOP_SHIFT);
+         }
+@@ -2593,6 +2594,32 @@ static void gen_enter_mmx(DisasContext *s)
+ #endif
+ }
+ 
++/*
++ * At the start of any instruction whose code depends on HF_TS or the x87's
++ * state, when this block's flags don't have them (X87M_ELSEWHERE). The block
++ * ends before it, and at that address becomes one that only goes on to the
++ * right block for the instruction.
++ */
++static void gen_fp_gate(DisasContext *s)
++{
++#ifdef X87_FAST
++    TCGv_ptr ptr;
++
++    if (!(s->x87_key & X87M_ELSEWHERE)) {
++        return;
++    }
++    if (s->base.num_insns > 1) {
++        siglongjmp(s->jmpbuf, 2);
++    }
++    gen_update_eip_cur(s);
++    ptr = tcg_temp_new_ptr();
++    gen_helper_x86_lookup_fp(ptr, tcg_env);
++    tcg_gen_goto_ptr(ptr);
++    s->base.is_jmp = DISAS_NORETURN;
++    siglongjmp(s->jmpbuf, 3);
++#endif
++}
++
+ #include "emit.c.inc"
+ 
+ #ifdef X87_FAST
+@@ -2609,6 +2636,7 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
+     bool fast = false;
+ #endif
+ 
++    gen_fp_gate(s);
+     if (s->flags & (HF_EM_MASK | HF_TS_MASK)) {
+         /* if CR0.EM or CR0.TS are set, generate an FPU exception */
+         /* XXX: what to do if illegal op ? */
+@@ -3991,7 +4019,9 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
+ 
+     dc->cs_base = dc->base.tb->cs_base;
+ #ifdef X87_FAST
+-    dc->x87 = (dc->base.tb->cs_base >> 32) & 0xff;
++    dc->x87 = (dc->base.tb->cs_base >> 32) & 0x1f;
++    dc->x87_key = (dc->base.tb->cs_base >> 32)
++                  & (X87M_ELSEWHERE | X87M_ONE);
+     dc->x87_top = (dc->base.tb->cs_base >> (32 + X87M_TOP_SHIFT)) & 7;
+     dc->x87_round = X87M_ROUND(dc->x87);
+     dc->x87_unsure = dc->x87_live = dc->x87_ip_due = false;
+@@ -4085,6 +4115,8 @@ static void i386_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
+     case 1:
+         gen_exception_gpf(dc);
+         break;
++    case 3:
++        break;                  /* gen_fp_gate() has said all */
+     case 2:
+         /* Restore state that may affect the next instruction. */
+         dc->pc = dc->base.pc_next;
+diff --git a/tcg/arm/tcg-target.c.inc b/tcg/arm/tcg-target.c.inc
+index 101b87f..fe638f2 100644
+--- a/tcg/arm/tcg-target.c.inc
++++ b/tcg/arm/tcg-target.c.inc
+@@ -1972,31 +1972,15 @@ static void tcg_out_exit_tb(TCGContext *s, uintptr_t arg)
+ 
+ static void tcg_out_goto_tb(TCGContext *s, int which)
+ {
+-    uintptr_t i_addr;
+-    intptr_t i_disp;
+-
+     /* Direct branch will be patched by tb_target_set_jmp_target. */
+     set_jmp_insn_offset(s, which);
+     tcg_out32(s, INSN_NOP);
+ 
+-    /* When branch is out of range, fall through to indirect. */
+-    i_addr = get_jmp_target_addr(s, which);
+-    i_disp = tcg_pcrel_diff(s, (void *)i_addr) - 8;
+-    tcg_debug_assert(i_disp < 0);
+-    if (i_disp >= -0xfff) {
+-        tcg_out_ld32_12(s, COND_AL, TCG_REG_PC, TCG_REG_PC, i_disp);
+-    } else {
+-        /*
+-         * The TB is close, but outside the 12 bits addressable by
+-         * the load.  We can extend this to 20 bits with a sub of a
+-         * shifted immediate from pc.
+-         */
+-        int h = -i_disp;
+-        int l = -(h & 0xfff);
+-
+-        h = encode_imm_nofail(h + l);
+-        tcg_out_dat_imm(s, COND_AL, ARITH_SUB, TCG_REG_R0, TCG_REG_PC, h);
+-        tcg_out_ld32_12(s, COND_AL, TCG_REG_PC, TCG_REG_R0, l);
++    /* In a buffer this small, it always reaches. */
++    if (tcg_code_capacity() > (31 << 20)) {
++        /* When branch is out of range, fall through to indirect. */
++        tcg_out_movi32(s, COND_AL, TCG_REG_R0, get_jmp_target_addr(s, which));
++        tcg_out_ld32_12(s, COND_AL, TCG_REG_PC, TCG_REG_R0, 0);
+     }
+     set_jmp_reset_offset(s, which);
+ }
+@@ -2015,7 +1999,7 @@ void tb_target_set_jmp_target(const TranslationBlock *tb, int n,
+ 
+     /* Either directly branch, or fall through to indirect branch. */
+     if (offset == sextract64(offset, 0, 26)) {
+-        /* B <addr> */
++        /* B <addr>, or the next instruction */
+         insn = deposit32((COND_AL << 28) | INSN_B, 0, 24, offset >> 2);
+     } else {
+         insn = INSN_NOP;
+diff --git a/tcg/arm/tcg-target.h b/tcg/arm/tcg-target.h
+index 4f9f877..0685f2d 100644
+--- a/tcg/arm/tcg-target.h
++++ b/tcg/arm/tcg-target.h
+@@ -27,6 +27,8 @@
+ #define ARM_TCG_TARGET_H
+ 
+ #define TCG_TARGET_INSN_UNIT_SIZE 4
++/* TranslationBlocks are kept away from their code: see tcg_tb_alloc(). */
++#define TCG_TARGET_TB_APART
+ #define MAX_CODE_GEN_BUFFER_SIZE  UINT32_MAX
+ 
+ typedef enum {
+diff --git a/tcg/tcg.c b/tcg/tcg.c
+index 5267bee..6ba91d5 100644
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -1888,6 +1888,25 @@ TranslationBlock *tcg_tb_alloc(TCGContext *s)
+     TranslationBlock *tb;
+     void *next;
+ 
++#ifdef TCG_TARGET_TB_APART
++    /*
++     * From the top of the region, going down, so that the code below is not
++     * spread out by what seldom matters once a block has been linked.
++     */
++    align = QEMU_ALIGN_UP(__alignof__(TranslationBlock), 16);
++    do {
++        next = s->code_gen_highwater;
++        tb = (void *)ROUND_DOWN((uintptr_t)next + TCG_HIGHWATER - sizeof(*tb),
++                                align);
++        next = (void *)tb - TCG_HIGHWATER;
++        if (likely(next > s->code_gen_ptr)) {
++            s->code_gen_highwater = next;
++            return tb;
++        }
++    } while (!tcg_region_alloc(s));
++    return NULL;
++#endif
++
+  retry:
+     tb = (void *)ROUND_UP((uintptr_t)s->code_gen_ptr, align);
+     next = (void *)ROUND_UP((uintptr_t)(tb + 1), align);
+-- 
+2.43.0
+

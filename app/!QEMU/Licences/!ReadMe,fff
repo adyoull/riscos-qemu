@@ -1,0 +1,35 @@
+What's in !QEMU, and its licences
+=================================
+The program (qemu-i386) as a whole is under the GNU General Public License,
+version 2: the file COPYING beside !Run. In it:
+
+QEMU 10.2.0           GPL 2 and later, with parts under LGPL 2.1, BSD and MIT
+                      licences: each source file says. Fabrice Bellard and
+                      the QEMU team
+The RISC OS port      GPL 2 or later. (C) 2026 Andrew Youll
+The 3D card           GPL 2 or later, (C) 2026 Andrew Youll; its registers
+                      and software drawing are Aaron Giles's, BSD 3-clause:
+                      Voodoo
+GLib 2.80, libintl    LGPL 2.1 or later: LGPL2-1
+libslirp 4.7.0        BSD 3-clause: libslirp
+pixman 0.42.2         MIT: pixman
+PCRE2 10.42           BSD 3-clause: PCRE2
+zlib 1.3.1            the zlib licence: zlib
+libfdt                GPL 2 or later, or BSD 2-clause
+UnixLib 5.0.3.17      revised BSD, with parts under others: UnixLib
+
+Front (the Choices window) is GPL 2 or later, (C) 2026 Andrew Youll, with
+UnixLib in it.
+PThrTicker (PThreadTicker) is part of UnixLib.
+
+The files in "bios" run inside the emulated PC:
+bios-256k             SeaBIOS 1.17.0 with one correction, LGPL 3: LGPL3 and
+                      GPL3
+vgabios-...           SeaVGABIOS, from SeaBIOS: the same
+kvmvapic, linuxboot   parts of QEMU, GPL 2
+
+The source of all this, with the changes made for RISC OS, is given out
+wherever this program is: qemu-src-... beside QEMU-....zip.
+
+RISC OS's OpenGL (!MesaLibs), !SharedLibs, the sound modules and MWC are not
+in here, and have their own licences.

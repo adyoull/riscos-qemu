@@ -1,0 +1,2 @@
+# run.sh NAME SECS [args]: natively
+cd /work/vt; N=$1 S=$2; shift 2; (EGL_PLATFORM=surfaceless setsid env "QEMU\$VoodooTimes=1" ${Q:-../bx/qemu-system-i386} -L ../q-v10.2.0/pc-bios -M pc -cpu pentium -m 64 -vga cirrus -display none -net none -device voodoo$V -drive file=vt.img,format=raw,if=ide -monitor unix:/tmp/$N.mon,server,nowait "$@" > $N.log 2>&1 &); cd ../w; sleep $S; ./k.sh $N 0 shift; sleep ${T:-12}; ./k.sh $N 0 shift; ./mon.sh $N quit; python3 last.py $N 2; cat ../vt/$N.log

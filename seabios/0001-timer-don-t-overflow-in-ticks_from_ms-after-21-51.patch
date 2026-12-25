@@ -1,0 +1,29 @@
+From 5fd9d65fbf5f8312b6db05e21be8e125c80716b2 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 22:51:54 +0000
+Subject: [PATCH] timer: don't overflow in ticks_from_ms after 21:51
+
+---
+ src/hw/timer.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/src/hw/timer.c b/src/hw/timer.c
+index b6f102e3..f41a3a53 100644
+--- a/src/hw/timer.c
++++ b/src/hw/timer.c
+@@ -266,8 +266,10 @@ ticks_to_ms(u32 ticks)
+ u32
+ ticks_from_ms(u32 ms)
+ {
+-    u32 t = DIV_ROUND_UP((u64)ms * PMTIMER_HZ, PIT_TICK_INTERVAL);
+-    return DIV_ROUND_UP(t, 1000 * PMTIMER_TO_PIT);
++    // The same as dividing by PIT_TICK_INTERVAL and then by 1000 *
++    // PMTIMER_TO_PIT, but that overflows u32 for times after about 21:51.
++    u32 t = DIV_ROUND_UP((u64)ms * PMTIMER_HZ, PIT_TICK_INTERVAL * 8);
++    return DIV_ROUND_UP(t, 1000 * PMTIMER_TO_PIT / 8);
+ }
+ 
+ void
+-- 
+2.43.0
+

@@ -1,0 +1,66 @@
+From 7cb54098839f3d1e95e527dfedf3b792e92d25af Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:56:22 +0000
+Subject: [PATCH 18/34] target/i386: x87 division on the host's FPU when that
+ can't be told
+
+---
+ target/i386/tcg/fpu_helper.c |  6 ++++++
+ target/i386/tcg/x87-fast.h   | 17 +++++++++++++++--
+ 2 files changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/target/i386/tcg/fpu_helper.c b/target/i386/tcg/fpu_helper.c
+index aaa8b63..74189c6 100644
+--- a/target/i386/tcg/fpu_helper.c
++++ b/target/i386/tcg/fpu_helper.c
+@@ -298,6 +298,12 @@ static floatx80 helper_fdiv(CPUX86State *env, floatx80 a, floatx80 b)
+     int old_flags;
+     floatx80 ret;
+ 
++    /* Once the inexact flag is up, nobody can tell if this was. */
++    if (x87_quick(env) && (env->fpus & FPUS_PE) &&
++        x87_div_host(a, b, x87_how(env), &ret)) {
++        x87_done(env, false);
++        return ret;
++    }
+     if (x87_quick(env) && x87_div(a, b, x87_how(env), &ret, &inexact)) {
+         x87_done(env, inexact);
+         return ret;
+diff --git a/target/i386/tcg/x87-fast.h b/target/i386/tcg/x87-fast.h
+index bb81f2c..fd8fb28 100644
+--- a/target/i386/tcg/x87-fast.h
++++ b/target/i386/tcg/x87-fast.h
+@@ -303,8 +303,8 @@ static inline bool x87_to_int(floatx80 a, bool chop, int64_t *ret,
+ }
+ 
+ /*
+- * To the host's double, if it's exact.  Within these exponents no root
+- * can leave double's (or, for X87_SINGLE, single's) normal range.
++ * To the host's double, if it's exact.  Within these exponents no quotient
++ * or root can leave double's (or, for X87_SINGLE, single's) normal range.
+  */
+ static inline bool x87_to_host(floatx80 a, unsigned drop, double *ret)
+ {
+@@ -413,6 +413,19 @@ static inline bool x87_div(floatx80 a, floatx80 b, unsigned how,
+  * If it was inexact isn't known: only for when that doesn't matter.
+  * And only to nearest.
+  */
++static inline bool x87_div_host(floatx80 a, floatx80 b, unsigned drop,
++                                floatx80 *ret)
++{
++    double x, y;
++
++    if ((drop & X87_CHOP) || !x87_to_host(a, drop, &x) ||
++        !x87_to_host(b, drop, &y)) {
++        return false;
++    }
++    *ret = x87_from_host(x / y, drop);
++    return true;
++}
++
+ static inline bool x87_sqrt(floatx80 a, unsigned drop, floatx80 *ret)
+ {
+     double x;
+-- 
+2.43.0
+

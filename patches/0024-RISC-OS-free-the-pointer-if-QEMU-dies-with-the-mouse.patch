@@ -1,0 +1,55 @@
+From eacaa088041c10d401bcf77c0c0a610bc9cbeeec Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 08:53:45 +0000
+Subject: [PATCH 24/34] RISC OS: free the pointer if QEMU dies with the mouse
+ captured
+
+---
+ ui/riscos.c | 24 ++++++++++++++++++++++++
+ 1 file changed, 24 insertions(+)
+
+diff --git a/ui/riscos.c b/ui/riscos.c
+index 1bf761d..762e029 100644
+--- a/ui/riscos.c
++++ b/ui/riscos.c
+@@ -1095,6 +1095,29 @@ static void event(int reason, int *b)
+ 
+ /* ---- start, loop, finish ---- */
+ 
++/*
++ * If QEMU gives up (abort) with the mouse captured, give the desktop its
++ * pointer back: nothing else will. Then the usual report. Not for SIGSEGV
++ * and the like: with a handler for those, UnixLib's report is lost.
++ */
++static void free_pointer_and_die(int sig)
++{
++    sigset_t m;
++
++    signal(sig, SIG_DFL);
++    if (captured) {
++        int all[4] = { 0, 0, (scr_w << eigx) - 1, (scr_h << eigy) - 1 };
++
++        captured = false;
++        os_word21(1, all, 4);
++        _swix(OS_Byte, _INR(0, 1), 106, 1);
++    }
++    sigemptyset(&m);
++    sigaddset(&m, sig);
++    pthread_sigmask(SIG_UNBLOCK, &m, NULL);
++    raise(sig);
++}
++
+ static void ui_finish(void)
+ {
+     static bool done;
+@@ -1261,6 +1284,7 @@ static void riscos_early_init(DisplayOptions *opts)
+         exit(1);
+     }
+     atexit(ui_finish);
++    signal(SIGABRT, free_pointer_and_die);
+     open_log();
+     pthread_condattr_init(&a);
+     pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+-- 
+2.43.0
+

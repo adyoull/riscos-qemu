@@ -1,0 +1,263 @@
+import re
+g=open('/tmp/g.html').read(); css=g[g.index('<style>'):g.index('</style>')+8].replace('#2b2140','#13353a').replace('#e9e3f5','#d9ecec').replace('#d6cdea','#c3dcdc').replace('#c0392b','#b8562b')
+def box(k,t): return '<div class="box %s"><b class="label">%s</b>%s</div>'%(k,dict(tip='TIP',rem='REMEMBER',warn='WARNING',tech='TECHNICAL STUFF')[k] if k!='try' else 'TRY IT',t)
+def fig(n,alt,cap): return '<figure><img src="images/%s.png" alt="%s"><figcaption>%s</figcaption></figure>'%(n,alt,cap)
+def table(h,rows): return '<table>\n<tr>'+''.join('<th>%s</th>'%x for x in h)+'</tr>\n'+'\n'.join('<tr>'+''.join('<td>%s</td>'%c for c in r)+'</tr>' for r in rows)+'\n</table>'
+def steps(*s): return '<ol class="steps">\n'+'\n'.join('<li>%s</li>'%x for x in s)+'\n</ol>'
+def ul(*s): return '<ul>\n'+'\n'.join('<li>%s</li>'%x for x in s)+'\n</ul>'
+def p(*s): return '\n'.join('<p>%s</p>'%x for x in s)
+def h(t): return '<h4>%s</h4>'%t
+C=lambda n:'<a href="#ch%d">Chapter %d</a>'%(n,n)
+parts=[]
+def part(i,t,sub,chs): parts.append((i,t,sub,chs))
+n=[0]
+def ch(t,*body): n[0]+=1; return (n[0],t,'\n\n'.join(body))
+
+part('part1','Part I: Getting Started','What QEMU does, installing it, and its Choices window',[
+ch('What QEMU does',
+ p('QEMU is a PC made of software. It has a processor, memory, discs, a graphics card, a sound card and a network card, all pretend, and it shows its screen in a window on the RISC OS desktop. You put a disc image in it, switch it on, and whatever is on the disc starts up as it would on a real PC of the 1990s.',
+   'This guide calls that pretend PC <b>a computer</b>, as QEMU\'s own windows do. You can set up as many as you like, each with its own settings and discs.'),
+ h('What you can do with it'),
+ ul('<b>Run Windows 95</b> and its programs in a window or on the full screen.','<b>Play games</b> of that time, including Direct3D games through an emulated 3dfx Voodoo card.','<b>Hear them:</b> there\'s a Sound Blaster 16.','<b>Go online:</b> the computer shares your machine\'s network connection.','<b>Keep working:</b> with MWC, the computer runs on your machine\'s other processor cores and leaves the desktop\'s core free.'),
+ h('What you need'),
+ table(['You need','Because'],[
+  ['RISC OS 5 on a Raspberry Pi 4 or an ARMX6','They are the machines it has been tried on. The Pi 4 is much the faster (%s).'%C(15)],
+  ['!SharedLibs and !MesaLibs 20.3.5-36 or later','They draw the window. Get them from PackMan.'],
+  ['About 100 MB of free memory','For a computer with 64 MB, which suits Windows 95.'],
+  ['Your own copy of Windows, or another system','None is supplied.'],
+  ['!RISC3D (recommended)','It draws the picture, and 3D games, with your machine\'s graphics processor.'],
+  ['MWC 1.18 or later (recommended)','It lets the computer use the other processor cores. Without it, everything shares one.'],
+  ['SharedSound, StreamManager and SharedSoundBuffer in !System','For sound. Without them the computer runs silently.'],
+  ['A web browser, such as NetSurf or Iris','Only for reading this guide from QEMU\'s menu.']]),
+ box('tech','QEMU is a well-known open-source emulator that runs on most systems. This is version 10.2.0, the last to support 32-bit ARM computers like ours. It translates the PC\'s instructions into ARM ones as it goes and keeps the translations, so a loop is only translated once. A 32-bit machine can\'t run 64-bit systems in QEMU, so those are out.')),
+ch('Installing and starting',
+ h('Installing'),
+ steps('Unzip <code>QEMU-10.2.0-riscos1-beta1.zip</code> with SparkFS or another program that keeps RISC OS file types.','Drag <b>!QEMU</b> to wherever you keep your applications.','Install !SharedLibs and !MesaLibs with PackMan, if you haven\'t got them. Install !RISC3D and MWC too if you can: each has its own instructions.'),
+ h('Starting'),
+ p('Double-click <b>!QEMU</b>. Its icon goes on the icon bar and the <b>Choices</b> window opens. That\'s where you set up and start your computers.'),
+ fig('choices','The Choices window','The Choices window, with a computer called AgeOfEmpires.'),
+ h('The icon bar icon'),
+ p('Click <b>Select</b> on the icon to open the Choices window. Click <b>Menu</b> for this menu:'),
+ fig('start-menu','The icon bar menu and its Start submenu','The icon bar menu. Start lists your computers.'),
+ table(['Item','What it does'],[
+  ['Info','Move to the arrow to see the program\'s version, author and licence.'],
+  ['Help...','Opens QEMU\'s short <code>!Help</code> file.'],
+  ['User guide','Opens this guide in your web browser. If no browser has been seen yet, QEMU says so.'],
+  ['Start','Lists your computers. Choose one to switch it on.'],
+  ['Choices...','Opens the Choices window.'],
+  ['Quit','Closes Choices and removes the icon. Computers that are on stay on.']]),
+ fig('info-box','The About this program box','Info: check the version here before reporting a problem.')),
+ch('Finding your way round Choices',
+ p('The window shows one computer at a time. Click the arrow button beside its name to choose another.'),
+ fig('computers','The list of computers','Choosing another computer.'),
+ table(['Button','What it does'],[
+  ['New','A new computer with the usual settings.'],
+  ['Copy','A new computer with the same settings as this one. It uses the same discs until you change them.'],
+  ['Delete','Forgets this computer, after asking. Its discs are kept.'],
+  ['Save','Keeps the settings and closes the window.'],
+  ['Start','Keeps the settings and switches the computer on.'],
+  ['Cancel','Forgets your changes and closes the window.']]),
+ box('tip','Click Save, Start or Cancel with <b>Adjust</b> to leave the window open.'),
+ h('The settings'),
+ table(['Setting','What it means'],[
+  ['Processor','What the computer believes it has: a 486, Pentium, Pentium II or Pentium III. It doesn\'t change the speed. Pentium suits Windows 95.'],
+  ['Memory','64 MB is plenty for Windows 95. It comes out of your machine\'s free memory while the computer is on.'],
+  ['Start from','Hard disc, CD or floppy: which one is tried first.'],
+  ['Card','Cirrus Logic 5446, which Windows 95 has a driver for, or a plain VGA card.'],
+  ['Size, Full screen','How large the screen is shown (%s).'%C(7)],
+  ['3dfx Voodoo card','A second graphics card, for 3D games only (%s).'%C(11)],
+  ['Draw 3D with the GPU','Lets your machine\'s graphics processor draw for the 3dfx card. Leave it on.'],
+  ['Sound Blaster 16, Queue','The sound card, and how much sound is kept ready (%s).'%C(9)],
+  ['Network card','The network card (%s).'%C(10)],
+  ['Hard disc, Second, CD, Floppy','The disc images in its drives. Drag files to these boxes.'],
+  ['Use the other processor cores','Uses MWC. Untick it to run everything on one core.'],
+  ['Fast floating point','Uses your machine\'s own floating point for the computer\'s. Untick it only if a program\'s sums come out wrong.'],
+  ['Options','QEMU\'s own command line options, for experts (%s).'%C(17)]]),
+ box('rem','Changes to a computer that is on take effect the next time you start it.'),
+ box('tip','Run <b>!Help</b> and point at anything in the window to see what it does.'))])
+
+part('part2','Part II: Your First Computer','From an empty disc to a running system',[
+ch('Discs and disc images',
+ p('A computer\'s disc is a file on your own disc, called a <b>disc image</b>. The computer sees a whole hard disc, CD or floppy; you see one file, which you can copy, back up or delete.'),
+ table(['Kind','What it is'],[
+  ['qcow2','QEMU\'s own hard disc image. It only takes up as much room as has been used, so a 500 MB disc starts at well under 1 MB. The kind to choose.'],
+  ['Raw','A hard disc copied byte for byte. It takes its whole size on your disc.'],
+  ['ISO','A copy of a CD.'],
+  ['Floppy image','A copy of a floppy disc, for example 1,474,560 bytes for a 1.44 MB one.']]),
+ h('Making an empty hard disc'),
+ steps('In Choices, click <b>New</b> and type a name for the computer.','Click <b>New disc...</b>','Type a size. 500 MB suits Windows 95.','Drag the file icon to a directory display. The disc is made there, and goes into the computer\'s <b>Hard disc</b> box.'),
+ fig('new-disc','The New disc window','Making a 500 MB disc.'),
+ box('rem','The new disc is empty, like one fresh from the shop. Windows or DOS has to partition and format it before it can be used. Their set-up discs do that.')),
+ch('Installing a system',
+ p('Installing works as on a real PC: put the set-up disc in, start from it, and answer its questions.'),
+ steps('Make an empty hard disc (%s).'%C(4),'Drag the CD image to the <b>CD</b> box. If your system starts from a floppy, drag that image to the <b>Floppy</b> box.','Set <b>Start from</b> to CD or Floppy.','Click <b>Start</b> and follow the instructions on the computer\'s screen.','When it has finished, shut it down, set <b>Start from</b> back to Hard disc, and start it again.'),
+ box('rem','Many Windows 95 CDs can\'t start a PC by themselves. They need the start-up floppy that came with them.'),
+ box('warn','This beta has only been run with Windows 95 that was <b>already installed</b> on a disc image. Installing it from its CD, and Windows 98, haven\'t been tried. If you try, please say how it went.'),
+ h('Already have a disc image?'),
+ p('If you have a hard disc image from another emulator, drag it to the <b>Hard disc</b> box and click Start. Use a copy: Windows will find new hardware the first time, and changes its settings to suit.'),
+ h('Windows 95 on a fast processor'),
+ p('Windows 95 normally stops with "Windows protection error" on a fast processor. QEMU gets round that, so you don\'t need Microsoft\'s or anyone else\'s patch.')),
+ch('Using the computer',
+ p('Click <b>Start</b> and the computer\'s window opens. Each computer that is on has an icon of its own on the icon bar, with its name under it.'),
+ fig('windows95','Windows 95 in a window','Windows 95. The title bar says how to get the pointer back.'),
+ h('The pointer'),
+ p('Click <b>Select</b> in the window to give the computer the pointer. RISC OS\'s pointer disappears and the computer\'s own moves instead. Press <b>Menu</b> to get it back.'),
+ h('The keyboard'),
+ p('The keyboard goes to the computer while its window has the input focus: click in the window if it hasn\'t. Every key goes to it but one, <kbd>Shift</kbd>+<kbd>F11</kbd>, which switches to full screen and back.'),
+ h('The menu'),
+ fig('window-menu','The window\'s menu','The menu over the computer\'s window.'),
+ table(['Item','What it does'],[
+  ['Full screen','Fills the screen, or goes back to a window.'],
+  ['Size','How large the screen is shown in the window.'],
+  ['Eject','Takes out the CD or the floppy.'],
+  ['Send Ctrl-Alt-Delete','Presses those keys on the computer.'],
+  ['Pause','Stops the computer until you choose it again. Its clock stops too.'],
+  ['Press power button','Presses its power button. Later systems shut themselves down; Windows 95 takes no notice.'],
+  ['Reset...','Restarts it, like the reset button on the front of a PC.'],
+  ['Switch off...','Switches it off, as if at the wall.']]),
+ h('Closing the window'),
+ p('Closing the window only hides it: the computer keeps running. Click its icon to see it again. The icon has a menu too, with Choices... and Quit.'),
+ fig('pc-icon-menu','The running computer\'s icon bar menu','A running computer\'s icon and its menu.'),
+ h('Switching off'),
+ p('Shut the computer down from inside first. In Windows 95, choose <b>Start</b>, then <b>Shut Down</b>, then <b>OK</b>. The window closes by itself when Windows has finished.'),
+ fig('switch-off','The question asked before switching off','What you see if you choose Switch off... or Quit.'),
+ box('warn','Switching off without shutting down can lose work, as on a real PC. Windows then runs ScanDisk or offers Safe mode the next time. Shut your computers down before you switch your own machine off, too.'),
+ box('try','Start your computer, give it the pointer, and get it back with Menu. Press <kbd>Shift</kbd>+<kbd>F11</kbd> twice. Close the window, then click the icon to bring it back.')),
+ch('Size and full screen',
+ p('<b>To fit</b> makes the picture as large as it can be on your screen, up to twice its real size. 100%, 150% and 200% are fixed sizes. Change it from the menu at any time, or set it in Choices.'),
+ fig('size-menu','The Size menu','Choosing a size.'),
+ p('<kbd>Shift</kbd>+<kbd>F11</kbd> fills the screen, with black at the sides if the shapes differ. Your screen mode isn\'t changed. Tick <b>Full screen</b> in Choices to have the computer start that way.'),
+ fig('full-screen','Windows 95 on the full screen','Windows 95 on the full screen.'),
+ box('tip','In full screen, press <b>Menu</b> to get the pointer and the menu, just as in a window.'))])
+
+part('part3','Part III: Doing More','CDs, sound, the network and games',[
+ch('CDs and floppies',
+ p('While a computer is on, drop an ISO or a floppy image on its window to put it in the drive. Choose <b>Eject</b> from the menu to take it out. The computer notices as if you\'d changed a real disc.',
+   'You can also set them in Choices, so that they\'re in the drives when it starts.'),
+ box('rem','Hard discs can\'t be changed while the computer is on. Set them in Choices.'),
+ h('Getting files into the computer'),
+ ul('<b>On a CD:</b> put the files in an ISO image and drop it on the window. This is the simplest way.','<b>Over the network:</b> download them with the computer\'s own web browser (%s).'%C(10),'<b>On a floppy image,</b> for something small.')),
+ch('Sound',
+ p('The computer has a Sound Blaster 16, which Windows 95 and most DOS games know. Its sound goes through SharedSoundBuffer, so it mixes with other programs\'.',
+   'DOS games may ask for its settings: address 220, IRQ 5, DMA 1, high DMA 5.'),
+ h('If the sound breaks up'),
+ p('Raise <b>Queue</b> in Choices from 120 to 200. More sound is then kept ready, and it is heard that much later.'),
+ box('rem','It plays sound but can\'t record it.')),
+ch('The network',
+ p('The computer has an AMD PCnet network card, which Windows 95 has a driver for. It shares your machine\'s connection: the computer can reach the internet and your own network, but nothing can reach it from outside.'),
+ fig('internet','Internet Explorer 4 in Windows 95','Internet Explorer 4 showing a web page.'),
+ h('Setting up Windows 95'),
+ steps('Open <b>Control Panel</b>, then <b>Network</b>.','Add the TCP/IP protocol from Microsoft, if it isn\'t in the list.','In TCP/IP\'s properties, choose <b>Obtain an IP address automatically</b>.','Restart Windows when it asks.'),
+ box('rem','Browsers from the 1990s can\'t open most of today\'s web sites, which are secured in ways they don\'t know. <code>http://frogfind.com</code> is made for them.'),
+ box('warn','Windows 95 has had no security fixes for a very long time. Don\'t type passwords into it, or use it for anything private.'),
+ box('tech','The computer\'s address is 10.0.2.15, and 10.0.2.2 is your own machine. Addresses are given out by QEMU, and connections leave through RISC OS\'s own sockets, so nothing needs setting up. <code>ping</code> may not work beyond your machine.')),
+ch('Games and the 3dfx card',
+ p('Most games of the time draw everything with the processor, and need nothing special. Age of Empires and Age of Empires II are like that.'),
+ fig('age','Age of Empires in a window','Age of Empires: about 50 frames a second on a Raspberry Pi 4.'),
+ fig('age2','Age of Empires II in a window','Age of Empires II, at 1024x768.'),
+ p('Others can use a 3D card. Tick <b>3dfx Voodoo card</b> in Choices to add one. It works beside the ordinary graphics card, as the real ones did: Windows uses the ordinary card, and a game takes over the screen with the 3dfx when it starts.'),
+ h('Setting it up'),
+ steps('Shut the computer down, tick <b>3dfx Voodoo card</b> and start it again. Windows finds new hardware.','Give it 3dfx\'s own driver for a Voodoo 1. It isn\'t supplied. Version 3.01.00 works in Windows 95.','Install DirectX if the game needs it. Most come with it.','Choose the 3dfx or Direct3D version in the game\'s own settings.'),
+ box('rem','Windows goes on naming the Cirrus Logic card as its display. That\'s right: the 3dfx card only does 3D.'),
+ fig('populous','Populous drawn by the processor','Populous: The Beginning, drawn by the computer\'s processor.'),
+ fig('populous-3dfx','Populous drawn by the 3dfx card','The same place drawn by the 3dfx card, with smoother textures.'),
+ box('tip','The 3dfx version looks better, but it isn\'t always faster. Populous runs at about 20 frames a second drawn by the processor and 15 with the card, because working out the 3D shapes costs more than drawing them. Try both.')),
+ch('Several computers',
+ p('You can have more than one computer on at a time, if you have the memory. Each is a program of its own, with its own window and icon.',
+   'Two computers can\'t have the same hard disc at once. To have two alike, make a copy of the disc image and use <b>Copy</b> in Choices.'),
+ h('Starting one without Choices'),
+ p('Put this in an Obey file, with the name of your computer, and double-click it:','<code>Run &lt;QEMU$Dir&gt;.!Run @Windows95</code>'),
+ p('Open the directory !QEMU is in first, so that RISC OS knows where it is. A space or other unusual character in a name becomes <code>_</code>: look in <code>&lt;Choices$Write&gt;.QEMU.Machines</code> for the exact names.'))])
+
+part('part4','Part IV: Looking After Things','Safe discs and good speed',[
+ch('Keeping your discs safe',
+ ul('<b>Shut the computer down</b> before copying its disc image. A copy made while it\'s on may not work.','<b>Keep a copy</b> of the image once your system is set up. If anything goes wrong, copy it back.','<b>Leave room</b> on your own disc. A qcow2 image grows as the computer uses it, up to its full size.'),
+ box('warn','This is a beta. Don\'t keep the only copy of anything that matters on a disc image.'),
+ box('tech','Small writes to a disc can wait in memory for up to a second, which makes Windows much quicker to start. They\'re written when the computer is shut down or switched off, or asks for it. If your own machine loses power, that last second can be lost.')),
+ch('The clock',
+ p('The computer\'s clock is set from yours when it starts. It keeps time by itself after that, but stops while the computer is paused.')),
+ch('How fast is it?',
+ p('These were measured with beta 1 and Windows 95, with MWC 1.20 and RISC3D, once each.'),
+ table(['','Raspberry Pi 4','ARMX6'],[
+  ['Windows 95 ready to use','about 26 seconds','about a minute'],
+  ['Age of Empires, battle, 800x600','50-54 frames a second','6-9'],
+  ['Age of Empires II, town, 1024x768','35-39','about 5'],
+  ['Populous, village, 640x480','20','3'],
+  ['The same, with the 3dfx card','15','2']]),
+ p('So a Pi 4 plays games of about 1997 to 1999 well. The ARMX6 runs Windows and ordinary programs, but is too slow for games like these.'),
+ h('Making it faster'),
+ ul('Use <b>MWC</b> and <b>RISC3D</b>. MWC doesn\'t make the computer itself much faster, but it keeps it from holding up your desktop, and the other way round.','Leave <b>Fast floating point</b> ticked.','Choose a smaller screen or fewer details in the game.','Turn off the game\'s music: working it out can take a quarter of the processor\'s time.'))])
+
+part('part5','Part V: The Part of Tens','Quick answers',[
+ch('Ten problems and what to do about them',
+ table(['Problem','What to do'],[
+  ['"The computer couldn\'t be started"','The box gives QEMU\'s reason. "No such file or directory" means a disc image has been moved or renamed: drag it to its box again.'],
+  ['"QEMU needs !SharedLibs and !MesaLibs"','Install them with PackMan, then open <code>!Boot.Resources</code> once or restart.'],
+  ['The pointer has disappeared','The computer has it. Press <b>Menu</b>.'],
+  ['The keyboard does nothing','Click in the computer\'s window.'],
+  ['"No bootable device"','The disc in <b>Start from</b> is empty or can\'t start a PC. Check the boxes and Start from.'],
+  ['Windows runs ScanDisk, or offers Safe mode','It wasn\'t shut down last time. Let ScanDisk finish and choose Normal.'],
+  ['No sound','Check that Sound Blaster 16 is ticked, that the sound modules are in !System, and the volume in Windows and in RISC OS.'],
+  ['The desktop is slow while it runs','Install MWC and tick <b>Use the other processor cores</b>.'],
+  ['Windows stops at "Please wait while your computer shuts down"','Seen once. Wait a minute, then choose <b>Switch off...</b>.'],
+  ['It doesn\'t answer when you choose Switch off...','Wait five seconds and choose it again. QEMU then offers to end it.']]),
+ fig('cant-start','A box saying why a computer couldn\'t start','This disc image isn\'t where it was.'),
+ box('tip','If you report a problem, send the log with it: <code>&lt;Wimp$ScrapDir&gt;.qemulog</code>. A second computer writes <code>qemulog2</code>, and so on. Each start replaces the last one\'s log, so copy it first.')),
+ch('Ten things for experienced users',
+ '<ol>\n'+'\n'.join('<li>%s</li>'%x for x in [
+  '<b>Options:</b> the box takes QEMU\'s own options, as described at <code>www.qemu.org/docs</code>. They\'re added after the ones from the window.',
+  '<b>A whole command line:</b> <code>!QEMU -m 64 ...</code> in an Obey file uses only what you give it. File names are in Unix form there: <code>/SDFS::Name.$/PC/disc.qcow2</code>.',
+  '<b>Settings</b> are one text file for each computer in <code>&lt;Choices$Write&gt;.QEMU.Machines</code>.',
+  '<b>What runs where:</b> the emulated processor, the devices and discs, and the 3dfx card each have a thread. MWC runs them on the other cores; only the window and the operating system\'s own calls need core 0.',
+  '<b>Floating point:</b> sums in single and double precision go straight to the ARM\'s VFP. Anything unusual (infinities, extended precision, odd rounding) is done exactly, in software.',
+  '<b>The Windows 95 delay loop:</b> QEMU makes an empty <code>LOOP</code> take 20 billionths of a second a turn at first. <code>QEMU$LoopTime</code> changes that; 0 turns it off.',
+  '<b>Disc writes:</b> <code>QEMU$DiscDelay</code> is how long small ones may wait, in thousandths of a second. 1000 if not set, 0 for none.',
+  '<b>Turning things off:</b> set <code>QEMU$MWC</code>, <code>QEMU$X87</code> or <code>QEMU$NEON</code> to 0. They apply to computers started afterwards.',
+  '<b>Only PCs:</b> QEMU can be built for other computers, but this one has the 32-bit PC alone.',
+  '<b>Source:</b> all of it is published beside the program, under the GNU General Public Licence, version 2. <code>!QEMU.Licences</code> has the rest.'])+'\n</ol>')])
+
+appendix='''<h2 class="part" id="appA">Appendix: keys, mouse and menus</h2>
+
+'''+h('In a computer\'s window')+table(['Do this','And'],[['Select','Gives the computer the pointer'],['Menu','Takes the pointer back and opens the menu'],['<kbd>Shift</kbd>+<kbd>F11</kbd>','Full screen and back'],['Drop an ISO or floppy image on it','Puts it in the drive'],['Close','Hides the window; the computer keeps running']])+h('On the icon bar')+table(['Do this','And'],[['Select on the plain QEMU icon','Opens Choices'],['Select on a computer\'s icon','Shows its window'],['Menu on either','Opens its menu']])+h('Menus')+table(['Menu','Items'],[['QEMU\'s icon','Info, Help..., User guide, Start, Choices..., Quit'],['A computer\'s icon','Info, Help..., User guide, Choices..., Quit'],['A computer\'s window','Full screen, Size, Eject, Send Ctrl-Alt-Delete, Pause, Press power button, Reset..., Switch off...']])+h('In Choices')+table(['Key','Does'],[['<kbd>Return</kbd>','Start'],['<kbd>Escape</kbd>','Cancel']])+'''
+<p class="small">QEMU is by Fabrice Bellard and the QEMU team. The RISC OS port, the Choices window and the 3dfx card\'s OpenGL drawing are &copy; 2026 Andrew Youll; written with Claude as a coding assistant. Windows, Internet Explorer and Age of Empires are Microsoft\'s, Populous is Electronic Arts\', and 3dfx and Voodoo were 3dfx Interactive\'s. They\'re shown here running on QEMU, and none is supplied with it.</p>'''
+
+intro=p('QEMU lets your RISC OS computer be a PC as well. Windows 95 and the games and programs of its time run in a window on your desktop, beside everything else.','You don\'t need to know how PCs work inside. If you can drag a file and follow a set-up program, you can use it.')+h('About this guide')+p('The guide comes with QEMU: choose <b>User guide</b> from the menu on its icon bar icon, and it opens in your web browser. The file is <code>!QEMU.Guide.index/html</code>, if you\'d rather open it yourself.','You don\'t need to read it in order. If you already have a disc image with Windows on it, read %s and then go to %s.'%(C(3),C(5)),'The pictures are of QEMU on a Raspberry Pi 4 and an ARMX6.')+h('This is a beta')+p('Beta 1 is the first public version. It has only been used in earnest with Windows 95, on those two machines. Where something hasn\'t been tried, this guide says so.')+h('What we assume you know')+p('The three mouse buttons (<b>Select</b> on the left, <b>Menu</b> in the middle, <b>Adjust</b> on the right), how to drag files, and that you have your own copy of the system you want to run.')+h('The boxes in this guide')+box('tip','A quicker or easier way to do something.')+box('rem','Worth keeping in mind.')+box('warn','Get this wrong and you could lose work.')+box('tech','How it works underneath. You can skip these.')+box('try','A short exercise to do as you read.')
+
+toc='<nav class="toc">\n<h3>Contents</h3>\n<ul>\n<li><a href="#intro">Introduction</a></li>\n'+'\n'.join('<li><a href="#%s">%s</a>\n<ul>%s</ul></li>'%(i,t,''.join('<li><a href="#ch%d">%d. %s</a></li>'%(k,k,ct) for k,ct,_ in cs)) for i,t,s,cs in parts)+'\n<li><a href="#appA">Appendix: keys, mouse and menus</a></li>\n</ul>\n</nav>'
+body='\n\n'.join('<h2 class="part" id="%s">%s<small>%s</small></h2>\n\n'%(i,t,s)+'\n\n'.join('<h3 class="chapter" id="ch%d"><span>%d</span> %s</h3>\n\n%s'%(k,k,ct,b) for k,ct,b in cs) for i,t,s,cs in parts)
+html='''<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QEMU User Guide</title>
+%s
+</head>
+<body>
+<header class="cover">
+<div>
+<h1>QEMU User Guide</h1>
+<p>A PC in a window on RISC OS</p>
+<p>Start here if you've never used an emulator. If you have, the Technical Stuff boxes and Chapter 17 are for you.</p>
+<span class="badge">QEMU 10.2.0 beta 1</span>
+</div>
+</header>
+<main>
+
+%s
+
+<h2 class="part" id="intro">Introduction</h2>
+
+%s
+
+%s
+
+%s
+</main>
+</body>
+</html>
+'''%(css,toc,intro,body,appendix)
+open('/work/guide/index.html','w').write(html)
+ids=set(re.findall(r'id="([^"]+)"',html)); print('bad links',[x for x in re.findall(r'href="#([^"]+)"',html) if x not in ids]); print(len(html), [ (k,ct) for _,_,_,cs in parts for k,ct,_ in cs])
+import os
+im=set(re.findall(r'images/([a-z0-9-]+\.png)',html)); print('missing',im-set(os.listdir('images')),'unused',set(os.listdir('images'))-im)

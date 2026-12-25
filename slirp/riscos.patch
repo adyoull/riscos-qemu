@@ -1,0 +1,46 @@
+diff -ru ../orig-4.7.0/src/slirp.c src/slirp.c
+--- ../orig-4.7.0/src/slirp.c	2026-12-23 20:07:45.088184335 +0000
++++ src/slirp.c	2026-12-23 20:07:45.122408739 +0000
+@@ -455,10 +455,42 @@
+     return 0;
+ }
+ 
++#ifdef __riscos__
++/*
++ * RISC OS: Inet$Resolvers holds the name servers' addresses, separated by
++ * spaces, whether they were typed in or came from DHCP.  Read again every so
++ * often, in case the machine has moved to another network.
++ */
++static int get_dns_addr_riscos(struct in_addr *pdns_addr, void *cached_addr,
++                               unsigned *cached_time)
++{
++    const char *e = getenv("Inet$Resolvers");
++    char one[64];
++    int n;
++
++    while (e && sscanf(e, " %63s%n", one, &n) == 1) {
++        if (inet_pton(AF_INET, one, pdns_addr) == 1) {
++            memcpy(cached_addr, pdns_addr, sizeof(*pdns_addr));
++            *cached_time = curtime;
++            return 0;
++        }
++        e += n;
++    }
++    return -1;
++}
++#endif
++
+ int get_dns_addr(struct in_addr *pdns_addr)
+ {
+     static struct stat dns_addr_stat;
+ 
++#ifdef __riscos__
++    if (dns_addr.s_addr != 0 && curtime - dns_addr_time < TIMEOUT_DEFAULT) {
++        *pdns_addr = dns_addr;
++        return 0;
++    }
++    return get_dns_addr_riscos(pdns_addr, &dns_addr, &dns_addr_time);
++#endif
+     if (dns_addr.s_addr != 0) {
+         int ret;
+         ret = get_dns_addr_cached(pdns_addr, &dns_addr, sizeof(dns_addr),

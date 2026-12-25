@@ -1,0 +1,363 @@
+From 9eb1a2d90aec1cbeb4e6641fb4759d369b8ffb46 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:25:59 +0000
+Subject: [PATCH 12/34] target/i386, ide: REP INS from a disc's data port in
+ one go
+
+Windows 95 reads discs by programmed I/O, a word at a time, each through
+the whole memory system. Also leave MPX's 16 globals out of 32-bit guests:
+translation walks the globals over and over.
+---
+ hw/ide/core.c                        | 21 +++++++++++
+ hw/ide/ide-internal.h                |  1 +
+ hw/ide/ioport.c                      |  4 +++
+ hw/ide/pci.c                         |  3 ++
+ include/system/ioport.h              | 11 ++++++
+ system/ioport.c                      | 42 ++++++++++++++++++++++
+ target/i386/cpu.c                    |  8 ++++-
+ target/i386/helper.h                 |  1 +
+ target/i386/tcg/system/misc_helper.c | 52 ++++++++++++++++++++++++++++
+ target/i386/tcg/translate.c          | 20 +++++++++++
+ 10 files changed, 162 insertions(+), 1 deletion(-)
+
+diff --git a/hw/ide/core.c b/hw/ide/core.c
+index 8c380ab..2584af2 100644
+--- a/hw/ide/core.c
++++ b/hw/ide/core.c
+@@ -2467,6 +2467,27 @@ uint32_t ide_data_readw(void *opaque, uint32_t addr)
+     return ret;
+ }
+ 
++/* Many reads of the data register at once: see ioport_bulk_register. */
++size_t ide_data_read_bulk(void *opaque, void *buf, size_t len)
++{
++    IDEBus *bus = opaque;
++    IDEState *s = ide_bus_active_if(bus);
++    ptrdiff_t left;
++
++    if (!(s->status & DRQ_STAT) || !ide_is_pio_out(s) || s->io8) {
++        return 0;
++    }
++    /* The last word goes the ordinary way, for what comes after. */
++    left = s->data_end - s->data_ptr - 4;
++    if (left < 4) {
++        return 0;
++    }
++    len = MIN(len, left) & ~(size_t)3;
++    memcpy(buf, s->data_ptr, len);
++    s->data_ptr += len;
++    return len;
++}
++
+ void ide_data_writel(void *opaque, uint32_t addr, uint32_t val)
+ {
+     IDEBus *bus = opaque;
+diff --git a/hw/ide/ide-internal.h b/hw/ide/ide-internal.h
+index 281d07c..5fffcf3 100644
+--- a/hw/ide/ide-internal.h
++++ b/hw/ide/ide-internal.h
+@@ -412,6 +412,7 @@ uint32_t ide_ioport_read(void *opaque, uint32_t addr1);
+ uint32_t ide_status_read(void *opaque, uint32_t addr);
+ void ide_ctrl_write(void *opaque, uint32_t addr, uint32_t val);
+ void ide_data_writew(void *opaque, uint32_t addr, uint32_t val);
++size_t ide_data_read_bulk(void *opaque, void *buf, size_t len);
+ uint32_t ide_data_readw(void *opaque, uint32_t addr);
+ void ide_data_writel(void *opaque, uint32_t addr, uint32_t val);
+ uint32_t ide_data_readl(void *opaque, uint32_t addr);
+diff --git a/hw/ide/ioport.c b/hw/ide/ioport.c
+index a2f457f..c9a6b99 100644
+--- a/hw/ide/ioport.c
++++ b/hw/ide/ioport.c
+@@ -27,6 +27,7 @@
+ #include "hw/isa/isa.h"
+ #include "ide-internal.h"
+ #include "trace.h"
++#include "system/ioport.h"
+ 
+ int ide_init_ioport(IDEBus *bus, ISADevice *dev, int iobase, int iobase2)
+ {
+@@ -37,6 +38,9 @@ int ide_init_ioport(IDEBus *bus, ISADevice *dev, int iobase, int iobase2)
+     ret = isa_register_portio_list(dev, &bus->portio_list,
+                                    iobase, ide_portio_list, bus, "ide");
+ 
++    if (ret == 0) {
++        ioport_bulk_register(iobase, ide_data_read_bulk, bus);
++    }
+     if (ret == 0 && iobase2) {
+         ret = isa_register_portio_list(dev, &bus->portio2_list,
+                                        iobase2, ide_portio2_list, bus, "ide");
+diff --git a/hw/ide/pci.c b/hw/ide/pci.c
+index 1e50bb9..fcc09b1 100644
+--- a/hw/ide/pci.c
++++ b/hw/ide/pci.c
+@@ -24,6 +24,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "system/ioport.h"
+ #include "hw/irq.h"
+ #include "hw/pci/pci.h"
+ #include "migration/vmstate.h"
+@@ -135,6 +136,7 @@ void pci_ide_update_mode(PCIIDEState *s)
+                              ide_portio_list, &s->bus[0], "ide");
+             portio_list_add(&s->bus[0].portio_list,
+                             pci_address_space_io(d), 0x1f0);
++            ioport_bulk_register(0x1f0, ide_data_read_bulk, &s->bus[0]);
+         }
+ 
+         if (!s->bus[0].portio2_list.owner) {
+@@ -149,6 +151,7 @@ void pci_ide_update_mode(PCIIDEState *s)
+                                 ide_portio_list, &s->bus[1], "ide");
+             portio_list_add(&s->bus[1].portio_list,
+                             pci_address_space_io(d), 0x170);
++            ioport_bulk_register(0x170, ide_data_read_bulk, &s->bus[1]);
+         }
+ 
+         if (!s->bus[1].portio2_list.owner) {
+diff --git a/include/system/ioport.h b/include/system/ioport.h
+index 780ea5a..9194356 100644
+--- a/include/system/ioport.h
++++ b/include/system/ioport.h
+@@ -48,6 +48,17 @@ uint8_t cpu_inb(uint32_t addr);
+ uint16_t cpu_inw(uint32_t addr);
+ uint32_t cpu_inl(uint32_t addr);
+ 
++/*
++ * A port to read many times over, such as a disc's data register.  The
++ * device fills up to @len bytes, a multiple of 4, and returns how many; 0 if
++ * it's not in a state for it.  It leaves the end of a transfer, with its
++ * interrupts, to ordinary reads.  Called with the BQL held.
++ */
++typedef size_t IOPortBulkRead(void *opaque, void *buf, size_t len);
++void ioport_bulk_register(uint32_t port, IOPortBulkRead *fn, void *opaque);
++bool ioport_bulk_has(uint32_t port);
++size_t ioport_bulk_read(uint32_t port, void *buf, size_t len);
++
+ typedef struct PortioList {
+     const struct MemoryRegionPortio *ports;
+     Object *owner;
+diff --git a/system/ioport.c b/system/ioport.c
+index 4f96e91..490424a 100644
+--- a/system/ioport.c
++++ b/system/ioport.c
+@@ -31,6 +31,48 @@
+ #include "system/address-spaces.h"
+ #include "trace.h"
+ 
++static struct {
++    uint32_t port;
++    IOPortBulkRead *fn;
++    void *opaque;
++} ioport_bulk[4];
++static unsigned ioport_nb_bulk;
++
++void ioport_bulk_register(uint32_t port, IOPortBulkRead *fn, void *opaque)
++{
++    unsigned i;
++
++    for (i = 0; i < ioport_nb_bulk && ioport_bulk[i].port != port; i++) {
++    }
++    if (i == ARRAY_SIZE(ioport_bulk)) {
++        return;                         /* it's only a short cut */
++    }
++    ioport_bulk[i].port = port;
++    ioport_bulk[i].fn = fn;
++    ioport_bulk[i].opaque = opaque;
++    ioport_nb_bulk = MAX(ioport_nb_bulk, i + 1);
++}
++
++bool ioport_bulk_has(uint32_t port)
++{
++    for (unsigned i = 0; i < ioport_nb_bulk; i++) {
++        if (ioport_bulk[i].port == port) {
++            return true;
++        }
++    }
++    return false;
++}
++
++size_t ioport_bulk_read(uint32_t port, void *buf, size_t len)
++{
++    for (unsigned i = 0; i < ioport_nb_bulk; i++) {
++        if (ioport_bulk[i].port == port) {
++            return ioport_bulk[i].fn(ioport_bulk[i].opaque, buf, len);
++        }
++    }
++    return 0;
++}
++
+ struct MemoryRegionPortioList {
+     Object obj;
+ 
+diff --git a/target/i386/cpu.c b/target/i386/cpu.c
+index 6417775..0b50b5d 100644
+--- a/target/i386/cpu.c
++++ b/target/i386/cpu.c
+@@ -993,10 +993,16 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
+ #else
+ #define CPUID_7_0_EBX_KERNEL_FEATURES 0
+ #endif
++/* See tcg_x86_init: qemu-system-i386 does without. */
++#ifdef TARGET_X86_64
++#define TCG_7_0_EBX_MPX CPUID_7_0_EBX_MPX
++#else
++#define TCG_7_0_EBX_MPX 0
++#endif
+ #define TCG_7_0_EBX_FEATURES (CPUID_7_0_EBX_SMEP | CPUID_7_0_EBX_SMAP | \
+           CPUID_7_0_EBX_BMI1 | CPUID_7_0_EBX_BMI2 | CPUID_7_0_EBX_ADX | \
+           CPUID_7_0_EBX_CLFLUSHOPT |            \
+-          CPUID_7_0_EBX_CLWB | CPUID_7_0_EBX_MPX | CPUID_7_0_EBX_FSGSBASE | \
++          CPUID_7_0_EBX_CLWB | TCG_7_0_EBX_MPX | CPUID_7_0_EBX_FSGSBASE | \
+           CPUID_7_0_EBX_ERMS | CPUID_7_0_EBX_AVX2 | CPUID_7_0_EBX_RDSEED | \
+           CPUID_7_0_EBX_SHA_NI | CPUID_7_0_EBX_KERNEL_FEATURES)
+           /* missing:
+diff --git a/target/i386/helper.h b/target/i386/helper.h
+index 3f67098..ccb523a 100644
+--- a/target/i386/helper.h
++++ b/target/i386/helper.h
+@@ -78,6 +78,7 @@ DEF_HELPER_3(outb, void, env, i32, i32)
+ DEF_HELPER_2(inb, tl, env, i32)
+ DEF_HELPER_3(outw, void, env, i32, i32)
+ DEF_HELPER_2(inw, tl, env, i32)
++DEF_HELPER_4(rep_ins_bulk, void, env, tl, i32, i32)
+ DEF_HELPER_3(outl, void, env, i32, i32)
+ DEF_HELPER_2(inl, tl, env, i32)
+ DEF_HELPER_FLAGS_3(check_io, TCG_CALL_NO_WG, void, env, i32, i32)
+diff --git a/target/i386/tcg/system/misc_helper.c b/target/i386/tcg/system/misc_helper.c
+index 0c32424..e5b2e92 100644
+--- a/target/i386/tcg/system/misc_helper.c
++++ b/target/i386/tcg/system/misc_helper.c
+@@ -23,6 +23,8 @@
+ #include "exec/helper-proto.h"
+ #include "accel/tcg/cpu-ldst.h"
+ #include "system/address-spaces.h"
++#include "system/ioport.h"
++#include "exec/target_page.h"
+ #include "system/memory.h"
+ #include "exec/cputlb.h"
+ #include "tcg/helper-tcg.h"
+@@ -46,6 +48,56 @@ void helper_outw(CPUX86State *env, uint32_t port, uint32_t data)
+                       cpu_get_mem_attrs(env), NULL);
+ }
+ 
++/*
++ * REP INSW/INSD: do what can be done in one go, all but the last element
++ * (at most), and leave the rest and anything unusual to the ordinary loop,
++ * which follows with ECX and EDI moved on.  Programmed I/O disc transfers
++ * otherwise cost hundreds of host instructions for each word.
++ */
++void helper_rep_ins_bulk(CPUX86State *env, target_ulong a0, uint32_t port,
++                         uint32_t sizes)
++{
++    unsigned size = 1 << (sizes & 3);
++    unsigned aflag = sizes >> 4;
++    target_ulong mask = MAKE_64BIT_MASK(0, 8 << aflag);
++    target_ulong count = env->regs[R_ECX] & mask;
++    target_ulong di = env->regs[R_EDI] & mask;
++    size_t len, done;
++    void *host;
++
++    if (count < 8 || env->df != 1 || !ioport_bulk_has(port) ||
++        (env->hflags & HF_GUEST_MASK) || (env->hflags & HF_IOBPT_MASK)) {
++        return;
++    }
++    /* Up to the end of the page, and not past where DI wraps. */
++    len = -(a0 | TARGET_PAGE_MASK);
++    len = MIN(len, (uint64_t)(count - 1) * size);
++    len = MIN(len, (uint64_t)mask - di);
++    len &= ~(size_t)3;
++    if (len < 16) {
++        return;
++    }
++    /* May fault, or stop this block if it holds code: nothing's done yet. */
++    host = probe_access(env, a0, len, MMU_DATA_STORE,
++                        cpu_mmu_index(env_cpu(env), false), GETPC());
++    if (!host) {
++        return;
++    }
++    bql_lock();
++    done = ioport_bulk_read(port, host, len);
++    bql_unlock();
++
++    count -= done / size;
++    di += done;
++    if (aflag == MO_16) {
++        env->regs[R_ECX] = deposit64(env->regs[R_ECX], 0, 16, count);
++        env->regs[R_EDI] = deposit64(env->regs[R_EDI], 0, 16, di);
++    } else {
++        env->regs[R_ECX] = count;
++        env->regs[R_EDI] = di;
++    }
++}
++
+ target_ulong helper_inw(CPUX86State *env, uint32_t port)
+ {
+     return address_space_lduw(&address_space_io, port,
+diff --git a/target/i386/tcg/translate.c b/target/i386/tcg/translate.c
+index 0cb87d0..3e48562 100644
+--- a/target/i386/tcg/translate.c
++++ b/target/i386/tcg/translate.c
+@@ -239,6 +239,7 @@ STUB_HELPER(clgi, TCGv_env env)
+ STUB_HELPER(flush_page, TCGv_env env, TCGv addr)
+ STUB_HELPER(inb, TCGv ret, TCGv_env env, TCGv_i32 port)
+ STUB_HELPER(inw, TCGv ret, TCGv_env env, TCGv_i32 port)
++STUB_HELPER(rep_ins_bulk, TCGv_env env, TCGv a0, TCGv_i32 port, TCGv_i32 sizes)
+ STUB_HELPER(inl, TCGv ret, TCGv_env env, TCGv_i32 port)
+ STUB_HELPER(monitor, TCGv_env env, TCGv addr)
+ STUB_HELPER(mwait, TCGv_env env, TCGv_i32 pc_ofs)
+@@ -1395,6 +1396,17 @@ static void do_gen_rep(DisasContext *s, MemOp ot, TCGv dshift,
+     /* Any iteration at all?  */
+     tcg_gen_brcondi_tl(TCG_COND_TSTEQ, cpu_regs[R_ECX], cx_mask, done);
+ 
++    /* A run of INS from a disc's data port: most of it in one go. */
++    if (fn == gen_ins && can_loop && ot != MO_8) {
++        TCGv_i32 port = tcg_temp_new_i32();
++
++        gen_string_movl_A0_EDI(s);
++        tcg_gen_trunc_tl_i32(port, cpu_regs[R_EDX]);
++        tcg_gen_andi_i32(port, port, 0xffff);
++        gen_helper_rep_ins_bulk(tcg_env, s->A0, port,
++                                tcg_constant_i32(ot | s->aflag << 4));
++    }
++
+     /*
+      * From now on we operate on the value of CX/ECX/RCX that will be written
+      * back, which is stored in cx_next.  There can be no carry, so we can zero
+@@ -3703,12 +3715,14 @@ void tcg_x86_init(void)
+         [R_GS] = "gs_base",
+         [R_SS] = "ss_base",
+     };
++#ifdef TARGET_X86_64
+     static const char bnd_regl_names[4][8] = {
+         "bnd0_lb", "bnd1_lb", "bnd2_lb", "bnd3_lb"
+     };
+     static const char bnd_regu_names[4][8] = {
+         "bnd0_ub", "bnd1_ub", "bnd2_ub", "bnd3_ub"
+     };
++#endif
+     int i;
+ 
+     cpu_cc_op = tcg_global_mem_new_i32(tcg_env,
+@@ -3734,6 +3748,11 @@ void tcg_x86_init(void)
+                                  seg_base_names[i]);
+     }
+ 
++#ifdef TARGET_X86_64
++    /*
++     * MPX. Not offered to 32-bit guests: these are half of all globals on a
++     * 32-bit host, and each block translated walks the globals many times.
++     */
+     for (i = 0; i < 4; ++i) {
+         cpu_bndl[i]
+             = tcg_global_mem_new_i64(tcg_env,
+@@ -3744,6 +3763,7 @@ void tcg_x86_init(void)
+                                      offsetof(CPUX86State, bnd_regs[i].ub),
+                                      bnd_regu_names[i]);
+     }
++#endif
+ }
+ 
+ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
+-- 
+2.43.0
+

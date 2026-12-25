@@ -1,0 +1,296 @@
+From 0ab6a9df9dc80ef177478e21c612642e42463c02 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 12:30:09 +0000
+Subject: [PATCH 27/34] tcg/arm: share the slow paths' code, in the prologue
+
+A block had about 100 bytes for each memory access that seldom ran, which
+pushed the rest out of the instruction cache. Blocks are 40% smaller.
+---
+ tcg/arm/tcg-target.c.inc | 219 +++++++++++++++++++++++++++------------
+ 1 file changed, 150 insertions(+), 69 deletions(-)
+
+diff --git a/tcg/arm/tcg-target.c.inc b/tcg/arm/tcg-target.c.inc
+index 80d2566..101b87f 100644
+--- a/tcg/arm/tcg-target.c.inc
++++ b/tcg/arm/tcg-target.c.inc
+@@ -1367,93 +1367,157 @@ static const TCGLdstHelperParam ldst_helper_param = {
+     .tmp = { TCG_REG_TMP },
+ };
+ 
+-#ifdef TCG_ARM_HOST_ALIGN_TRAPS
+ /*
+- * The start of a slow path: if the page was in the TLB after all, and only
+- * the alignment stopped the fast path, do the access here by bytes.
+- * From prepare_host_addr: BASE is the TLB addend, CMP the comparator and TMP
+- * the address without its offset in the page, except the bits of alignment.
++ * Slow paths. A block's own part of one is a few instructions; the rest is
++ * in the prologue, shared, so as not to fill the instruction cache with code
++ * that seldom runs. ldst_stub[is_ld][size, and MO_SIGN][1] just calls the
++ * helper. [0] first looks whether the page was in the TLB after all and only
++ * the alignment stopped the fast path, which it does with a host that traps
++ * that (TCG_ARM_HOST_ALIGN_TRAPS); then it does the access by bytes.
++ *
++ * On entry: R0 address, R1 the data or (load) the oi, and what
++ * prepare_host_addr left: base, the TLB's addend, and cmp, the comparator.
++ * The helper's stack arguments are in place, bar the first. A load's result
++ * is in R0. The stack beyond the helpers' arguments, within
++ * TCG_STATIC_CALL_ARGS_SIZE, holds LR.
+  */
+-static void tcg_out_unaligned(TCGContext *s, TCGLabelQemuLdst *lb, MemOp opc)
+-{
+-    unsigned size = opc & MO_SIZE;
+-    TCGReg addr = lb->addr_reg, data = lb->datalo_reg;
+-    TCGReg base = lb->is_ld ? TCG_REG_R3 : TCG_REG_R2;
+-    TCGReg cmp = lb->is_ld ? TCG_REG_R2 : TCG_REG_R3;
+-    tcg_insn_unit *miss;
+-
+-    if (!tcg_use_softmmu || !use_armv7_instructions ||
+-        TARGET_PAGE_BITS > 16 || memop_alignment_bits(opc) ||
+-        (size != MO_16 && size != MO_32)) {
+-        return;
+-    }
+-    /* With other CPUs running, some may ask for more than bytes. */
+-    if ((opc & MO_ATOM_MASK) != MO_ATOM_IFALIGN &&
+-        (opc & MO_ATOM_MASK) != MO_ATOM_NONE &&
+-        (tb_cflags(s->gen_tb) & CF_PARALLEL)) {
+-        return;
+-    }
++static const tcg_insn_unit *ldst_stub[2][MO_SSIZE + 1][2];
++
++#define LDST_STUB_LR  12
++
++static const tcg_insn_unit *tcg_out_ldst_stub(TCGContext *s, bool is_ld,
++                                              MemOp op, bool bytes)
++{
++    const tcg_insn_unit *start = tcg_splitwx_to_rx(s->code_ptr);
++    TCGReg base = is_ld ? TCG_REG_R3 : TCG_REG_R2;
++    TCGReg cmp = is_ld ? TCG_REG_R2 : TCG_REG_R3;
++    unsigned size = op & MO_SIZE;
++
++    if (bytes) {
++        tcg_insn_unit *miss;
++
++        tcg_debug_assert(size == MO_16 || size == MO_32);
++        /* Only the low bits differ? (The TLB's flags are above them.) */
++        tcg_out_movi32(s, COND_AL, TCG_REG_TMP,
++                       ~(TARGET_PAGE_MASK | ((1 << size) - 1)));
++        tcg_out_dat_reg(s, COND_AL, ARITH_BIC, TCG_REG_TMP, TCG_REG_R0,
++                        TCG_REG_TMP, 0);
++        tcg_out_dat_reg(s, COND_AL, ARITH_EOR, TCG_REG_TMP, TCG_REG_TMP,
++                        cmp, 0);
++        tcg_out_dat_imm(s, COND_AL, ARITH_CMP, 0, TCG_REG_TMP, 1 << size);
++        /* And all in one page? */
++        tcg_out_dat_reg(s, COND_CC, ARITH_MOV, cmp, 0, TCG_REG_R0,
++                        SHIFT_IMM_LSL(32 - TARGET_PAGE_BITS));
++        tcg_out_dat_imm(s, COND_CC, ARITH_CMN, 0, cmp,
++                        encode_imm_nofail(((1u << size) - 1)
++                                          << (32 - TARGET_PAGE_BITS)));
++        miss = s->code_ptr;
++        tcg_out_b_imm(s, COND_CS, 0);
+ 
+-    /* Only the low bits differ? (The TLB's flags are above them.) */
+-    tcg_out_dat_reg(s, COND_AL, ARITH_EOR, TCG_REG_TMP, TCG_REG_TMP,
+-                    cmp, 0);
+-    tcg_out_dat_imm(s, COND_AL, ARITH_CMP, 0, TCG_REG_TMP, 1 << size);
+-    /* And all in one page? */
+-    tcg_out_dat_reg(s, COND_CC, ARITH_MOV, TCG_REG_R0, 0, addr,
+-                    SHIFT_IMM_LSL(32 - TARGET_PAGE_BITS));
+-    tcg_out_dat_imm(s, COND_CC, ARITH_CMN, 0, TCG_REG_R0,
+-                    encode_imm_nofail(((1u << size) - 1)
+-                                      << (32 - TARGET_PAGE_BITS)));
+-    miss = s->code_ptr;
+-    tcg_out_b_imm(s, COND_CS, 0);
+-
+-    if (lb->is_ld) {
+-        tcg_out_memop_r(s, COND_AL, INSN_LDRB_REG, TCG_REG_R0,
+-                        base, addr, 1, 1, 1);
+-        tcg_out_ld8_12(s, COND_AL, TCG_REG_R2, base, 1);
+-        if (size == MO_32) {
+-            tcg_out_dat_reg(s, COND_AL, ARITH_ORR, TCG_REG_R0, TCG_REG_R0,
+-                            TCG_REG_R2, SHIFT_IMM_LSL(8));
+-            tcg_out_ld8_12(s, COND_AL, TCG_REG_R2, base, 2);
+-            tcg_out_ld8_12(s, COND_AL, base, base, 3);
+-            tcg_out_dat_reg(s, COND_AL, ARITH_ORR, TCG_REG_R0, TCG_REG_R0,
+-                            TCG_REG_R2, SHIFT_IMM_LSL(16));
+-            tcg_out_dat_reg(s, COND_AL, ARITH_ORR, data, TCG_REG_R0,
+-                            base, SHIFT_IMM_LSL(24));
++        if (is_ld) {
++            tcg_out_memop_r(s, COND_AL, INSN_LDRB_REG, TCG_REG_R1,
++                            base, TCG_REG_R0, 1, 1, 1);
++            tcg_out_ld8_12(s, COND_AL, TCG_REG_R0, base, 1);
++            if (size == MO_32) {
++                tcg_out_ld8_12(s, COND_AL, TCG_REG_R2, base, 2);
++                tcg_out_ld8_12(s, COND_AL, TCG_REG_R3, base, 3);
++            }
++            tcg_out_dat_reg(s, COND_AL, ARITH_ORR, TCG_REG_R0, TCG_REG_R1,
++                            TCG_REG_R0, SHIFT_IMM_LSL(8));
++            if (size == MO_32) {
++                tcg_out_dat_reg(s, COND_AL, ARITH_ORR, TCG_REG_R0, TCG_REG_R0,
++                                TCG_REG_R2, SHIFT_IMM_LSL(16));
++                tcg_out_dat_reg(s, COND_AL, ARITH_ORR, TCG_REG_R0, TCG_REG_R0,
++                                TCG_REG_R3, SHIFT_IMM_LSL(24));
++            } else if (op & MO_SIGN) {
++                tcg_out_ext16s(s, TCG_TYPE_I32, TCG_REG_R0, TCG_REG_R0);
++            }
+         } else {
+-            tcg_out_dat_reg(s, COND_AL, ARITH_ORR, data, TCG_REG_R0,
+-                            TCG_REG_R2, SHIFT_IMM_LSL(8));
+-            if (opc & MO_SIGN) {
+-                tcg_out_ext16s(s, TCG_TYPE_I32, data, data);
++            tcg_out_memop_r(s, COND_AL, INSN_STRB_REG, TCG_REG_R1,
++                            base, TCG_REG_R0, 1, 1, 1);
++            for (unsigned i = 1; i < 1u << size; i++) {
++                tcg_out_dat_reg(s, COND_AL, ARITH_MOV, TCG_REG_R0, 0,
++                                TCG_REG_R1, SHIFT_IMM_LSR(8 * i));
++                tcg_out_st8_12(s, COND_AL, TCG_REG_R0, base, i);
+             }
+         }
+-    } else {
+-        tcg_out_memop_r(s, COND_AL, INSN_STRB_REG, data,
+-                        base, addr, 1, 1, 1);
+-        for (unsigned i = 1; i < 1u << size; i++) {
+-            tcg_out_dat_reg(s, COND_AL, ARITH_MOV, TCG_REG_R0, 0, data,
+-                            SHIFT_IMM_LSR(8 * i));
+-            tcg_out_st8_12(s, COND_AL, TCG_REG_R0, base, i);
+-        }
++        tcg_out_b_reg(s, COND_AL, TCG_REG_R14);
++        reloc_pc24(miss, tcg_splitwx_to_rx(s->code_ptr));
+     }
+-    tcg_out_goto(s, COND_AL, lb->raddr);
+-    reloc_pc24(miss, tcg_splitwx_to_rx(s->code_ptr));
++
++    /*
++     * load(env, uint64_t addr, oi, ra), store(env, uint64_t addr, val, oi, ra)
++     */
++    tcg_out_st32_12(s, COND_AL, TCG_REG_R1, TCG_REG_CALL_STACK, 0);
++    tcg_out_st32_12(s, COND_AL, TCG_REG_R14, TCG_REG_CALL_STACK, LDST_STUB_LR);
++    tcg_out_mov_reg(s, COND_AL, TCG_REG_R2, TCG_REG_R0);
++    tcg_out_movi32(s, COND_AL, TCG_REG_R3, 0);
++    tcg_out_mov_reg(s, COND_AL, TCG_REG_R0, TCG_AREG0);
++    tcg_out_call_int(s, is_ld ? qemu_ld_helpers[op & MO_SSIZE]
++                              : qemu_st_helpers[size]);
++    tcg_out_ld32_12(s, COND_AL, TCG_REG_PC, TCG_REG_CALL_STACK, LDST_STUB_LR);
++    return start;
+ }
+-#else
+-static void tcg_out_unaligned(TCGContext *s, TCGLabelQemuLdst *lb, MemOp opc)
++
++static void tcg_out_ldst_stubs(TCGContext *s)
+ {
++    if (!tcg_use_softmmu || !use_armv7_instructions || TARGET_PAGE_BITS > 16) {
++        return;
++    }
++    for (int size = MO_8; size <= MO_32; size++) {
++        for (int bytes = 0; bytes < (size == MO_8 ? 1 : 2); bytes++) {
++            ldst_stub[0][size][!bytes]
++                = tcg_out_ldst_stub(s, false, size, bytes);
++            ldst_stub[1][size][!bytes]
++                = tcg_out_ldst_stub(s, true, size, bytes);
++            if (size != MO_32) {
++                ldst_stub[1][size | MO_SIGN][!bytes]
++                    = tcg_out_ldst_stub(s, true, size | MO_SIGN, bytes);
++            }
++        }
++    }
+ }
++
++/* The stub for this access, or NULL. */
++static const tcg_insn_unit *tcg_ldst_stub(TCGContext *s, TCGLabelQemuLdst *lb,
++                                          MemOp opc)
++{
++    unsigned size = opc & MO_SIZE;
++    unsigned op = lb->is_ld && size != MO_32 ? opc & MO_SSIZE : size;
++    bool plain = true;
++
++    if (!tcg_use_softmmu || size > MO_32) {
++        return NULL;
++    }
++#ifdef TCG_ARM_HOST_ALIGN_TRAPS
++    if (size != MO_8 && !memop_alignment_bits(opc)) {
++        /* With other CPUs running, some may ask for more than bytes. */
++        plain = (opc & MO_ATOM_MASK) != MO_ATOM_IFALIGN &&
++                (opc & MO_ATOM_MASK) != MO_ATOM_NONE &&
++                (tb_cflags(s->gen_tb) & CF_PARALLEL);
++    }
+ #endif
++    return ldst_stub[lb->is_ld][op][plain];
++}
+ 
+ static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *lb)
+ {
+     MemOp opc = get_memop(lb->oi);
++    const tcg_insn_unit *stub = tcg_ldst_stub(s, lb, opc);
+ 
+     if (!reloc_pc24(lb->label_ptr[0], tcg_splitwx_to_rx(s->code_ptr))) {
+         return false;
+     }
+ 
+-    tcg_out_unaligned(s, lb, opc);
++    if (stub) {
++        tcg_out_mov_reg(s, COND_AL, TCG_REG_R0, lb->addr_reg);
++        tcg_out_st32_12(s, COND_AL, TCG_REG_R14, TCG_REG_CALL_STACK, 4);
++        tcg_out_movi32(s, COND_AL, TCG_REG_R1, lb->oi);
++        tcg_out_call_int(s, stub);
++        tcg_out_mov_reg(s, COND_AL, lb->datalo_reg, TCG_REG_R0);
++        tcg_out_goto(s, COND_AL, lb->raddr);
++        return true;
++    }
+     tcg_out_ld_helper_args(s, lb, &ldst_helper_param);
+     tcg_out_call_int(s, qemu_ld_helpers[opc & MO_SIZE]);
+     tcg_out_ld_helper_ret(s, lb, false, &ldst_helper_param);
+@@ -1465,12 +1529,22 @@ static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *lb)
+ static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *lb)
+ {
+     MemOp opc = get_memop(lb->oi);
++    const tcg_insn_unit *stub = tcg_ldst_stub(s, lb, opc);
+ 
+     if (!reloc_pc24(lb->label_ptr[0], tcg_splitwx_to_rx(s->code_ptr))) {
+         return false;
+     }
+ 
+-    tcg_out_unaligned(s, lb, opc);
++    if (stub) {
++        tcg_out_st32_12(s, COND_AL, TCG_REG_R14, TCG_REG_CALL_STACK, 8);
++        tcg_out_movi32(s, COND_AL, TCG_REG_R14, lb->oi);
++        tcg_out_st32_12(s, COND_AL, TCG_REG_R14, TCG_REG_CALL_STACK, 4);
++        tcg_out_mov_reg(s, COND_AL, TCG_REG_R0, lb->addr_reg);
++        tcg_out_mov_reg(s, COND_AL, TCG_REG_R1, lb->datalo_reg);
++        tcg_out_call_int(s, stub);
++        tcg_out_goto(s, COND_AL, lb->raddr);
++        return true;
++    }
+     tcg_out_st_helper_args(s, lb, &ldst_helper_param);
+ 
+     /* Tail-call to the helper, which will return to the fast path.  */
+@@ -1884,11 +1958,16 @@ static const TCGOutOpQemuLdSt2 outop_qemu_st2 = {
+ };
+ 
+ static void tcg_out_epilogue(TCGContext *s);
++static const tcg_insn_unit *exit_tb_addr;   /* in the prologue, with R0 set */
+ 
+ static void tcg_out_exit_tb(TCGContext *s, uintptr_t arg)
+ {
++    if (!arg) {
++        tcg_out_goto(s, COND_AL, tcg_code_gen_epilogue);
++        return;
++    }
+     tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_R0, arg);
+-    tcg_out_epilogue(s);
++    tcg_out_goto(s, COND_AL, exit_tb_addr);
+ }
+ 
+ static void tcg_out_goto_tb(TCGContext *s, int which)
+@@ -3589,8 +3668,10 @@ static void tcg_target_qemu_prologue(TCGContext *s)
+      */
+     tcg_code_gen_epilogue = tcg_splitwx_to_rx(s->code_ptr);
+     tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_R0, 0);
++    exit_tb_addr = tcg_splitwx_to_rx(s->code_ptr);
+     tcg_out_epilogue(s);
+ 
++    tcg_out_ldst_stubs(s);
+     tcg_out_x87_prologue(s);
+ }
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,51 @@
+From d8c19b897a9f0bd11c97ae736c23cfca40bd0e92 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 08:51:11 +0000
+Subject: [PATCH 23/34] RISC OS: keep display surfaces in memory, not in Scrap
+ files
+
+There is no memfd and an open file can't be unlinked, so each surface left
+a file the size of the screen in Scrap, until the card was full and QEMU
+stopped.
+---
+ ui/qemu-pixman.c | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/ui/qemu-pixman.c b/ui/qemu-pixman.c
+index aea0975..5fab60b 100644
+--- a/ui/qemu-pixman.c
++++ b/ui/qemu-pixman.c
+@@ -278,6 +278,21 @@ qemu_pixman_shareable_alloc(const char *name, size_t size,
+ {
+ #ifdef WIN32
+     return qemu_win32_map_alloc(size, handle, errp);
++#elif defined(__riscos__)
++    /*
++     * There is no memfd and an open file can't be unlinked, so the
++     * fallback would leave a file the size of the screen in Scrap for
++     * every surface made. Nothing here takes the handle: use memory.
++     */
++    void *ptr = qemu_try_memalign(qemu_real_host_page_size(), size);
++
++    if (!ptr) {
++        error_setg_errno(errp, ENOMEM, "failed to allocate a surface");
++        return NULL;
++    }
++    memset(ptr, 0, size);
++    *handle = SHAREABLE_NONE;
++    return ptr;
+ #else
+     return qemu_memfd_alloc(name, size, 0, handle, errp);
+ #endif
+@@ -294,6 +309,8 @@ qemu_pixman_shareable_free(qemu_pixman_shareable handle,
+     if (err) {
+         error_report_err(err);
+     }
++#elif defined(__riscos__)
++    qemu_vfree(ptr);
+ #else
+     qemu_memfd_free(ptr, size, handle);
+ #endif
+-- 
+2.43.0
+

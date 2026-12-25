@@ -1,0 +1,133 @@
+From 98e70c7d0b2f6866e8c9574daf5d7bd8d0d038a4 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:25:59 +0000
+Subject: [PATCH 10/34] tcg/arm: do unaligned accesses inline where the host
+ traps them
+
+By bytes, at the start of the slow path, once the TLB comparison shows that
+only the alignment stopped the fast one. 64-bit accesses need only word
+alignment for the fast path.
+---
+ tcg/arm/tcg-target.c.inc | 84 +++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 82 insertions(+), 2 deletions(-)
+
+diff --git a/tcg/arm/tcg-target.c.inc b/tcg/arm/tcg-target.c.inc
+index 3566687..457e707 100644
+--- a/tcg/arm/tcg-target.c.inc
++++ b/tcg/arm/tcg-target.c.inc
+@@ -1351,6 +1351,82 @@ static const TCGLdstHelperParam ldst_helper_param = {
+     .tmp = { TCG_REG_TMP },
+ };
+ 
++#ifdef TCG_ARM_HOST_ALIGN_TRAPS
++/*
++ * The start of a slow path: if the page was in the TLB after all, and only
++ * the alignment stopped the fast path, do the access here by bytes.
++ * From prepare_host_addr: R1 is the TLB addend, R2 the comparator and TMP
++ * the address without its offset in the page, except the bits of alignment.
++ */
++static void tcg_out_unaligned(TCGContext *s, TCGLabelQemuLdst *lb, MemOp opc)
++{
++    unsigned size = opc & MO_SIZE;
++    TCGReg addr = lb->addr_reg, data = lb->datalo_reg;
++    tcg_insn_unit *miss;
++
++    if (!tcg_use_softmmu || !use_armv7_instructions ||
++        TARGET_PAGE_BITS > 16 || memop_alignment_bits(opc) ||
++        (size != MO_16 && size != MO_32)) {
++        return;
++    }
++    /* With other CPUs running, some may ask for more than bytes. */
++    if ((opc & MO_ATOM_MASK) != MO_ATOM_IFALIGN &&
++        (opc & MO_ATOM_MASK) != MO_ATOM_NONE &&
++        (tb_cflags(s->gen_tb) & CF_PARALLEL)) {
++        return;
++    }
++
++    /* Only the low bits differ? (The TLB's flags are above them.) */
++    tcg_out_dat_reg(s, COND_AL, ARITH_EOR, TCG_REG_TMP, TCG_REG_TMP,
++                    TCG_REG_R2, 0);
++    tcg_out_dat_imm(s, COND_AL, ARITH_CMP, 0, TCG_REG_TMP, 1 << size);
++    /* And all in one page? */
++    tcg_out_dat_reg(s, COND_CC, ARITH_MOV, TCG_REG_R0, 0, addr,
++                    SHIFT_IMM_LSL(32 - TARGET_PAGE_BITS));
++    tcg_out_dat_imm(s, COND_CC, ARITH_CMN, 0, TCG_REG_R0,
++                    encode_imm_nofail(((1u << size) - 1)
++                                      << (32 - TARGET_PAGE_BITS)));
++    miss = s->code_ptr;
++    tcg_out_b_imm(s, COND_CS, 0);
++
++    if (lb->is_ld) {
++        tcg_out_memop_r(s, COND_AL, INSN_LDRB_REG, TCG_REG_R0,
++                        TCG_REG_R1, addr, 1, 1, 1);
++        tcg_out_ld8_12(s, COND_AL, TCG_REG_R2, TCG_REG_R1, 1);
++        if (size == MO_32) {
++            tcg_out_dat_reg(s, COND_AL, ARITH_ORR, TCG_REG_R0, TCG_REG_R0,
++                            TCG_REG_R2, SHIFT_IMM_LSL(8));
++            tcg_out_ld8_12(s, COND_AL, TCG_REG_R2, TCG_REG_R1, 2);
++            tcg_out_ld8_12(s, COND_AL, TCG_REG_R1, TCG_REG_R1, 3);
++            tcg_out_dat_reg(s, COND_AL, ARITH_ORR, TCG_REG_R0, TCG_REG_R0,
++                            TCG_REG_R2, SHIFT_IMM_LSL(16));
++            tcg_out_dat_reg(s, COND_AL, ARITH_ORR, data, TCG_REG_R0,
++                            TCG_REG_R1, SHIFT_IMM_LSL(24));
++        } else {
++            tcg_out_dat_reg(s, COND_AL, ARITH_ORR, data, TCG_REG_R0,
++                            TCG_REG_R2, SHIFT_IMM_LSL(8));
++            if (opc & MO_SIGN) {
++                tcg_out_ext16s(s, TCG_TYPE_I32, data, data);
++            }
++        }
++    } else {
++        tcg_out_memop_r(s, COND_AL, INSN_STRB_REG, data,
++                        TCG_REG_R1, addr, 1, 1, 1);
++        for (unsigned i = 1; i < 1u << size; i++) {
++            tcg_out_dat_reg(s, COND_AL, ARITH_MOV, TCG_REG_R0, 0, data,
++                            SHIFT_IMM_LSR(8 * i));
++            tcg_out_st8_12(s, COND_AL, TCG_REG_R0, TCG_REG_R1, i);
++        }
++    }
++    tcg_out_goto(s, COND_AL, lb->raddr);
++    reloc_pc24(miss, tcg_splitwx_to_rx(s->code_ptr));
++}
++#else
++static void tcg_out_unaligned(TCGContext *s, TCGLabelQemuLdst *lb, MemOp opc)
++{
++}
++#endif
++
+ static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *lb)
+ {
+     MemOp opc = get_memop(lb->oi);
+@@ -1359,6 +1435,7 @@ static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *lb)
+         return false;
+     }
+ 
++    tcg_out_unaligned(s, lb, opc);
+     tcg_out_ld_helper_args(s, lb, &ldst_helper_param);
+     tcg_out_call_int(s, qemu_ld_helpers[opc & MO_SIZE]);
+     tcg_out_ld_helper_ret(s, lb, false, &ldst_helper_param);
+@@ -1375,6 +1452,7 @@ static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *lb)
+         return false;
+     }
+ 
++    tcg_out_unaligned(s, lb, opc);
+     tcg_out_st_helper_args(s, lb, &ldst_helper_param);
+ 
+     /* Tail-call to the helper, which will return to the fast path.  */
+@@ -1412,9 +1490,11 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
+ #ifdef TCG_ARM_HOST_ALIGN_TRAPS
+     /*
+      * RISC OS traps unaligned LDR/LDRH/STR/STRH.  Send every misaligned
+-     * guest access to the slow path, which assembles it from aligned ones.
++     * guest access to the slow path, which does it by bytes (see
++     * tcg_out_unaligned).  A 64-bit one is two words, unless the guest
++     * says it's aligned.
+      */
+-    h->aa.align = MAX(h->aa.align, opc & MO_SIZE);
++    h->aa.align = MAX(h->aa.align, MIN(opc & MO_SIZE, MO_32));
+ #endif
+     a_mask = (1 << h->aa.align) - 1;
+ 
+-- 
+2.43.0
+

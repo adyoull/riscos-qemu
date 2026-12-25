@@ -1,0 +1,79 @@
+From d0a2693280569aa1c4bdeb0de02a9bde749305d3 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 13:54:07 +0000
+Subject: [PATCH 38/38] RISC OS: show the last picture of a run
+
+A swap less than 100 ms after the one before shows that one's picture. When
+Windows stopped drawing, the window was left one picture behind: half a word,
+until something else was drawn.
+---
+ ui/riscos-present.c | 17 +++++++++++++++++
+ ui/riscos.c         |  2 +-
+ ui/riscos.h         |  3 +++
+ 3 files changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/ui/riscos-present.c b/ui/riscos-present.c
+index e952032..0d51a2b 100644
+--- a/ui/riscos-present.c
++++ b/ui/riscos-present.c
+@@ -410,6 +410,21 @@ static int frame_gl(int which, EGLSurface s, const struct ro_frame *v, int rw, i
+     return 1;
+ }
+ 
++/*
++ * A swap less than 100 ms after the one before shows that one's picture, not
++ * its own (EGL's "overlapped" frames: the GPU draws this one meanwhile). So
++ * when a run of pictures ends, the last is yet to be seen, and has to be
++ * given again.
++ */
++#define SETTLE_US 150000
++static unsigned last_swap_us;
++static bool behind;
++
++bool rop_behind(void)
++{
++    return behind && use_gl && ro_time_us() - last_swap_us >= SETTLE_US;
++}
++
+ bool rop_frame(int which, const struct ro_frame *v, int win_w, int win_h,
+               int bx, int by, int bw, int bh)
+ {
+@@ -460,6 +475,8 @@ bool rop_frame(int which, const struct ro_frame *v, int win_w, int win_h,
+             log_egl("eglSwapBuffers");
+             return 0;
+         }
++        behind = t0 - last_swap_us < SETTLE_US;
++        last_swap_us = t0;
+         us_show += ro_time_us() - t0;
+         n_frames++;
+     }
+diff --git a/ui/riscos.c b/ui/riscos.c
+index 02a4727..02b10f0 100644
+--- a/ui/riscos.c
++++ b/ui/riscos.c
+@@ -908,7 +908,7 @@ static void present(void)
+         fb_new = false;
+     }
+     pthread_mutex_unlock(&fb_lock);
+-    if (!got || closed) {
++    if (closed || (!got && !(egl_ok && fb[fb_front].buf && rop_behind()))) {
+         return;
+     }
+     f.buf = fb[fb_front].buf;
+diff --git a/ui/riscos.h b/ui/riscos.h
+index 162007f..43af06a 100644
+--- a/ui/riscos.h
++++ b/ui/riscos.h
+@@ -29,6 +29,9 @@ extern void (*rop_where)(char *buf, size_t size);
+  */
+ bool rop_frame(int which, const struct ro_frame *f, int win_w, int win_h,
+                int bx, int by, int bw, int bh);
++/* True once things have gone quiet if the last picture isn't on the screen
++   yet: show it again. */
++bool rop_behind(void);
+ /* Redraw_Window_Request: true if EGL redrew the window. */
+ bool rop_redraw(int *block);
+ /* No frame is coming for a while: call now and then. */
+-- 
+2.43.0
+

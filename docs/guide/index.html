@@ -1,0 +1,496 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QEMU User Guide</title>
+<style>
+:root { --ink:#1d1d1f; --paper:#fffdf7; --accent:#b8562b; --soft:#f3efe4; --line:#d9d2bf;
+        --tip:#2f7d4f; --rem:#2a5d9f; --warn:#b3261e; --tech:#6b4fa0; --try:#9a6a00; }
+body { margin:0; background:var(--paper); color:var(--ink); font-family: "Homerton", "Helvetica Neue", Arial, sans-serif;
+       line-height:1.55; font-size:17px; }
+main { max-width:860px; margin:0 auto; padding:16px 18px 80px; }
+header.cover { background:#13353a; color:#fff; padding:40px 18px 34px; }
+header.cover div { max-width:860px; margin:0 auto; }
+header.cover h1 { font-size:2.4em; margin:0 0 6px; letter-spacing:-0.5px; }
+header.cover p { margin:4px 0; font-size:1.1em; color:#d9ecec; }
+header.cover .badge { display:inline-block; background:#f2b134; color:#13353a; font-weight:bold; padding:3px 10px;
+                      border-radius:3px; margin-top:12px; }
+h2.part { margin-top:56px; padding:12px 14px; background:#13353a; color:#fff; font-size:1.5em; border-radius:4px; }
+h2.part small { display:block; font-size:0.6em; font-weight:normal; color:#c3dcdc; }
+h3.chapter { margin-top:40px; font-size:1.35em; border-bottom:3px solid var(--accent); padding-bottom:4px; }
+h3.chapter span { color:var(--accent); }
+h4 { margin:26px 0 6px; font-size:1.08em; }
+p.intro { font-style:italic; color:#4a4a4a; }
+figure { margin:18px 0; text-align:center; }
+figure img { max-width:100%; height:auto; border:1px solid var(--line); box-shadow:0 2px 6px rgba(0,0,0,0.12); }
+figcaption { font-size:0.88em; color:#555; margin-top:6px; }
+.box { border-left:6px solid; background:var(--soft); padding:10px 14px 10px 14px; margin:18px 0; border-radius:0 4px 4px 0; }
+.box b.label { display:block; font-size:0.85em; letter-spacing:1px; margin-bottom:2px; }
+.tip { border-color:var(--tip); } .tip b.label { color:var(--tip); }
+.rem { border-color:var(--rem); } .rem b.label { color:var(--rem); }
+.warn { border-color:var(--warn); } .warn b.label { color:var(--warn); }
+.tech { border-color:var(--tech); } .tech b.label { color:var(--tech); }
+.try { border-color:var(--try); background:#fbf4e2; } .try b.label { color:var(--try); }
+kbd { font-family:inherit; font-size:0.9em; background:#fff; border:1px solid #aaa; border-bottom-width:2px;
+      border-radius:3px; padding:0 5px; white-space:nowrap; }
+code { font-family: "Corpus", "Courier New", monospace; font-size:0.92em; background:#f0ece0; padding:0 3px; }
+table { border-collapse:collapse; width:100%; margin:14px 0; font-size:0.95em; }
+th, td { border:1px solid var(--line); padding:6px 8px; text-align:left; vertical-align:top; }
+th { background:var(--soft); }
+ol.steps li { margin-bottom:6px; }
+nav.toc { background:var(--soft); border:1px solid var(--line); padding:6px 18px 12px; border-radius:4px; }
+nav.toc ul { padding-left:20px; margin:4px 0; }
+nav.toc li { margin:2px 0; }
+.small { font-size:0.88em; color:#555; }
+a { color:#1f5fa8; }
+</style>
+</head>
+<body>
+<header class="cover">
+<div>
+<h1>QEMU User Guide</h1>
+<p>A PC in a window on RISC OS</p>
+<p>Start here if you've never used an emulator. If you have, the Technical Stuff boxes and Chapter 17 are for you.</p>
+<span class="badge">QEMU 10.2.0 beta 1</span>
+</div>
+</header>
+<main>
+
+<nav class="toc">
+<h3>Contents</h3>
+<ul>
+<li><a href="#intro">Introduction</a></li>
+<li><a href="#part1">Part I: Getting Started</a>
+<ul><li><a href="#ch1">1. What QEMU does</a></li><li><a href="#ch2">2. Installing and starting</a></li><li><a href="#ch3">3. Finding your way round Choices</a></li></ul></li>
+<li><a href="#part2">Part II: Your First Computer</a>
+<ul><li><a href="#ch4">4. Discs and disc images</a></li><li><a href="#ch5">5. Installing a system</a></li><li><a href="#ch6">6. Using the computer</a></li><li><a href="#ch7">7. Size and full screen</a></li></ul></li>
+<li><a href="#part3">Part III: Doing More</a>
+<ul><li><a href="#ch8">8. CDs and floppies</a></li><li><a href="#ch9">9. Sound</a></li><li><a href="#ch10">10. The network</a></li><li><a href="#ch11">11. Games and the 3dfx card</a></li><li><a href="#ch12">12. Several computers</a></li></ul></li>
+<li><a href="#part4">Part IV: Looking After Things</a>
+<ul><li><a href="#ch13">13. Keeping your discs safe</a></li><li><a href="#ch14">14. The clock</a></li><li><a href="#ch15">15. How fast is it?</a></li></ul></li>
+<li><a href="#part5">Part V: The Part of Tens</a>
+<ul><li><a href="#ch16">16. Ten problems and what to do about them</a></li><li><a href="#ch17">17. Ten things for experienced users</a></li></ul></li>
+<li><a href="#appA">Appendix: keys, mouse and menus</a></li>
+</ul>
+</nav>
+
+<h2 class="part" id="intro">Introduction</h2>
+
+<p>QEMU lets your RISC OS computer be a PC as well. Windows 95 and the games and programs of its time run in a window on your desktop, beside everything else.</p>
+<p>You don't need to know how PCs work inside. If you can drag a file and follow a set-up program, you can use it.</p><h4>About this guide</h4><p>The guide comes with QEMU: choose <b>User guide</b> from the menu on its icon bar icon, and it opens in your web browser. The file is <code>!QEMU.Guide.index/html</code>, if you'd rather open it yourself.</p>
+<p>You don't need to read it in order. If you already have a disc image with Windows on it, read <a href="#ch3">Chapter 3</a> and then go to <a href="#ch5">Chapter 5</a>.</p>
+<p>The pictures are of QEMU on a Raspberry Pi 4 and an ARMX6.</p><h4>This is a beta</h4><p>Beta 1 is the first public version. It has only been used in earnest with Windows 95, on those two machines. Where something hasn't been tried, this guide says so.</p><h4>What we assume you know</h4><p>The three mouse buttons (<b>Select</b> on the left, <b>Menu</b> in the middle, <b>Adjust</b> on the right), how to drag files, and that you have your own copy of the system you want to run.</p><h4>The boxes in this guide</h4><div class="box tip"><b class="label">TIP</b>A quicker or easier way to do something.</div><div class="box rem"><b class="label">REMEMBER</b>Worth keeping in mind.</div><div class="box warn"><b class="label">WARNING</b>Get this wrong and you could lose work.</div><div class="box tech"><b class="label">TECHNICAL STUFF</b>How it works underneath. You can skip these.</div><div class="box try"><b class="label">TRY IT</b>A short exercise to do as you read.</div>
+
+<h2 class="part" id="part1">Part I: Getting Started<small>What QEMU does, installing it, and its Choices window</small></h2>
+
+<h3 class="chapter" id="ch1"><span>1</span> What QEMU does</h3>
+
+<p>QEMU is a PC made of software. It has a processor, memory, discs, a graphics card, a sound card and a network card, all pretend, and it shows its screen in a window on the RISC OS desktop. You put a disc image in it, switch it on, and whatever is on the disc starts up as it would on a real PC of the 1990s.</p>
+<p>This guide calls that pretend PC <b>a computer</b>, as QEMU's own windows do. You can set up as many as you like, each with its own settings and discs.</p>
+
+<h4>What you can do with it</h4>
+
+<ul>
+<li><b>Run Windows 95</b> and its programs in a window or on the full screen.</li>
+<li><b>Play games</b> of that time, including Direct3D games through an emulated 3dfx Voodoo card.</li>
+<li><b>Hear them:</b> there's a Sound Blaster 16.</li>
+<li><b>Go online:</b> the computer shares your machine's network connection.</li>
+<li><b>Keep working:</b> with MWC, the computer runs on your machine's other processor cores and leaves the desktop's core free.</li>
+</ul>
+
+<h4>What you need</h4>
+
+<table>
+<tr><th>You need</th><th>Because</th></tr>
+<tr><td>RISC OS 5 on a Raspberry Pi 4 or an ARMX6</td><td>They are the machines it has been tried on. The Pi 4 is much the faster (<a href="#ch15">Chapter 15</a>).</td></tr>
+<tr><td>!SharedLibs and !MesaLibs 20.3.5-36 or later</td><td>They draw the window. Get them from PackMan.</td></tr>
+<tr><td>About 100 MB of free memory</td><td>For a computer with 64 MB, which suits Windows 95.</td></tr>
+<tr><td>Your own copy of Windows, or another system</td><td>None is supplied.</td></tr>
+<tr><td>!RISC3D (recommended)</td><td>It draws the picture, and 3D games, with your machine's graphics processor.</td></tr>
+<tr><td>MWC 1.18 or later (recommended)</td><td>It lets the computer use the other processor cores. Without it, everything shares one.</td></tr>
+<tr><td>SharedSound, StreamManager and SharedSoundBuffer in !System</td><td>For sound. Without them the computer runs silently.</td></tr>
+<tr><td>A web browser, such as NetSurf or Iris</td><td>Only for reading this guide from QEMU's menu.</td></tr>
+</table>
+
+<div class="box tech"><b class="label">TECHNICAL STUFF</b>QEMU is a well-known open-source emulator that runs on most systems. This is version 10.2.0, the last to support 32-bit ARM computers like ours. It translates the PC's instructions into ARM ones as it goes and keeps the translations, so a loop is only translated once. A 32-bit machine can't run 64-bit systems in QEMU, so those are out.</div>
+
+<h3 class="chapter" id="ch2"><span>2</span> Installing and starting</h3>
+
+<h4>Installing</h4>
+
+<ol class="steps">
+<li>Unzip <code>QEMU-10.2.0-riscos1-beta1.zip</code> with SparkFS or another program that keeps RISC OS file types.</li>
+<li>Drag <b>!QEMU</b> to wherever you keep your applications.</li>
+<li>Install !SharedLibs and !MesaLibs with PackMan, if you haven't got them. Install !RISC3D and MWC too if you can: each has its own instructions.</li>
+</ol>
+
+<h4>Starting</h4>
+
+<p>Double-click <b>!QEMU</b>. Its icon goes on the icon bar and the <b>Choices</b> window opens. That's where you set up and start your computers.</p>
+
+<figure><img src="images/choices.png" alt="The Choices window"><figcaption>The Choices window, with a computer called AgeOfEmpires.</figcaption></figure>
+
+<h4>The icon bar icon</h4>
+
+<p>Click <b>Select</b> on the icon to open the Choices window. Click <b>Menu</b> for this menu:</p>
+
+<figure><img src="images/start-menu.png" alt="The icon bar menu and its Start submenu"><figcaption>The icon bar menu. Start lists your computers.</figcaption></figure>
+
+<table>
+<tr><th>Item</th><th>What it does</th></tr>
+<tr><td>Info</td><td>Move to the arrow to see the program's version, author and licence.</td></tr>
+<tr><td>Help...</td><td>Opens QEMU's short <code>!Help</code> file.</td></tr>
+<tr><td>User guide</td><td>Opens this guide in your web browser. If no browser has been seen yet, QEMU says so.</td></tr>
+<tr><td>Start</td><td>Lists your computers. Choose one to switch it on.</td></tr>
+<tr><td>Choices...</td><td>Opens the Choices window.</td></tr>
+<tr><td>Quit</td><td>Closes Choices and removes the icon. Computers that are on stay on.</td></tr>
+</table>
+
+<figure><img src="images/info-box.png" alt="The About this program box"><figcaption>Info: check the version here before reporting a problem.</figcaption></figure>
+
+<h3 class="chapter" id="ch3"><span>3</span> Finding your way round Choices</h3>
+
+<p>The window shows one computer at a time. Click the arrow button beside its name to choose another.</p>
+
+<figure><img src="images/computers.png" alt="The list of computers"><figcaption>Choosing another computer.</figcaption></figure>
+
+<table>
+<tr><th>Button</th><th>What it does</th></tr>
+<tr><td>New</td><td>A new computer with the usual settings.</td></tr>
+<tr><td>Copy</td><td>A new computer with the same settings as this one. It uses the same discs until you change them.</td></tr>
+<tr><td>Delete</td><td>Forgets this computer, after asking. Its discs are kept.</td></tr>
+<tr><td>Save</td><td>Keeps the settings and closes the window.</td></tr>
+<tr><td>Start</td><td>Keeps the settings and switches the computer on.</td></tr>
+<tr><td>Cancel</td><td>Forgets your changes and closes the window.</td></tr>
+</table>
+
+<div class="box tip"><b class="label">TIP</b>Click Save, Start or Cancel with <b>Adjust</b> to leave the window open.</div>
+
+<h4>The settings</h4>
+
+<table>
+<tr><th>Setting</th><th>What it means</th></tr>
+<tr><td>Processor</td><td>What the computer believes it has: a 486, Pentium, Pentium II or Pentium III. It doesn't change the speed. Pentium suits Windows 95.</td></tr>
+<tr><td>Memory</td><td>64 MB is plenty for Windows 95. It comes out of your machine's free memory while the computer is on.</td></tr>
+<tr><td>Start from</td><td>Hard disc, CD or floppy: which one is tried first.</td></tr>
+<tr><td>Card</td><td>Cirrus Logic 5446, which Windows 95 has a driver for, or a plain VGA card.</td></tr>
+<tr><td>Size, Full screen</td><td>How large the screen is shown (<a href="#ch7">Chapter 7</a>).</td></tr>
+<tr><td>3dfx Voodoo card</td><td>A second graphics card, for 3D games only (<a href="#ch11">Chapter 11</a>).</td></tr>
+<tr><td>Draw 3D with the GPU</td><td>Lets your machine's graphics processor draw for the 3dfx card. Leave it on.</td></tr>
+<tr><td>Sound Blaster 16, Queue</td><td>The sound card, and how much sound is kept ready (<a href="#ch9">Chapter 9</a>).</td></tr>
+<tr><td>Network card</td><td>The network card (<a href="#ch10">Chapter 10</a>).</td></tr>
+<tr><td>Hard disc, Second, CD, Floppy</td><td>The disc images in its drives. Drag files to these boxes.</td></tr>
+<tr><td>Use the other processor cores</td><td>Uses MWC. Untick it to run everything on one core.</td></tr>
+<tr><td>Fast floating point</td><td>Uses your machine's own floating point for the computer's. Untick it only if a program's sums come out wrong.</td></tr>
+<tr><td>Options</td><td>QEMU's own command line options, for experts (<a href="#ch17">Chapter 17</a>).</td></tr>
+</table>
+
+<div class="box rem"><b class="label">REMEMBER</b>Changes to a computer that is on take effect the next time you start it.</div>
+
+<div class="box tip"><b class="label">TIP</b>Run <b>!Help</b> and point at anything in the window to see what it does.</div>
+
+<h2 class="part" id="part2">Part II: Your First Computer<small>From an empty disc to a running system</small></h2>
+
+<h3 class="chapter" id="ch4"><span>4</span> Discs and disc images</h3>
+
+<p>A computer's disc is a file on your own disc, called a <b>disc image</b>. The computer sees a whole hard disc, CD or floppy; you see one file, which you can copy, back up or delete.</p>
+
+<table>
+<tr><th>Kind</th><th>What it is</th></tr>
+<tr><td>qcow2</td><td>QEMU's own hard disc image. It only takes up as much room as has been used, so a 500 MB disc starts at well under 1 MB. The kind to choose.</td></tr>
+<tr><td>Raw</td><td>A hard disc copied byte for byte. It takes its whole size on your disc.</td></tr>
+<tr><td>ISO</td><td>A copy of a CD.</td></tr>
+<tr><td>Floppy image</td><td>A copy of a floppy disc, for example 1,474,560 bytes for a 1.44 MB one.</td></tr>
+</table>
+
+<h4>Making an empty hard disc</h4>
+
+<ol class="steps">
+<li>In Choices, click <b>New</b> and type a name for the computer.</li>
+<li>Click <b>New disc...</b></li>
+<li>Type a size. 500 MB suits Windows 95.</li>
+<li>Drag the file icon to a directory display. The disc is made there, and goes into the computer's <b>Hard disc</b> box.</li>
+</ol>
+
+<figure><img src="images/new-disc.png" alt="The New disc window"><figcaption>Making a 500 MB disc.</figcaption></figure>
+
+<div class="box rem"><b class="label">REMEMBER</b>The new disc is empty, like one fresh from the shop. Windows or DOS has to partition and format it before it can be used. Their set-up discs do that.</div>
+
+<h3 class="chapter" id="ch5"><span>5</span> Installing a system</h3>
+
+<p>Installing works as on a real PC: put the set-up disc in, start from it, and answer its questions.</p>
+
+<ol class="steps">
+<li>Make an empty hard disc (<a href="#ch4">Chapter 4</a>).</li>
+<li>Drag the CD image to the <b>CD</b> box. If your system starts from a floppy, drag that image to the <b>Floppy</b> box.</li>
+<li>Set <b>Start from</b> to CD or Floppy.</li>
+<li>Click <b>Start</b> and follow the instructions on the computer's screen.</li>
+<li>When it has finished, shut it down, set <b>Start from</b> back to Hard disc, and start it again.</li>
+</ol>
+
+<div class="box rem"><b class="label">REMEMBER</b>Many Windows 95 CDs can't start a PC by themselves. They need the start-up floppy that came with them.</div>
+
+<div class="box warn"><b class="label">WARNING</b>This beta has only been run with Windows 95 that was <b>already installed</b> on a disc image. Installing it from its CD, and Windows 98, haven't been tried. If you try, please say how it went.</div>
+
+<h4>Already have a disc image?</h4>
+
+<p>If you have a hard disc image from another emulator, drag it to the <b>Hard disc</b> box and click Start. Use a copy: Windows will find new hardware the first time, and changes its settings to suit.</p>
+
+<h4>Windows 95 on a fast processor</h4>
+
+<p>Windows 95 normally stops with "Windows protection error" on a fast processor. QEMU gets round that, so you don't need Microsoft's or anyone else's patch.</p>
+
+<h3 class="chapter" id="ch6"><span>6</span> Using the computer</h3>
+
+<p>Click <b>Start</b> and the computer's window opens. Each computer that is on has an icon of its own on the icon bar, with its name under it.</p>
+
+<figure><img src="images/windows95.png" alt="Windows 95 in a window"><figcaption>Windows 95. The title bar says how to get the pointer back.</figcaption></figure>
+
+<h4>The pointer</h4>
+
+<p>Click <b>Select</b> in the window to give the computer the pointer. RISC OS's pointer disappears and the computer's own moves instead. Press <b>Menu</b> to get it back.</p>
+
+<h4>The keyboard</h4>
+
+<p>The keyboard goes to the computer while its window has the input focus: click in the window if it hasn't. Every key goes to it but one, <kbd>Shift</kbd>+<kbd>F11</kbd>, which switches to full screen and back.</p>
+
+<h4>The menu</h4>
+
+<figure><img src="images/window-menu.png" alt="The window's menu"><figcaption>The menu over the computer's window.</figcaption></figure>
+
+<table>
+<tr><th>Item</th><th>What it does</th></tr>
+<tr><td>Full screen</td><td>Fills the screen, or goes back to a window.</td></tr>
+<tr><td>Size</td><td>How large the screen is shown in the window.</td></tr>
+<tr><td>Eject</td><td>Takes out the CD or the floppy.</td></tr>
+<tr><td>Send Ctrl-Alt-Delete</td><td>Presses those keys on the computer.</td></tr>
+<tr><td>Pause</td><td>Stops the computer until you choose it again. Its clock stops too.</td></tr>
+<tr><td>Press power button</td><td>Presses its power button. Later systems shut themselves down; Windows 95 takes no notice.</td></tr>
+<tr><td>Reset...</td><td>Restarts it, like the reset button on the front of a PC.</td></tr>
+<tr><td>Switch off...</td><td>Switches it off, as if at the wall.</td></tr>
+</table>
+
+<h4>Closing the window</h4>
+
+<p>Closing the window only hides it: the computer keeps running. Click its icon to see it again. The icon has a menu too, with Choices... and Quit.</p>
+
+<figure><img src="images/pc-icon-menu.png" alt="The running computer's icon bar menu"><figcaption>A running computer's icon and its menu.</figcaption></figure>
+
+<h4>Switching off</h4>
+
+<p>Shut the computer down from inside first. In Windows 95, choose <b>Start</b>, then <b>Shut Down</b>, then <b>OK</b>. The window closes by itself when Windows has finished.</p>
+
+<figure><img src="images/switch-off.png" alt="The question asked before switching off"><figcaption>What you see if you choose Switch off... or Quit.</figcaption></figure>
+
+<div class="box warn"><b class="label">WARNING</b>Switching off without shutting down can lose work, as on a real PC. Windows then runs ScanDisk or offers Safe mode the next time. Shut your computers down before you switch your own machine off, too.</div>
+
+<div class="box try"><b class="label">TRY IT</b>Start your computer, give it the pointer, and get it back with Menu. Press <kbd>Shift</kbd>+<kbd>F11</kbd> twice. Close the window, then click the icon to bring it back.</div>
+
+<h3 class="chapter" id="ch7"><span>7</span> Size and full screen</h3>
+
+<p><b>To fit</b> makes the picture as large as it can be on your screen, up to twice its real size. 100%, 150% and 200% are fixed sizes. Change it from the menu at any time, or set it in Choices.</p>
+
+<figure><img src="images/size-menu.png" alt="The Size menu"><figcaption>Choosing a size.</figcaption></figure>
+
+<p><kbd>Shift</kbd>+<kbd>F11</kbd> fills the screen, with black at the sides if the shapes differ. Your screen mode isn't changed. Tick <b>Full screen</b> in Choices to have the computer start that way.</p>
+
+<figure><img src="images/full-screen.png" alt="Windows 95 on the full screen"><figcaption>Windows 95 on the full screen.</figcaption></figure>
+
+<div class="box tip"><b class="label">TIP</b>In full screen, press <b>Menu</b> to get the pointer and the menu, just as in a window.</div>
+
+<h2 class="part" id="part3">Part III: Doing More<small>CDs, sound, the network and games</small></h2>
+
+<h3 class="chapter" id="ch8"><span>8</span> CDs and floppies</h3>
+
+<p>While a computer is on, drop an ISO or a floppy image on its window to put it in the drive. Choose <b>Eject</b> from the menu to take it out. The computer notices as if you'd changed a real disc.</p>
+<p>You can also set them in Choices, so that they're in the drives when it starts.</p>
+
+<div class="box rem"><b class="label">REMEMBER</b>Hard discs can't be changed while the computer is on. Set them in Choices.</div>
+
+<h4>Getting files into the computer</h4>
+
+<ul>
+<li><b>On a CD:</b> put the files in an ISO image and drop it on the window. This is the simplest way.</li>
+<li><b>Over the network:</b> download them with the computer's own web browser (<a href="#ch10">Chapter 10</a>).</li>
+<li><b>On a floppy image,</b> for something small.</li>
+</ul>
+
+<h3 class="chapter" id="ch9"><span>9</span> Sound</h3>
+
+<p>The computer has a Sound Blaster 16, which Windows 95 and most DOS games know. Its sound goes through SharedSoundBuffer, so it mixes with other programs'.</p>
+<p>DOS games may ask for its settings: address 220, IRQ 5, DMA 1, high DMA 5.</p>
+
+<h4>If the sound breaks up</h4>
+
+<p>Raise <b>Queue</b> in Choices from 120 to 200. More sound is then kept ready, and it is heard that much later.</p>
+
+<div class="box rem"><b class="label">REMEMBER</b>It plays sound but can't record it.</div>
+
+<h3 class="chapter" id="ch10"><span>10</span> The network</h3>
+
+<p>The computer has an AMD PCnet network card, which Windows 95 has a driver for. It shares your machine's connection: the computer can reach the internet and your own network, but nothing can reach it from outside.</p>
+
+<figure><img src="images/internet.png" alt="Internet Explorer 4 in Windows 95"><figcaption>Internet Explorer 4 showing a web page.</figcaption></figure>
+
+<h4>Setting up Windows 95</h4>
+
+<ol class="steps">
+<li>Open <b>Control Panel</b>, then <b>Network</b>.</li>
+<li>Add the TCP/IP protocol from Microsoft, if it isn't in the list.</li>
+<li>In TCP/IP's properties, choose <b>Obtain an IP address automatically</b>.</li>
+<li>Restart Windows when it asks.</li>
+</ol>
+
+<div class="box rem"><b class="label">REMEMBER</b>Browsers from the 1990s can't open most of today's web sites, which are secured in ways they don't know. <code>http://frogfind.com</code> is made for them.</div>
+
+<div class="box warn"><b class="label">WARNING</b>Windows 95 has had no security fixes for a very long time. Don't type passwords into it, or use it for anything private.</div>
+
+<div class="box tech"><b class="label">TECHNICAL STUFF</b>The computer's address is 10.0.2.15, and 10.0.2.2 is your own machine. Addresses are given out by QEMU, and connections leave through RISC OS's own sockets, so nothing needs setting up. <code>ping</code> may not work beyond your machine.</div>
+
+<h3 class="chapter" id="ch11"><span>11</span> Games and the 3dfx card</h3>
+
+<p>Most games of the time draw everything with the processor, and need nothing special. Age of Empires and Age of Empires II are like that.</p>
+
+<figure><img src="images/age.png" alt="Age of Empires in a window"><figcaption>Age of Empires: about 50 frames a second on a Raspberry Pi 4.</figcaption></figure>
+
+<figure><img src="images/age2.png" alt="Age of Empires II in a window"><figcaption>Age of Empires II, at 1024x768.</figcaption></figure>
+
+<p>Others can use a 3D card. Tick <b>3dfx Voodoo card</b> in Choices to add one. It works beside the ordinary graphics card, as the real ones did: Windows uses the ordinary card, and a game takes over the screen with the 3dfx when it starts.</p>
+
+<h4>Setting it up</h4>
+
+<ol class="steps">
+<li>Shut the computer down, tick <b>3dfx Voodoo card</b> and start it again. Windows finds new hardware.</li>
+<li>Give it 3dfx's own driver for a Voodoo 1. It isn't supplied. Version 3.01.00 works in Windows 95.</li>
+<li>Install DirectX if the game needs it. Most come with it.</li>
+<li>Choose the 3dfx or Direct3D version in the game's own settings.</li>
+</ol>
+
+<div class="box rem"><b class="label">REMEMBER</b>Windows goes on naming the Cirrus Logic card as its display. That's right: the 3dfx card only does 3D.</div>
+
+<figure><img src="images/populous.png" alt="Populous drawn by the processor"><figcaption>Populous: The Beginning, drawn by the computer's processor.</figcaption></figure>
+
+<figure><img src="images/populous-3dfx.png" alt="Populous drawn by the 3dfx card"><figcaption>The same place drawn by the 3dfx card, with smoother textures.</figcaption></figure>
+
+<div class="box tip"><b class="label">TIP</b>The 3dfx version looks better, but it isn't always faster. Populous runs at about 20 frames a second drawn by the processor and 15 with the card, because working out the 3D shapes costs more than drawing them. Try both.</div>
+
+<h3 class="chapter" id="ch12"><span>12</span> Several computers</h3>
+
+<p>You can have more than one computer on at a time, if you have the memory. Each is a program of its own, with its own window and icon.</p>
+<p>Two computers can't have the same hard disc at once. To have two alike, make a copy of the disc image and use <b>Copy</b> in Choices.</p>
+
+<h4>Starting one without Choices</h4>
+
+<p>Put this in an Obey file, with the name of your computer, and double-click it:</p>
+<p><code>Run &lt;QEMU$Dir&gt;.!Run @Windows95</code></p>
+
+<p>Open the directory !QEMU is in first, so that RISC OS knows where it is. A space or other unusual character in a name becomes <code>_</code>: look in <code>&lt;Choices$Write&gt;.QEMU.Machines</code> for the exact names.</p>
+
+<h2 class="part" id="part4">Part IV: Looking After Things<small>Safe discs and good speed</small></h2>
+
+<h3 class="chapter" id="ch13"><span>13</span> Keeping your discs safe</h3>
+
+<ul>
+<li><b>Shut the computer down</b> before copying its disc image. A copy made while it's on may not work.</li>
+<li><b>Keep a copy</b> of the image once your system is set up. If anything goes wrong, copy it back.</li>
+<li><b>Leave room</b> on your own disc. A qcow2 image grows as the computer uses it, up to its full size.</li>
+</ul>
+
+<div class="box warn"><b class="label">WARNING</b>This is a beta. Don't keep the only copy of anything that matters on a disc image.</div>
+
+<div class="box tech"><b class="label">TECHNICAL STUFF</b>Small writes to a disc can wait in memory for up to a second, which makes Windows much quicker to start. They're written when the computer is shut down or switched off, or asks for it. If your own machine loses power, that last second can be lost.</div>
+
+<h3 class="chapter" id="ch14"><span>14</span> The clock</h3>
+
+<p>The computer's clock is set from yours when it starts. It keeps time by itself after that, but stops while the computer is paused.</p>
+
+<h3 class="chapter" id="ch15"><span>15</span> How fast is it?</h3>
+
+<p>These were measured with beta 1 and Windows 95, with MWC 1.20 and RISC3D, once each.</p>
+
+<table>
+<tr><th></th><th>Raspberry Pi 4</th><th>ARMX6</th></tr>
+<tr><td>Windows 95 ready to use</td><td>about 26 seconds</td><td>about a minute</td></tr>
+<tr><td>Age of Empires, battle, 800x600</td><td>50-54 frames a second</td><td>6-9</td></tr>
+<tr><td>Age of Empires II, town, 1024x768</td><td>35-39</td><td>about 5</td></tr>
+<tr><td>Populous, village, 640x480</td><td>20</td><td>3</td></tr>
+<tr><td>The same, with the 3dfx card</td><td>15</td><td>2</td></tr>
+</table>
+
+<p>So a Pi 4 plays games of about 1997 to 1999 well. The ARMX6 runs Windows and ordinary programs, but is too slow for games like these.</p>
+
+<h4>Making it faster</h4>
+
+<ul>
+<li>Use <b>MWC</b> and <b>RISC3D</b>. MWC doesn't make the computer itself much faster, but it keeps it from holding up your desktop, and the other way round.</li>
+<li>Leave <b>Fast floating point</b> ticked.</li>
+<li>Choose a smaller screen or fewer details in the game.</li>
+<li>Turn off the game's music: working it out can take a quarter of the processor's time.</li>
+</ul>
+
+<h2 class="part" id="part5">Part V: The Part of Tens<small>Quick answers</small></h2>
+
+<h3 class="chapter" id="ch16"><span>16</span> Ten problems and what to do about them</h3>
+
+<table>
+<tr><th>Problem</th><th>What to do</th></tr>
+<tr><td>"The computer couldn't be started"</td><td>The box gives QEMU's reason. "No such file or directory" means a disc image has been moved or renamed: drag it to its box again.</td></tr>
+<tr><td>"QEMU needs !SharedLibs and !MesaLibs"</td><td>Install them with PackMan, then open <code>!Boot.Resources</code> once or restart.</td></tr>
+<tr><td>The pointer has disappeared</td><td>The computer has it. Press <b>Menu</b>.</td></tr>
+<tr><td>The keyboard does nothing</td><td>Click in the computer's window.</td></tr>
+<tr><td>"No bootable device"</td><td>The disc in <b>Start from</b> is empty or can't start a PC. Check the boxes and Start from.</td></tr>
+<tr><td>Windows runs ScanDisk, or offers Safe mode</td><td>It wasn't shut down last time. Let ScanDisk finish and choose Normal.</td></tr>
+<tr><td>No sound</td><td>Check that Sound Blaster 16 is ticked, that the sound modules are in !System, and the volume in Windows and in RISC OS.</td></tr>
+<tr><td>The desktop is slow while it runs</td><td>Install MWC and tick <b>Use the other processor cores</b>.</td></tr>
+<tr><td>Windows stops at "Please wait while your computer shuts down"</td><td>Seen once. Wait a minute, then choose <b>Switch off...</b>.</td></tr>
+<tr><td>It doesn't answer when you choose Switch off...</td><td>Wait five seconds and choose it again. QEMU then offers to end it.</td></tr>
+</table>
+
+<figure><img src="images/cant-start.png" alt="A box saying why a computer couldn't start"><figcaption>This disc image isn't where it was.</figcaption></figure>
+
+<div class="box tip"><b class="label">TIP</b>If you report a problem, send the log with it: <code>&lt;Wimp$ScrapDir&gt;.qemulog</code>. A second computer writes <code>qemulog2</code>, and so on. Each start replaces the last one's log, so copy it first.</div>
+
+<h3 class="chapter" id="ch17"><span>17</span> Ten things for experienced users</h3>
+
+<ol>
+<li><b>Options:</b> the box takes QEMU's own options, as described at <code>www.qemu.org/docs</code>. They're added after the ones from the window.</li>
+<li><b>A whole command line:</b> <code>!QEMU -m 64 ...</code> in an Obey file uses only what you give it. File names are in Unix form there: <code>/SDFS::Name.$/PC/disc.qcow2</code>.</li>
+<li><b>Settings</b> are one text file for each computer in <code>&lt;Choices$Write&gt;.QEMU.Machines</code>.</li>
+<li><b>What runs where:</b> the emulated processor, the devices and discs, and the 3dfx card each have a thread. MWC runs them on the other cores; only the window and the operating system's own calls need core 0.</li>
+<li><b>Floating point:</b> sums in single and double precision go straight to the ARM's VFP. Anything unusual (infinities, extended precision, odd rounding) is done exactly, in software.</li>
+<li><b>The Windows 95 delay loop:</b> QEMU makes an empty <code>LOOP</code> take 20 billionths of a second a turn at first. <code>QEMU$LoopTime</code> changes that; 0 turns it off.</li>
+<li><b>Disc writes:</b> <code>QEMU$DiscDelay</code> is how long small ones may wait, in thousandths of a second. 1000 if not set, 0 for none.</li>
+<li><b>Turning things off:</b> set <code>QEMU$MWC</code>, <code>QEMU$X87</code> or <code>QEMU$NEON</code> to 0. They apply to computers started afterwards.</li>
+<li><b>Only PCs:</b> QEMU can be built for other computers, but this one has the 32-bit PC alone.</li>
+<li><b>Source:</b> all of it is published beside the program, under the GNU General Public Licence, version 2. <code>!QEMU.Licences</code> has the rest.</li>
+</ol>
+
+<h2 class="part" id="appA">Appendix: keys, mouse and menus</h2>
+
+<h4>In a computer's window</h4><table>
+<tr><th>Do this</th><th>And</th></tr>
+<tr><td>Select</td><td>Gives the computer the pointer</td></tr>
+<tr><td>Menu</td><td>Takes the pointer back and opens the menu</td></tr>
+<tr><td><kbd>Shift</kbd>+<kbd>F11</kbd></td><td>Full screen and back</td></tr>
+<tr><td>Drop an ISO or floppy image on it</td><td>Puts it in the drive</td></tr>
+<tr><td>Close</td><td>Hides the window; the computer keeps running</td></tr>
+</table><h4>On the icon bar</h4><table>
+<tr><th>Do this</th><th>And</th></tr>
+<tr><td>Select on the plain QEMU icon</td><td>Opens Choices</td></tr>
+<tr><td>Select on a computer's icon</td><td>Shows its window</td></tr>
+<tr><td>Menu on either</td><td>Opens its menu</td></tr>
+</table><h4>Menus</h4><table>
+<tr><th>Menu</th><th>Items</th></tr>
+<tr><td>QEMU's icon</td><td>Info, Help..., User guide, Start, Choices..., Quit</td></tr>
+<tr><td>A computer's icon</td><td>Info, Help..., User guide, Choices..., Quit</td></tr>
+<tr><td>A computer's window</td><td>Full screen, Size, Eject, Send Ctrl-Alt-Delete, Pause, Press power button, Reset..., Switch off...</td></tr>
+</table><h4>In Choices</h4><table>
+<tr><th>Key</th><th>Does</th></tr>
+<tr><td><kbd>Return</kbd></td><td>Start</td></tr>
+<tr><td><kbd>Escape</kbd></td><td>Cancel</td></tr>
+</table>
+<p class="small">QEMU is by Fabrice Bellard and the QEMU team. The RISC OS port, the Choices window and the 3dfx card's OpenGL drawing are &copy; 2026 Andrew Youll; written with Claude as a coding assistant. Windows, Internet Explorer and Age of Empires are Microsoft's, Populous is Electronic Arts', and 3dfx and Voodoo were 3dfx Interactive's. They're shown here running on QEMU, and none is supplied with it.</p>
+</main>
+</body>
+</html>

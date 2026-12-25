@@ -1,0 +1,880 @@
+From a12e161c91c95f9eee96ecac82a756f56e7ad3f8 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 21:26:34 +0000
+Subject: [PATCH 32/34] voodoo: works with 3dfx's Windows 95 driver and
+ Direct3D
+
+The driver's own tests of the card now pass when OpenGL draws: depth written
+by the PC, the dither pattern, six bits of green in textures. Triangles'
+coordinates wrap to 12.4 bits, as Glide counts on, and the other register
+layout has a quick path. Registers are written straight from the TLB entry.
+Drawing starts before the picture is complete, and only the rows the PC
+reads come back from the GPU. The card can be in a saved machine.
+
+RISC OS: the card stops drawing before the window ends OpenGL, which crashed
+on quitting. If QEMU doesn't answer to Quit, a second one ends it, with what
+it was doing in the log.
+---
+ accel/tcg/cputlb.c              |  21 ++++
+ hw/display/voodoo/voodoo-gl.c   | 184 ++++++++++++++++++++++++++------
+ hw/display/voodoo/voodoo-gl.h   |   5 +-
+ hw/display/voodoo/voodoo-nogl.c |   4 +-
+ hw/display/voodoo/voodoo.c      | 127 ++++++++++++++++++++--
+ hw/display/voodoo/voodoo_emu.c  |  24 +++--
+ hw/display/voodoo/voodoo_emu.h  |   5 +-
+ include/hw/core/cpu.h           |   7 ++
+ ui/riscos-present.c             |   4 +
+ ui/riscos.c                     |  23 +++-
+ ui/riscos.h                     |   2 +
+ 11 files changed, 358 insertions(+), 48 deletions(-)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 172aca1..1a316f2 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -1157,6 +1157,9 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
+     full = &desc->fulltlb[index];
+     full->xlat_section = iotlb - addr_page;
+     full->phys_addr = paddr_page;
++    full->direct = section->mr->direct_write && write_flags == TLB_MMIO &&
++                   !(wp_flags & BP_MEM_WRITE) ? section->mr : NULL;
++    full->direct_offset = full->xlat_section & TARGET_PAGE_MASK;
+ 
+     /* Now calculate the new entry */
+     tn.addend = addend - addr_page;
+@@ -2855,6 +2858,21 @@ static void do_st2_mmu(CPUState *cpu, vaddr addr, uint16_t val,
+     do_st_1(cpu, &l.page[1], b, l.mmu_idx, ra);
+ }
+ 
++/* A 3D card's registers: tens of thousands of writes a picture */
++static inline bool direct_st4(CPUState *cpu, vaddr addr, uint32_t val, MemOpIdx oi)
++{
++    int mmu_idx = get_mmuidx(oi);
++    uintptr_t index = tlb_index(cpu, mmu_idx, addr);
++    CPUTLBEntryFull *full = &cpu->neg.tlb.d[mmu_idx].fulltlb[index];
++    uint64_t cmp = tlb_addr_write(tlb_entry(cpu, mmu_idx, addr));
++
++    if ((addr & 3) || !tlb_hit(cmp, addr) || !full->direct || (get_memop(oi) & MO_BSWAP) != MO_LE) {
++        return false;
++    }
++    full->direct->direct_write(full->direct->opaque, full->direct_offset + addr, val, 4);
++    return true;
++}
++
+ static void do_st4_mmu(CPUState *cpu, vaddr addr, uint32_t val,
+                        MemOpIdx oi, uintptr_t ra)
+ {
+@@ -2866,6 +2884,9 @@ static void do_st4_mmu(CPUState *cpu, vaddr addr, uint32_t val,
+         stl_he_p(ram, val);
+         return;
+     }
++    if (direct_st4(cpu, addr, val, oi)) {
++        return;
++    }
+     cpu_req_mo(cpu, TCG_MO_LD_ST | TCG_MO_ST_ST);
+     crosspage = mmu_lookup(cpu, addr, oi, ra, MMU_DATA_STORE, &l);
+     if (likely(!crosspage)) {
+diff --git a/hw/display/voodoo/voodoo-gl.c b/hw/display/voodoo/voodoo-gl.c
+index 0d77a53..26317a8 100644
+--- a/hw/display/voodoo/voodoo-gl.c
++++ b/hw/display/voodoo/voodoo-gl.c
+@@ -30,15 +30,23 @@
+ #include "voodoo_def.h"
+ #include "voodoo-gl.h"
+ 
+-#define ARENAS      3
+-#define MAX_VERTS   (3 * 8192)
+-#define MAX_CMDS    4096
++#define ARENAS      24
++#define MAX_VERTS   6000
++#define MAX_CMDS    256
+ #define SLOTS       1024
+ #define SHADERS     256
++#define EARLY 48                /* commands */
++#define BAND 32                 /* rows */
+ #define PAGE_BITS   10          /* of texture memory, to see what was written */
+ #define MAX_W       1024
+ #define MAX_H       1024
+ 
++#ifdef __riscos__
++extern void (*rop_before_quit)(void);   /* ui/riscos-present.c */
++extern void (*rop_where)(char *buf, size_t size);
++static void vgl_where(char *buf, size_t size);
++#endif
++
+ typedef struct {
+     float x, y, z;
+     float col[4];
+@@ -91,6 +99,7 @@ typedef struct {
+             UINT16 *to;
+             int stride;
+             UINT32 fbz;
++            int yorigin;
+         } read;
+         void *blit;
+         UINT8 *fog;
+@@ -124,8 +133,9 @@ static struct {
+     UINT32 page[2][(4 << 20) >> PAGE_BITS];
+     UINT32 texgen, palgen, palsum[2], foggen, fogsum;
+     bool drawn[3], aux_drawn;   /* the GPU has something newer than fbi.ram */
++    UINT64 got[3];              /* bands of it that have been fetched */
+     bool front_drawn;
+-    UINT32 aux_fbz;
++    UINT32 aux_fbz, fbz[3];      /* fbzMode of the last thing drawn */
+     UINT8 *mask[3];             /* pixels the PC wrote */
+     int x0[3], y0[3], x1[3], y1[3];
+     int mw, mh;
+@@ -140,6 +150,8 @@ static struct {
+     Arena *arena[ARENAS];
+     int put, take;              /* counts; put - take are waiting */
+     int swaps;
++    int at, of;                 /* of the batch being drawn, for vgl_where() */
++    bool busy;
+     bool started, stop, failed, ready;
+     /* pictures: the one being written is never the newest */
+     UINT32 *pic[2];
+@@ -150,12 +162,14 @@ static struct {
+     int64_t us_gl, us_read, us_wait;
+ } q;
+ 
++static void show(voodoo_state *v, int b);
++
+ static Arena *next_arena(void)
+ {
+     int64_t t = g_get_monotonic_time();
+ 
+     qemu_mutex_lock(&q.lock);
+-    while (q.put - q.take >= ARENAS - 1 && !q.failed) {
++    while ((q.put - q.take >= ARENAS - 1 || q.swaps > 2) && !q.failed) {
+         qemu_cond_wait(&q.done, &q.lock);
+     }
+     qemu_mutex_unlock(&q.lock);
+@@ -342,14 +356,20 @@ static void flush_pixels(voodoo_state *v, int b)
+     f.x0[b] = f.y0[b] = INT_MAX;
+     f.x1[b] = f.y1[b] = 0;
+     f.drawn[b] = true;
++    f.got[b] = 0;
++    f.fbz[b] = 0;
+     if (b == v->fbi.frontbuf) {
+         f.front_drawn = true;
+     }
+ }
+ 
+-void vgl_read_buffer(voodoo_state *v, int which)
++/*
++ * What the GPU has drawn, to the card's memory: the rows around ROW, or all
++ * of them (-1). A game's pointer needs only a few.
++ */
++void vgl_read_buffer(voodoo_state *v, int which, int row)
+ {
+-    int b;
++    int b, y0 = 0, y1;
+     Cmd *c;
+     UINT32 off;
+ 
+@@ -361,13 +381,28 @@ void vgl_read_buffer(voodoo_state *v, int which)
+         f.aux_drawn = false;
+         b = 3;
+         off = v->fbi.auxoffs;
++        y1 = f.mh;
+     } else {
+         b = colour_buffer(v, which);
+         flush_pixels(v, b);
+         if (!f.drawn[b]) {
+             return;
+         }
+-        f.drawn[b] = false;
++        y1 = f.mh;
++        if (row >= y1) {
++            return;
++        }
++        if (row >= 0) {
++            if (f.got[b] >> (row / BAND) & 1) {
++                return;
++            }
++            f.got[b] |= 1ull << (row / BAND);
++            y0 = row / BAND * BAND;
++            y1 = MIN(y0 + BAND, y1);
++        } else {
++            f.drawn[b] = false;
++            f.got[b] = 0;
++        }
+         off = v->fbi.rgboffs[b];
+     }
+     if (off + (size_t)v->fbi.rowpixels * f.mh * 2 > v->fbi.mask + 1 || v->fbi.rowpixels < f.mw) {
+@@ -375,15 +410,60 @@ void vgl_read_buffer(voodoo_state *v, int which)
+     }
+     c = command(v, C_READ, b);
+     c->sw = f.mw;
+-    c->sh = f.mh;
++    c->sy = y0;
++    c->sh = y1 - y0;
+     c->read.to = (UINT16 *)(v->fbi.ram + off);
+     c->read.stride = v->fbi.rowpixels;
+-    c->read.fbz = f.aux_fbz;
++    c->read.fbz = which == 2 ? f.aux_fbz : f.fbz[b];
++    c->read.yorigin = v->fbi.yorigin;
+     finish(v);
+ }
+ 
+ /* ---- textures ---- */
+ 
++void vgl_save(voodoo_state *v)
++{
++    int i;
++
++    if (v->ogl && f.a) {
++        for (i = 0; i < 3; i++) {
++            vgl_read_buffer(v, i, -1);
++        }
++        finish(v);
++    }
++}
++
++void vgl_load(voodoo_state *v)
++{
++    int i, x, y, w = MIN(v->fbi.width, MAX_W), h = MIN(v->fbi.height, MAX_H);
++
++    if (!f.a) {
++        return;
++    }
++    finish(v);
++    memset(f.drawn, 0, sizeof f.drawn);
++    f.aux_drawn = false;
++    f.same = false;
++    vgl_changed = true;
++    for (i = 0; i < 2; i++) {
++        for (x = 0; x < ARRAY_SIZE(f.page[i]); x++) {
++            f.page[i][x] = f.stamp + 1;
++        }
++    }
++    f.stamp++;
++    f.texgen++;
++    f.palgen = 0;
++    /* both pictures, but not the depth: that comes with the next one */
++    for (i = 0; i < 2; i++) {
++        for (y = 0; y < h; y++) {
++            for (x = 0; x < w; x++) {
++                vgl_wrote_pixel(v, i, x, y, true, false);
++            }
++        }
++    }
++    show(v, v->fbi.frontbuf);
++}
++
+ void vgl_texture_written(UINT32 address, int tmu)
+ {
+     f.page[tmu][address >> PAGE_BITS] = ++f.stamp;
+@@ -575,6 +655,9 @@ static void new_draw(voodoo_state *v, const Regs *r)
+     int i;
+ 
+     flush_pixels(v, r->buf);
++    if (f.a->nc >= EARLY) {
++        kick(v);                /* so it's being drawn while the PC goes on */
++    }
+     for (i = 0; i < r->texcount; i++) {
+         if (v->tmu[i].lodmin < (8 << 8)) {
+             use_texture(v, i, &tu[i]);
+@@ -664,6 +747,15 @@ void vgl_set_param(UINT32 regnum, UINT32 chips, UINT32 data)
+     }
+ }
+ 
++/*
++ * A corner's coordinate: 12.4 bits. Glide rounds to 16ths by adding 3 << 18,
++ * and leaves that in; the card doesn't see it.
++ */
++static inline float corner(float x)
++{
++    return fabsf(x) < 100000000.0f ? (INT16)(int)(x * 16) * (1.0f / 16) : 0;
++}
++
+ /* What OpenGL can't do: in the card's memory, as if the PC had written it */
+ static void soft_triangle(voodoo_state *v)
+ {
+@@ -673,18 +765,15 @@ static void soft_triangle(voodoo_state *v)
+     if (which > 1) {
+         return;
+     }
+-    vgl_read_buffer(v, which);
++    vgl_read_buffer(v, which, -1);
+     if (FBZMODE_ENABLE_DEPTHBUF(v->reg[fbzMode].u)) {
+-        vgl_read_buffer(v, 2);
++        vgl_read_buffer(v, 2, -1);
+     }
+     voodoo_fill_in(v);
+     triangle(v);
+     for (i = 0; i < 3; i++) {
+-        float px = vgl_param[0][P_AX + 2 * i], py = vgl_param[0][P_AY + 2 * i];
++        float px = corner(vgl_param[0][P_AX + 2 * i]), py = corner(vgl_param[0][P_AY + 2 * i]);
+ 
+-        if (!(fabsf(px) < 5000) || !(fabsf(py) < 5000)) {
+-            return;
+-        }
+         if (FBZMODE_Y_ORIGIN(v->reg[fbzMode].u)) {
+             py = v->fbi.yorigin + 1 - py;
+         }
+@@ -736,6 +825,8 @@ static void look_at_registers(voodoo_state *v)
+         new_draw(v, &r);
+     }
+     f.drawn[r.buf] = true;
++    f.got[r.buf] = 0;
++    f.fbz[r.buf] = r.fbz;
+     if (r.buf == v->fbi.frontbuf) {
+         f.front_drawn = true;
+     }
+@@ -761,15 +852,9 @@ void vgl_triangle(voodoo_state *v)
+ 
+     v->reg[fbiTrianglesOut].u++;
+     q.n_tri++;
+-    /* The card's corners are in 16ths */
+     for (i = 0; i < 3; i++) {
+-        x[i] = p[P_AX + 2 * i];
+-        y[i] = p[P_AY + 2 * i];
+-        if (!(fabsf(x[i]) < 4096) || !(fabsf(y[i]) < 4096)) {
+-            return;
+-        }
+-        x[i] = (int)(x[i] * 16) * (1.0f / 16);
+-        y[i] = (int)(y[i] * 16) * (1.0f / 16);
++        x[i] = corner(p[P_AX + 2 * i]);
++        y[i] = corner(p[P_AY + 2 * i]);
+     }
+     if (vgl_changed || !f.same || f.a->nv + 3 > MAX_VERTS) {
+         if (f.a->nv + 3 > MAX_VERTS) {
+@@ -866,6 +951,8 @@ void vgl_fastfill(voodoo_state *v)
+     c->fill.depth = depth_const(fbz, v->reg[zaColor].u & 0xffff);
+     if (c->fill.rgb) {
+         f.drawn[b] = true;
++        f.got[b] = 0;
++        f.fbz[b] = fbz;
+         if (b == v->fbi.frontbuf) {
+             f.front_drawn = true;
+         }
+@@ -925,13 +1012,19 @@ bool vgl_frame(unsigned *serial, int w, int h, void *dest, int pitch)
+     return ok;
+ }
+ 
++static G_GNUC_UNUSED void vgl_where(char *buf, size_t size)
++{
++    snprintf(buf, size, "%d batches sent, %d drawn, %d swaps waiting, drawing %s (%d of %d)",
++             q.put, q.take, q.swaps, q.busy ? "now" : "nothing", q.at, q.of);
++}
++
+ void vgl_statistics(char *buf, size_t size, int ms)
+ {
+     unsigned n = MAX(q.n_show, 1);
+ 
+     snprintf(buf, size, "%.1f pictures a second; each %u triangles in %u draws, %u textures, %u pixel boxes, "
+              "%u reads; %.1f ms drawing, %.1f ms reading back, %.1f ms the PC waited",
+-             q.n_show * 1000.0 / ms, q.n_tri / n, q.n_draw / n, q.n_tex / n, q.n_blit / n, q.n_read,
++             q.n_show * 1000.0 / ms, q.n_tri / n, q.n_draw / n, q.n_tex / n, q.n_blit / n, q.n_read / n,
+              q.us_gl / 1000.0 / n, q.us_read / 1000.0 / n, q.us_wait / 1000.0 / n);
+     q.n_show = q.n_tri = q.n_draw = q.n_tex = q.n_blit = q.n_read = 0;
+     q.us_gl = q.us_read = q.us_wait = 0;
+@@ -991,6 +1084,7 @@ typedef struct {
+ } Shader;
+ 
+ static struct {
++    GLint rgb565;
+     EGLDisplay dpy;
+     EGLContext ctx;
+     EGLSurface surf;
+@@ -1395,7 +1489,7 @@ static void gl_texture(Cmd *c)
+ 
+     switch (c->tex.format) {
+     case 10:
+-        internal = GL_RGB5, fmt = GL_RGB, type = GL_UNSIGNED_SHORT_5_6_5;
++        internal = g.rgb565, fmt = GL_RGB, type = GL_UNSIGNED_SHORT_5_6_5;
+         break;
+     case 11:
+         internal = GL_RGB5_A1, fmt = GL_BGRA, type = GL_UNSIGNED_SHORT_1_5_5_5_REV;
+@@ -1612,11 +1706,28 @@ static void gl_read(const Cmd *c)
+         }
+     } else {
+         const UINT32 *s = g.rd;
++        int h = MIN(c->sh, g.h - c->sy);
++        const UINT8 *dither = !FBZMODE_ENABLE_DITHERING(c->read.fbz) ? NULL :
++                              FBZMODE_DITHER_TYPE(c->read.fbz) ? dither2_lookup : dither4_lookup;
+ 
+         to_buffer(c->buf);
+-        glReadPixels(0, 0, g.w, g.h, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, g.rd);
+-        for (y = 0; y < g.h; y++) {
++        glReadPixels(0, c->sy, g.w, h, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, g.rd);
++        for (y = c->sy; y < c->sy + h; y++) {
+             UINT16 *d = c->read.to + (size_t)y * c->read.stride;
++            /*
++             * The GPU's picture isn't dithered, and looks the better for it.
++             * But 3dfx's driver knows the chip by its pattern.
++             */
++            if (dither) {
++                int row = FBZMODE_Y_ORIGIN(c->read.fbz) ? c->read.yorigin - y : y;
++                const UINT8 *t = &dither[(row & 3) << 11];
++                for (x = 0; x < g.w; x++, s++) {
++                    const UINT8 *l = &t[(x & 3) << 1];
++                    d[x] = l[(*s >> 16 & 0xff) << 3] << 11 |
++                           l[((*s >> 8 & 0xff) << 3) + 1] << 5 | l[(*s & 0xff) << 3];
++                }
++                continue;
++            }
+             for (x = 0; x < g.w; x++) {
+                 UINT32 p = *s++;
+                 d[x] = (p >> 8 & 0xf800) | (p >> 5 & 0x07e0) | (p >> 3 & 0x1f);
+@@ -1674,6 +1785,7 @@ static void run_arena(Arena *a)
+     for (i = 0; i < a->nc; i++) {
+         Cmd *c = &a->c[i];
+ 
++        q.at = i;
+         switch (c->op) {
+         case C_DRAW:
+             if (!own) {
+@@ -1707,9 +1819,7 @@ static void run_arena(Arena *a)
+             break;
+         }
+     }
+-    if (a->nc && a->c[a->nc - 1].op != C_SHOW && a->c[a->nc - 1].op != C_READ) {
+-        glFlush();
+-    }
++    /* (No glFlush: a GPU that draws in tiles would do the picture in pieces) */
+     q.us_gl += g_get_monotonic_time() - t - (q.us_read - r);
+ }
+ 
+@@ -1760,6 +1870,10 @@ static bool start_gl(void)
+     glDisable(GL_CULL_FACE);
+     glDisable(GL_DITHER);
+     g.bound = -1;
++    /* GL_RGB5 may keep five bits of green, and the driver's test of the
++       card's texture memory needs all six */
++    g.rgb565 = strstr((const char *)glGetString(GL_EXTENSIONS) ?: "",
++                      "GL_ARB_ES2_compatibility") ? 0x8d62 /* GL_RGB565 */ : GL_RGB8;
+     return true;
+ }
+ 
+@@ -1782,7 +1896,10 @@ static void *gl_thread(void *unused)
+         }
+         a = q.arena[q.take % ARENAS];
+         qemu_mutex_unlock(&q.lock);
++        q.of = a->nc;
++        q.busy = true;
+         run_arena(a);
++        q.busy = false;
+         qemu_mutex_lock(&q.lock);
+         q.take++;
+         if (a->show) {
+@@ -1825,6 +1942,11 @@ bool vgl_init(void)
+         return false;
+     }
+     next_arena();
++#ifdef __riscos__
++    /* the window ends OpenGL for the whole program */
++    rop_before_quit = vgl_quit;
++    rop_where = vgl_where;
++#endif
+     return true;
+ }
+ 
+diff --git a/hw/display/voodoo/voodoo-gl.h b/hw/display/voodoo/voodoo-gl.h
+index 665ee70..1650103 100644
+--- a/hw/display/voodoo/voodoo-gl.h
++++ b/hw/display/voodoo/voodoo-gl.h
+@@ -12,6 +12,8 @@
+ /* All but vgl_frame() and vgl_front_waiting() are for the emulated CPU's thread. */
+ bool vgl_init(void);
+ void vgl_quit(void);
++void vgl_save(voodoo_state *v);     /* what the GPU has, to the card's memory */
++void vgl_load(voodoo_state *v);     /* and the other way: all of it is new */
+ 
+ /*
+  * A triangle's registers, fvertexAx to fdWdY in their order, as floats: the
+@@ -21,6 +23,7 @@ void vgl_quit(void);
+ extern float vgl_param[3][VGL_PARAMS];
+ /* Set when any other register, texture memory or pixel is written */
+ extern bool vgl_changed;
++extern UINT8 dither4_lookup[256 * 16 * 2], dither2_lookup[256 * 16 * 2];
+ void vgl_set_param(UINT32 regnum, UINT32 chips, UINT32 data);
+ 
+ void vgl_triangle(voodoo_state *v);
+@@ -30,7 +33,7 @@ void vgl_texture_written(UINT32 address, int tmu);
+ void vgl_swap(voodoo_state *v);
+ 
+ /* The card's memory has what's in buffer WHICH (0 front, 1 back, 2 aux) */
+-void vgl_read_buffer(voodoo_state *v, int which);
++void vgl_read_buffer(voodoo_state *v, int which, int row);
+ /* The PC wrote a pixel to that memory */
+ void vgl_wrote_pixel(voodoo_state *v, int which, int x, int y, bool rgb, bool depth);
+ 
+diff --git a/hw/display/voodoo/voodoo-nogl.c b/hw/display/voodoo/voodoo-nogl.c
+index 5528656..90c16d2 100644
+--- a/hw/display/voodoo/voodoo-nogl.c
++++ b/hw/display/voodoo/voodoo-nogl.c
+@@ -12,12 +12,14 @@ bool vgl_changed;
+ 
+ bool vgl_init(void) { return false; }
+ void vgl_quit(void) { }
++void vgl_save(voodoo_state *vs) { }
++void vgl_load(voodoo_state *vs) { }
+ void vgl_set_param(UINT32 regnum, UINT32 chips, UINT32 data) { }
+ void vgl_triangle(voodoo_state *vs) { }
+ void vgl_fastfill(voodoo_state *vs) { }
+ void vgl_texture_written(UINT32 address, int tmu) { }
+ void vgl_swap(voodoo_state *vs) { }
+-void vgl_read_buffer(voodoo_state *vs, int which) { }
++void vgl_read_buffer(voodoo_state *vs, int which, int row) { }
+ void vgl_wrote_pixel(voodoo_state *vs, int which, int x, int y, bool rgb, bool depth) { }
+ bool vgl_front_waiting(voodoo_state *vs) { return false; }
+ void vgl_retrace(voodoo_state *vs) { }
+diff --git a/hw/display/voodoo/voodoo.c b/hw/display/voodoo/voodoo.c
+index 1ececfb..862e422 100644
+--- a/hw/display/voodoo/voodoo.c
++++ b/hw/display/voodoo/voodoo.c
+@@ -23,8 +23,10 @@
+ #include "../vga_int.h"
+ #include "hw/core/cpu.h"
+ #include "qemu/main-loop.h"
++#include "migration/vmstate.h"
+ #include "system/system.h"
+ #include "voodoo_emu.h"
++#include "voodoo_def.h"
+ #include "voodoo-gl.h"
+ 
+ #define TYPE_VOODOO "voodoo"
+@@ -40,6 +42,16 @@ struct VoodooState {
+     Notifier quit;
+     unsigned serial;
+     int64_t said;
++
++    /* The card's state, for a saved machine */
++    struct {
++        uint32_t reg[0x400], param[3 * VGL_PARAMS];
++        uint32_t init_enable, fbi[10], palette[2][256];
++        int32_t ncc[2][2][40];
++        uint8_t fogblend[64], fogdelta[64], dac[9], flags[4];
++        uint8_t *ram[3];
++        uint32_t size[3];
++    } vm;
+ };
+ 
+ static VoodooState *the_card;
+@@ -220,6 +232,12 @@ static void voodoo_realize(PCIDevice *d, Error **errp)
+ #ifdef CONFIG_VOODOO_GL
+     v->ogl = s->gl && vgl_init();
+ #endif
++    s->vm.ram[0] = v->fbi.ram;
++    s->vm.size[0] = v->fbi.mask + 1;
++    for (int i = 0; i < 2; i++) {
++        s->vm.ram[1 + i] = v->tmu[i].ram;
++        s->vm.size[1 + i] = v->tmu[i].ram ? v->tmu[i].mask + 1 : 0;
++    }
+     if (!v->ogl) {
+         info_report("voodoo: drawing in software");
+     }
+@@ -254,14 +272,111 @@ static void voodoo_reset(DeviceState *d)
+     voodoo_mode_changed();
+ }
+ 
+-static const Property voodoo_properties[] = {
+-    DEFINE_PROP_BOOL("gl", VoodooState, gl, true),
+-    DEFINE_PROP_BOOL("two-tmus", VoodooState, two_tmus, true),
+-};
++static int voodoo_pre_save(void *opaque)
++{
++    VoodooState *s = opaque;
++    fbi_state *b = &v->fbi;
++    int i, n;
++
++    vgl_save(v);
++    memcpy(s->vm.reg, v->reg, sizeof s->vm.reg);
++    memcpy(s->vm.param, vgl_param, sizeof s->vm.param);
++    s->vm.init_enable = v->pci.init_enable;
++    memcpy(s->vm.fbi, (uint32_t[10]) { b->rgboffs[0], b->rgboffs[1], b->rgboffs[2], b->auxoffs,
++           b->frontbuf, b->backbuf, b->yorigin, b->width, b->height, b->rowpixels }, sizeof s->vm.fbi);
++    memcpy(s->vm.fogblend, b->fogblend, 64);
++    memcpy(s->vm.fogdelta, b->fogdelta, 64);
++    memcpy(s->vm.dac, v->dac.reg, 8);
++    s->vm.dac[8] = v->dac.read_result;
++    memcpy(s->vm.flags, (uint8_t[4]) { v->send_config, v->clock_enabled, v->output_on }, 4);
++    for (i = 0; i < 2; i++) {
++        memcpy(s->vm.palette[i], v->tmu[i].palette, sizeof s->vm.palette[i]);
++        for (n = 0; n < 2; n++) {
++            memcpy(s->vm.ncc[i][n], v->tmu[i].ncc[n].ir, sizeof s->vm.ncc[i][n]);
++        }
++    }
++    return 0;
++}
++
++static int voodoo_post_load(void *opaque, int version)
++{
++    VoodooState *s = opaque;
++    fbi_state *b = &v->fbi;
++    int i, n;
++
++    QEMU_BUILD_BUG_ON(offsetof(ncc_table, palette) < offsetof(ncc_table, ir) + sizeof s->vm.ncc[0][0]);
++    memcpy(v->reg, s->vm.reg, sizeof s->vm.reg);
++    memcpy(vgl_param, s->vm.param, sizeof s->vm.param);
++    v->pci.init_enable = s->vm.init_enable;
++    v->alt_regmap = FBIINIT3_TRI_REGISTER_REMAP(v->reg[fbiInit3].u) > 0;
++    recompute_video_memory(v);
++    for (i = 0; i < 3; i++) {
++        b->rgboffs[i] = s->vm.fbi[i];
++    }
++    b->auxoffs = s->vm.fbi[3];
++    b->frontbuf = s->vm.fbi[4] % 3;
++    b->backbuf = s->vm.fbi[5] % 3;
++    b->yorigin = s->vm.fbi[6];
++    b->width = MIN(s->vm.fbi[7], 1024);
++    b->height = MIN(s->vm.fbi[8], 1024);
++    b->rowpixels = MIN(s->vm.fbi[9], 1024);
++    memcpy(b->fogblend, s->vm.fogblend, 64);
++    memcpy(b->fogdelta, s->vm.fogdelta, 64);
++    memcpy(v->dac.reg, s->vm.dac, 8);
++    v->dac.read_result = s->vm.dac[8];
++    v->send_config = s->vm.flags[0];
++    for (i = 0; i < 2; i++) {
++        if (!v->tmu[i].ram) {
++            continue;
++        }
++        memcpy(v->tmu[i].palette, s->vm.palette[i], sizeof s->vm.palette[i]);
++        for (n = 0; n < 2; n++) {
++            memcpy(v->tmu[i].ncc[n].ir, s->vm.ncc[i][n], sizeof s->vm.ncc[i][n]);
++            v->tmu[i].ncc[n].dirty = true;
++        }
++        v->tmu[i].regdirty = true;
++    }
++    if (v->ogl) {
++        vgl_load(v);
++    }
++    v->clock_enabled = s->vm.flags[1];
++    v->output_on = s->vm.flags[2];
++    voodoo_mode_changed();
++    return 0;
++}
+ 
+ static const VMStateDescription vmstate_voodoo = {
+     .name = "voodoo",
+-    .unmigratable = 1,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .pre_save = voodoo_pre_save,
++    .post_load = voodoo_post_load,
++    .fields = (const VMStateField[]) {
++        VMSTATE_PCI_DEVICE(dev, VoodooState),
++        VMSTATE_UINT32_EQUAL(vm.size[2], VoodooState, "number of texture units"),
++        VMSTATE_UINT32_ARRAY(vm.reg, VoodooState, 0x400),
++        VMSTATE_UINT32_ARRAY(vm.param, VoodooState, 3 * VGL_PARAMS),
++        VMSTATE_UINT32(vm.init_enable, VoodooState),
++        VMSTATE_UINT32_ARRAY(vm.fbi, VoodooState, 10),
++        VMSTATE_UINT32_2DARRAY(vm.palette, VoodooState, 2, 256),
++        VMSTATE_INT32_ARRAY(vm.ncc[0][0], VoodooState, 40),
++        VMSTATE_INT32_ARRAY(vm.ncc[0][1], VoodooState, 40),
++        VMSTATE_INT32_ARRAY(vm.ncc[1][0], VoodooState, 40),
++        VMSTATE_INT32_ARRAY(vm.ncc[1][1], VoodooState, 40),
++        VMSTATE_BUFFER(vm.fogblend, VoodooState),
++        VMSTATE_BUFFER(vm.fogdelta, VoodooState),
++        VMSTATE_BUFFER(vm.dac, VoodooState),
++        VMSTATE_BUFFER(vm.flags, VoodooState),
++        VMSTATE_VBUFFER_UINT32(vm.ram[0], VoodooState, 1, NULL, vm.size[0]),
++        VMSTATE_VBUFFER_UINT32(vm.ram[1], VoodooState, 1, NULL, vm.size[1]),
++        VMSTATE_VBUFFER_UINT32(vm.ram[2], VoodooState, 1, NULL, vm.size[2]),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const Property voodoo_properties[] = {
++    DEFINE_PROP_BOOL("gl", VoodooState, gl, true),
++    DEFINE_PROP_BOOL("two-tmus", VoodooState, two_tmus, true),
+ };
+ 
+ static void voodoo_class_init(ObjectClass *klass, const void *data)
+@@ -279,7 +394,7 @@ static void voodoo_class_init(ObjectClass *klass, const void *data)
+     device_class_set_legacy_reset(dc, voodoo_reset);
+     device_class_set_props(dc, voodoo_properties);
+     dc->vmsd = &vmstate_voodoo;
+-    dc->desc = "3dfx Voodoo Graphics";
++    dc->desc = "3dfx Voodoo Graphics, (C) 2026 Andrew Youll; registers by Aaron Giles (MAME)";
+     set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
+ }
+ 
+diff --git a/hw/display/voodoo/voodoo_emu.c b/hw/display/voodoo/voodoo_emu.c
+index e4cabfc..80cf6dc 100644
+--- a/hw/display/voodoo/voodoo_emu.c
++++ b/hw/display/voodoo/voodoo_emu.c
+@@ -91,8 +91,8 @@ static bool vgl_filling_in;
+ 
+ 
+ /* fast dither lookup */
+-static UINT8 dither4_lookup[256*16*2];
+-static UINT8 dither2_lookup[256*16*2];
++UINT8 dither4_lookup[256*16*2];
++UINT8 dither2_lookup[256*16*2];
+ 
+ /* fast reciprocal+log2 lookup */
+ UINT32 voodoo_reciplog[(2 << RECIPLOG_LOOKUP_BITS) + 2];
+@@ -2171,8 +2171,12 @@ void lfb_w(UINT32 offset, UINT32 data, UINT32 mem_mask) {
+ 				bool has_rgb = (mask & LFB_RGB_PRESENT) > 0;
+ 				bool has_alpha = ((mask & LFB_ALPHA_PRESENT) > 0) && (FBZMODE_ENABLE_ALPHA_PLANES(v->reg[fbzMode].u) > 0);
+ 				bool has_depth = ((mask & (LFB_DEPTH_PRESENT | LFB_DEPTH_PRESENT_MSW)) && !FBZMODE_ENABLE_ALPHA_PLANES(v->reg[fbzMode].u));
+-				if (v->ogl)
++				if (v->ogl) {
++					/* the PC's depth goes on top of what the GPU has drawn */
++					if (has_depth || has_alpha)
++						vgl_read_buffer(v, 2, -1);
+ 					vgl_wrote_pixel(v, destbuf, x, scry, has_rgb, has_depth);
++				}
+ 				{
+ 					/* write to the RGB buffer */
+ 					if (has_rgb && bufoffs < destmax)
+@@ -2211,7 +2215,7 @@ void lfb_w(UINT32 offset, UINT32 data, UINT32 mem_mask) {
+ 	{
+ 		/* it may test or blend with what's there */
+ 		if (v->ogl && (ALPHAMODE_ALPHABLEND(v->reg[alphaMode].u) || FBZMODE_ENABLE_DEPTHBUF(v->reg[fbzMode].u)))
+-			vgl_read_buffer(v, destbuf);
++			vgl_read_buffer(v, destbuf, -1);
+ 
+ 		DECLARE_DITHER_POINTERS;
+ 
+@@ -2767,7 +2771,7 @@ UINT32 lfb_r(UINT32 offset)
+ 		scry = (v->fbi.yorigin - y) & 0x3ff;
+ 
+ 	if (v->ogl)
+-		vgl_read_buffer(v, destbuf);
++		vgl_read_buffer(v, destbuf, scry);
+ 	{
+ 		/* advance pointers to the proper row */
+ 		bufoffs = scry * v->fbi.rowpixels + x;
+@@ -2798,7 +2802,15 @@ void voodoo_w(UINT32 offset, UINT32 data, UINT32 mask) {
+ 			vgl_param[2][offset - fvertexAx] = u2f(data);
+ 			return;
+ 		}
+-		if (offset == ftriangleCMD) {
++		/* 3dfx's drivers use the other layout, with a triangle's in order */
++		if (offset - 0x80000 < 0x40 && v->alt_regmap) {
++			UINT32 i = register_alias_map[offset & 0x3f] - fvertexAx;
++			if (i < VGL_PARAMS) {
++				vgl_param[0][i] = vgl_param[1][i] = vgl_param[2][i] = u2f(data);
++				return;
++			}
++		}
++		if ((offset & (0xc00000/4 | 0xfff)) == ftriangleCMD) {
+ 			vgl_triangle(v);
+ 			return;
+ 		}
+diff --git a/hw/display/voodoo/voodoo_emu.h b/hw/display/voodoo/voodoo_emu.h
+index 4a4f923..191a5d8 100644
+--- a/hw/display/voodoo/voodoo_emu.h
++++ b/hw/display/voodoo/voodoo_emu.h
+@@ -1,7 +1,9 @@
+ /*
+  * 3dfx Voodoo Graphics: the registers and the software renderer, from MAME by
+  * way of DOSBox-X (voodoo_emu.c, voodoo_data.h, voodoo_def.h, voodoo_types.h),
+- * as QEMU uses them.
++ * as QEMU uses them. Those files are Aaron Giles's and the DOSBox-X team's;
++ * this one, and the changes to them for QEMU, are
++ * Copyright (C) 2026 Andrew Youll
+  *
+  * SPDX-License-Identifier: GPL-2.0-or-later
+  */
+@@ -39,5 +41,6 @@ void triangle(voodoo_state *v);
+ bool voodoo_in_retrace(void);
+ void voodoo_output_enable(bool on);
+ void voodoo_mode_changed(void);
++void recompute_video_memory(voodoo_state *v);
+ 
+ #endif
+diff --git a/include/hw/core/cpu.h b/include/hw/core/cpu.h
+index 7ddcf26..a2bd677 100644
+--- a/include/hw/core/cpu.h
++++ b/include/hw/core/cpu.h
+@@ -248,6 +248,13 @@ struct CPUTLBEntryFull {
+      */
+     uint8_t slow_flags[MMU_ACCESS_COUNT];
+ 
++    /*
++     * A device's page with direct_write (see MemoryRegion), and no
++     * watchpoint: its region, and what to add to the virtual address.
++     */
++    MemoryRegion *direct;
++    hwaddr direct_offset;
++
+     /*
+      * Allow target-specific additions to this structure.
+      * This may be used to cache items from the guest cpu
+diff --git a/ui/riscos-present.c b/ui/riscos-present.c
+index db76285..e952032 100644
+--- a/ui/riscos-present.c
++++ b/ui/riscos-present.c
+@@ -165,6 +165,10 @@ bool rop_init(int win_desk, int win_full, bool want_linear)
+     return 1;
+ }
+ 
++/* Something else that draws with OpenGL: to be stopped before rop_quit() */
++void (*rop_before_quit)(void);
++void (*rop_where)(char *buf, size_t size);      /* and what it's doing */
++
+ void rop_quit(void)
+ {
+     int i;
+diff --git a/ui/riscos.c b/ui/riscos.c
+index 762e029..16b8f92 100644
+--- a/ui/riscos.c
++++ b/ui/riscos.c
+@@ -945,10 +945,26 @@ static bool confirm(const char *what)
+     return button == 1;
+ }
+ 
++/*
++ * Asked to quit and still here seconds later: the main loop is stuck. Offer
++ * to end it here; abort() writes where every thread was to the log.
++ */
++static unsigned quit_at;
++
+ static void ask_quit(void)
+ {
++    if (quitting && time_cs() - quit_at > 500 &&
++        confirm("It isn't answering. End it")) {
++        char w[200] = "no 3D card";
++
++        if (rop_where) {
++            rop_where(w, sizeof(w));
++        }
++        ro_log("Ended because it didn't answer; 3D card: %s\n", w);
++        abort();
++    }
+     if (!quitting && confirm("Quit")) {
+-        quitting = true;
++        quitting = true, quit_at = time_cs();
+         post(EV_QUIT, 0, 0, 0, 0);
+     }
+ }
+@@ -1071,7 +1087,7 @@ static void event(int reason, int *b)
+         switch (b[4]) {
+         case Message_Quit:
+             if (!quitting) {
+-                quitting = true;
++                quitting = true, quit_at = time_cs();
+                 post(EV_QUIT, 0, 0, 0, 0);
+             }
+             break;
+@@ -1132,6 +1148,9 @@ static void ui_finish(void)
+     if (fwd_swi) {
+         _swix(fwd_swi, _IN(0), 0);
+     }
++    if (rop_before_quit) {
++        rop_before_quit();
++    }
+     if (egl_ok) {
+         rop_quit();
+     }
+diff --git a/ui/riscos.h b/ui/riscos.h
+index d611ef6..162007f 100644
+--- a/ui/riscos.h
++++ b/ui/riscos.h
+@@ -21,6 +21,8 @@ enum { ROP_DESK, ROP_FULL };
+ /* EGL for the two windows; false if it can't be had. */
+ bool rop_init(int win_desk, int win_full, bool linear);
+ void rop_quit(void);
++extern void (*rop_before_quit)(void);
++extern void (*rop_where)(char *buf, size_t size);
+ /*
+  * Shows a frame in window WHICH (win_w x win_h pixels) in the box bx, by,
+  * bw, bh (pixels from the top left), black round it.
+-- 
+2.43.0
+

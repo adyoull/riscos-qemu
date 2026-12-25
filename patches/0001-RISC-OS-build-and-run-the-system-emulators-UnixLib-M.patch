@@ -1,0 +1,455 @@
+From e1c0c7adb9dd3ffdcbfa0359ada1b04c5e93153a Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 10:26:48 +0000
+Subject: [PATCH 01/34] RISC OS: build and run the system emulators (UnixLib,
+ MWC)
+
+---
+ configure                |  2 +
+ hw/block/m25p80.c        | 16 +++----
+ include/qemu/osdep.h     | 20 +++++++++
+ meson.build              |  7 ++-
+ meson_options.txt        |  2 +-
+ tcg/arm/tcg-target.c.inc | 10 +++++
+ tcg/region.c             |  4 ++
+ util/coroutine-riscos.c  | 97 ++++++++++++++++++++++++++++++++++++++++
+ util/meson.build         |  4 ++
+ util/oslib-posix.c       | 15 +++++--
+ util/qemu-thread-posix.c | 12 +++++
+ util/riscos-compat.c     | 23 ++++++++++
+ 12 files changed, 199 insertions(+), 13 deletions(-)
+ create mode 100644 util/coroutine-riscos.c
+ create mode 100644 util/riscos-compat.c
+
+diff --git a/configure b/configure
+index 82cace1..bcdd08e 100755
+--- a/configure
++++ b/configure
+@@ -363,6 +363,8 @@ elif check_define __NetBSD__; then
+   host_os=netbsd
+ elif check_define __APPLE__; then
+   host_os=darwin
++elif check_define __riscos__ ; then
++  host_os=riscos
+ elif check_define EMSCRIPTEN ; then
+   host_os=emscripten
+   cpu=wasm32
+diff --git a/hw/block/m25p80.c b/hw/block/m25p80.c
+index a5336d9..e14ab8b 100644
+--- a/hw/block/m25p80.c
++++ b/hw/block/m25p80.c
+@@ -449,7 +449,7 @@ typedef enum {
+ } FlashCMD;
+ 
+ typedef enum {
+-    STATE_IDLE,
++    M25P80_STATE_IDLE,
+     STATE_PAGE_PROGRAM,
+     STATE_READ,
+     STATE_COLLECTING_DATA,
+@@ -747,7 +747,7 @@ static void complete_collecting_data(Flash *s)
+ 
+     s->cur_addr &= s->size - 1;
+ 
+-    s->state = STATE_IDLE;
++    s->state = M25P80_STATE_IDLE;
+ 
+     trace_m25p80_complete_collecting(s, s->cmd_in_progress, n, s->ear,
+                                      s->cur_addr);
+@@ -893,7 +893,7 @@ static void reset_memory(Flash *s)
+     s->len = 0;
+     s->needed_bytes = 0;
+     s->pos = 0;
+-    s->state = STATE_IDLE;
++    s->state = M25P80_STATE_IDLE;
+     s->write_enable = false;
+     s->reset_enable = false;
+     s->quad_enable = false;
+@@ -1552,7 +1552,7 @@ static int m25p80_cs(SSIPeripheral *ss, bool select)
+         }
+         s->len = 0;
+         s->pos = 0;
+-        s->state = STATE_IDLE;
++        s->state = M25P80_STATE_IDLE;
+         flash_sync_dirty(s, -1);
+         s->data_read_loop = false;
+     }
+@@ -1604,7 +1604,7 @@ static uint32_t m25p80_transfer8(SSIPeripheral *ss, uint32_t tx)
+                           "SPI controller (QEMU emulator or guest driver) "
+                           "is misbehaving\n");
+             s->len = s->pos = 0;
+-            s->state = STATE_IDLE;
++            s->state = M25P80_STATE_IDLE;
+             break;
+         }
+ 
+@@ -1624,7 +1624,7 @@ static uint32_t m25p80_transfer8(SSIPeripheral *ss, uint32_t tx)
+                           "SPI controller (QEMU emulator or guest driver) "
+                           "is misbehaving\n");
+             s->len = s->pos = 0;
+-            s->state = STATE_IDLE;
++            s->state = M25P80_STATE_IDLE;
+             break;
+         }
+ 
+@@ -1634,7 +1634,7 @@ static uint32_t m25p80_transfer8(SSIPeripheral *ss, uint32_t tx)
+         if (s->pos == s->len) {
+             s->pos = 0;
+             if (!s->data_read_loop) {
+-                s->state = STATE_IDLE;
++                s->state = M25P80_STATE_IDLE;
+             }
+         }
+         break;
+@@ -1646,7 +1646,7 @@ static uint32_t m25p80_transfer8(SSIPeripheral *ss, uint32_t tx)
+         break;
+ 
+     default:
+-    case STATE_IDLE:
++    case M25P80_STATE_IDLE:
+         decode_new_cmd(s, (uint8_t)tx);
+         break;
+     }
+diff --git a/include/qemu/osdep.h b/include/qemu/osdep.h
+index 3cb45a1..e2f4236 100644
+--- a/include/qemu/osdep.h
++++ b/include/qemu/osdep.h
+@@ -133,6 +133,26 @@ QEMU_EXTERN_C int daemon(int, int);
+ #include <setjmp.h>
+ #include <signal.h>
+ 
++#ifdef __riscos__
++#include <sys/ioctl.h>
++/* Names UnixLib 5.0.3.16 lacks. */
++#ifndef IOV_MAX
++#define IOV_MAX 1024
++#endif
++#ifndef O_NOFOLLOW
++#define O_NOFOLLOW 0
++#endif
++#ifndef O_DIRECTORY
++#define O_DIRECTORY 0
++#endif
++#ifndef SI_USER
++#define SI_USER 0
++#endif
++#ifndef SI_QUEUE
++#define SI_QUEUE (-1)
++#endif
++#endif
++
+ /*
+  * Avoid conflict with linux/arch/powerpc/include/uapi/asm/elf.h, included
+  * from <asm/sigcontext.h>, but we might as well do this unconditionally.
+diff --git a/meson.build b/meson.build
+index d929329..fda9773 100644
+--- a/meson.build
++++ b/meson.build
+@@ -50,7 +50,7 @@ genh = []
+ qapi_trace_events = []
+ 
+ bsd_oses = ['gnu/kfreebsd', 'freebsd', 'netbsd', 'openbsd', 'dragonfly', 'darwin']
+-supported_oses = ['windows', 'freebsd', 'netbsd', 'openbsd', 'darwin', 'sunos', 'linux', 'emscripten']
++supported_oses = ['windows', 'freebsd', 'netbsd', 'openbsd', 'darwin', 'sunos', 'linux', 'emscripten', 'riscos']
+ supported_cpus = ['ppc', 'ppc64', 's390x', 'riscv32', 'riscv64', 'x86', 'x86_64',
+   'arm', 'aarch64', 'loongarch64', 'mips64', 'sparc64', 'wasm32']
+ 
+@@ -523,11 +523,16 @@ if host_os == 'windows'
+   supported_backends += ['windows']
+ elif host_os == 'emscripten'
+   supported_backends += ['wasm']
++elif host_os == 'riscos'
++  supported_backends += ['riscos']
+ else
+   if host_os != 'darwin' and cc.links(ucontext_probe)
+     supported_backends += ['ucontext']
+   endif
+   supported_backends += ['sigaltstack']
++  if cpu == 'arm'
++    supported_backends += ['riscos']  # to test it on ARM Linux
++  endif
+ endif
+ 
+ if coroutine_backend == 'auto'
+diff --git a/meson_options.txt b/meson_options.txt
+index 2836156..544cd9e 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -34,7 +34,7 @@ option('fuzzing_engine', type : 'string', value : '',
+ option('trace_file', type: 'string', value: 'trace',
+        description: 'Trace file prefix for simple backend')
+ option('coroutine_backend', type: 'combo',
+-       choices: ['ucontext', 'sigaltstack', 'windows', 'wasm', 'auto'],
++       choices: ['ucontext', 'sigaltstack', 'windows', 'wasm', 'riscos', 'auto'],
+        value: 'auto', description: 'coroutine backend to use')
+ option('gdb', type: 'string', value: '',
+        description: 'Path to GDB')
+diff --git a/tcg/arm/tcg-target.c.inc b/tcg/arm/tcg-target.c.inc
+index 87ca66b..3566687 100644
+--- a/tcg/arm/tcg-target.c.inc
++++ b/tcg/arm/tcg-target.c.inc
+@@ -29,6 +29,9 @@ int arm_arch = __ARM_ARCH;
+ #ifndef use_idiv_instructions
+ bool use_idiv_instructions;
+ #endif
++#ifdef __riscos__
++#define TCG_ARM_HOST_ALIGN_TRAPS 1
++#endif
+ #ifndef use_neon_instructions
+ bool use_neon_instructions;
+ #endif
+@@ -1406,6 +1409,13 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
+     }
+ 
+     h->aa = atom_and_align_for_opc(s, opc, MO_ATOM_IFALIGN, false);
++#ifdef TCG_ARM_HOST_ALIGN_TRAPS
++    /*
++     * RISC OS traps unaligned LDR/LDRH/STR/STRH.  Send every misaligned
++     * guest access to the slow path, which assembles it from aligned ones.
++     */
++    h->aa.align = MAX(h->aa.align, opc & MO_SIZE);
++#endif
+     a_mask = (1 << h->aa.align) - 1;
+ 
+     if (tcg_use_softmmu) {
+diff --git a/tcg/region.c b/tcg/region.c
+index 2181267..57602d0 100644
+--- a/tcg/region.c
++++ b/tcg/region.c
+@@ -557,7 +557,11 @@ static int alloc_code_gen_buffer_anon(size_t size, int prot,
+ {
+     void *buf;
+ 
++#ifdef TEST_JIT_ADDR  /* ARM Linux test build: inside the alignment-trap range */
++    buf = mmap((void *)TEST_JIT_ADDR, size, prot, flags, -1, 0);
++#else
+     buf = mmap(NULL, size, prot, flags, -1, 0);
++#endif
+     if (buf == MAP_FAILED) {
+         error_setg_errno(errp, errno,
+                          "allocate %zu bytes for jit buffer", size);
+diff --git a/util/coroutine-riscos.c b/util/coroutine-riscos.c
+new file mode 100644
+index 0000000..79e82b4
+--- /dev/null
++++ b/util/coroutine-riscos.c
+@@ -0,0 +1,97 @@
++/*
++ * Coroutine backend for RISC OS (UnixLib has no makecontext, and its
++ * sigaltstack trick depends on signal delivery): a plain ARM stack switch.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/coroutine_int.h"
++
++typedef struct {
++    Coroutine base;
++    void *stack;
++    size_t stack_size;
++    void *sp;
++    CoroutineAction action;
++} CoroutineRiscos;
++
++static __thread CoroutineRiscos leader;
++static __thread Coroutine *current;
++
++/* Save r4-r11, lr, d8-d15 on the old stack; load the same from the new. */
++void *qemu_ro_switch(void **save_sp, void *load_sp);
++void qemu_ro_start(void);
++asm(".text\n .align 2\n .arm\n"
++    ".global qemu_ro_switch\n .type qemu_ro_switch,%function\n"
++    "qemu_ro_switch:\n"
++    " push {r3-r11, lr}\n"
++    " vpush {d8-d15}\n"
++    " str sp, [r0]\n"
++    " mov sp, r1\n"
++    " vpop {d8-d15}\n"
++    " pop {r3-r11, pc}\n"
++    ".global qemu_ro_start\n .type qemu_ro_start,%function\n"
++    "qemu_ro_start:\n"
++    " mov r0, r4\n"
++    " mov fp, #0\n"
++    " mov lr, #0\n"
++    " b qemu_ro_trampoline\n");
++
++void G_NORETURN qemu_ro_trampoline(CoroutineRiscos *self);
++void G_NORETURN qemu_ro_trampoline(CoroutineRiscos *self)
++{
++    Coroutine *co = &self->base;
++
++    while (true) {
++        co->entry(co->entry_arg);
++        qemu_coroutine_switch(co, co->caller, COROUTINE_TERMINATE);
++    }
++}
++
++Coroutine *qemu_coroutine_new(void)
++{
++    CoroutineRiscos *co = g_malloc0(sizeof(*co));
++    uint32_t *sp;
++
++    co->stack_size = COROUTINE_STACK_SIZE;
++    co->stack = qemu_alloc_stack(&co->stack_size);
++    sp = (uint32_t *)((char *)co->stack + co->stack_size) - 26;
++    memset(sp, 0, 26 * 4);          /* d8-d15 (16), r3-r11, pc */
++    sp[16 + 1] = (uint32_t)co;      /* r4 */
++    sp[16 + 9] = (uint32_t)qemu_ro_start;
++    co->sp = sp;
++    return &co->base;
++}
++
++void qemu_coroutine_delete(Coroutine *co_)
++{
++    CoroutineRiscos *co = DO_UPCAST(CoroutineRiscos, base, co_);
++
++    qemu_free_stack(co->stack, co->stack_size);
++    g_free(co);
++}
++
++CoroutineAction __attribute__((noinline))
++qemu_coroutine_switch(Coroutine *from_, Coroutine *to_, CoroutineAction action)
++{
++    CoroutineRiscos *from = DO_UPCAST(CoroutineRiscos, base, from_);
++    CoroutineRiscos *to = DO_UPCAST(CoroutineRiscos, base, to_);
++
++    current = to_;
++    to->action = action;
++    qemu_ro_switch(&from->sp, to->sp);
++    return from->action;
++}
++
++Coroutine *qemu_coroutine_self(void)
++{
++    if (!current) {
++        current = &leader.base;
++    }
++    return current;
++}
++
++bool qemu_in_coroutine(void)
++{
++    return current && current->caller;
++}
+diff --git a/util/meson.build b/util/meson.build
+index 3502938..5a56053 100644
+--- a/util/meson.build
++++ b/util/meson.build
+@@ -137,3 +137,7 @@ elif cpu in ['riscv32', 'riscv64']
+ elif cpu == 's390x'
+   util_ss.add(files('s390x_pci_mmio.c'))
+ endif
++
++if host_os == 'riscos'
++  util_ss.add(files('riscos-compat.c'))
++endif
+diff --git a/util/oslib-posix.c b/util/oslib-posix.c
+index 3c14b72..d68e7d9 100644
+--- a/util/oslib-posix.c
++++ b/util/oslib-posix.c
+@@ -211,7 +211,7 @@ void *qemu_anon_ram_alloc(size_t size, uint64_t *alignment, bool shared,
+     const uint32_t qemu_map_flags = (shared ? QEMU_MAP_SHARED : 0) |
+                                     (noreserve ? QEMU_MAP_NORESERVE : 0);
+     size_t align = QEMU_VMALLOC_ALIGN;
+-#ifndef EMSCRIPTEN
++#if !defined(EMSCRIPTEN) && !defined(__riscos__)  /* no MAP_FIXED */
+     void *ptr = qemu_ram_mmap(-1, size, align, qemu_map_flags, 0);
+ 
+     if (ptr == MAP_FAILED) {
+@@ -238,7 +238,7 @@ void *qemu_anon_ram_alloc(size_t size, uint64_t *alignment, bool shared,
+ void qemu_anon_ram_free(void *ptr, size_t size)
+ {
+     trace_qemu_anon_ram_free(ptr, size);
+-#ifndef EMSCRIPTEN
++#if !defined(EMSCRIPTEN) && !defined(__riscos__)  /* no MAP_FIXED */
+     qemu_ram_munmap(-1, ptr, size);
+ #else
+     /*
+@@ -615,7 +615,7 @@ bool qemu_prealloc_mem(int fd, char *area, size_t sz, int max_threads,
+ {
+     static gsize initialized;
+     int ret;
+-#ifndef EMSCRIPTEN
++#if !defined(EMSCRIPTEN) && !defined(__riscos__)  /* no MAP_FIXED */
+     size_t hpagesize = qemu_fd_getpagesize(fd);
+ #else
+     /*
+@@ -736,6 +736,10 @@ void *qemu_alloc_stack(size_t *sz)
+     flags |= MAP_STACK;
+ #endif
+ 
++#ifdef __riscos__
++    /* Coroutine stacks only: whole and mapped, no guard page (no mprotect). */
++    return qemu_memalign(pagesz, *sz);
++#endif
+     ptr = mmap(NULL, *sz, PROT_READ | PROT_WRITE, flags, -1, 0);
+     if (ptr == MAP_FAILED) {
+         perror("failed to allocate memory for stack");
+@@ -781,7 +785,12 @@ void qemu_free_stack(void *stack, size_t sz)
+     }
+ #endif
+ 
++    
++#ifdef __riscos__
++    qemu_vfree(stack);
++#else
+     munmap(stack, sz);
++#endif
+ }
+ 
+ /*
+diff --git a/util/qemu-thread-posix.c b/util/qemu-thread-posix.c
+index ba72544..7a51dca 100644
+--- a/util/qemu-thread-posix.c
++++ b/util/qemu-thread-posix.c
+@@ -416,6 +416,18 @@ void qemu_thread_create(QemuThread *thread, const char *name,
+         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+     }
+ 
++#ifdef __riscos__
++    /*
++     * Emulated CPUs go on MWC's worker cores, unless QEMU$MWC is 0.  Without
++     * MWC UnixLib ignores this and they share core 0 with the main loop.
++     */
++    {
++        const char *mwc = getenv("QEMU$MWC");
++        pthread_attr_setmwc_np(&attr, g_str_has_prefix(name, "CPU ") &&
++                                      !(mwc && *mwc == '0'));
++    }
++#endif
++
+     /* Leave signal handling to the iothread.  */
+     sigfillset(&set);
+     /* Blocking the signals can result in undefined behaviour. */
+diff --git a/util/riscos-compat.c b/util/riscos-compat.c
+new file mode 100644
+index 0000000..b04f87f
+--- /dev/null
++++ b/util/riscos-compat.c
+@@ -0,0 +1,23 @@
++/* Functions UnixLib lacks. SPDX-License-Identifier: GPL-2.0-or-later */
++#include "qemu/osdep.h"
++#include <termios.h>
++
++int daemon(int nochdir, int noclose);
++char *ptsname(int fd);
++int openpty(int *a, int *s, char *n, const void *t, const void *w);
++void cfmakeraw(struct termios *t);
++
++int daemon(int nochdir, int noclose) { errno = ENOSYS; return -1; }
++char *ptsname(int fd) { errno = ENOSYS; return NULL; }
++int openpty(int *a, int *s, char *n, const void *t, const void *w)
++{
++    errno = ENOSYS;
++    return -1;
++}
++void cfmakeraw(struct termios *t)
++{
++    t->c_iflag &= ~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
++    t->c_oflag &= ~OPOST;
++    t->c_lflag &= ~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
++    t->c_cflag = (t->c_cflag & ~(CSIZE | PARENB)) | CS8;
++}
+-- 
+2.43.0
+

@@ -1,0 +1,197 @@
+From a1c0f2bf5d57802701777fdea196d9ac4b0f1371 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:25:59 +0000
+Subject: [PATCH 13/34] accel/tcg: short ways for helpers' RAM accesses and
+ writes beside code
+
+---
+ accel/tcg/cputlb.c       | 45 ++++++++++++++++++++++++++++++++++++++++
+ accel/tcg/tb-internal.h  |  1 +
+ accel/tcg/tb-maint.c     |  8 +++++++
+ include/system/physmem.h |  2 ++
+ system/physmem.c         | 18 ++++++++++++++++
+ 5 files changed, 74 insertions(+)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index fd1606c..f61a529 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -1339,6 +1339,12 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
+ 
+     trace_memory_notdirty_write_access(mem_vaddr, ram_addr, size);
+ 
++    /* Data beside code, in a page already written to: nothing to do. */
++    if (tb_page_data_only(ram_addr, size) &&
++        physical_memory_is_dirty_nocode(ram_addr)) {
++        return;
++    }
++
+     if (!physical_memory_get_dirty_flag(ram_addr, DIRTY_MEMORY_CODE)) {
+         tb_invalidate_phys_range_fast(cpu, ram_addr, size, retaddr);
+     }
+@@ -2315,6 +2321,27 @@ static uint64_t do_ld_8(CPUState *cpu, MMULookupPageData *p, int mmu_idx,
+     return ret;
+ }
+ 
++/*
++ * Plain RAM in the TLB, within a page, no flags, nothing odd asked for: the
++ * host address, else NULL.  The full lookup handles everything, but costs
++ * several times as much, and helpers and unaligned accesses come this way.
++ */
++static inline void *mmu_lookup_ram(CPUState *cpu, vaddr addr, MemOpIdx oi,
++                                   unsigned size, MMUAccessType type)
++{
++    MemOp op = get_memop(oi);
++    CPUTLBEntry *entry = tlb_entry(cpu, get_mmuidx(oi), addr);
++    uint64_t cmp = tlb_read_idx(entry, type);
++
++    if (cmp != (addr & TARGET_PAGE_MASK) ||
++        (addr & ~TARGET_PAGE_MASK) + size > TARGET_PAGE_SIZE ||
++        (op & (MO_BSWAP | MO_AMASK)) ||
++        tcg_cflags_has(cpu, CF_PARALLEL)) {
++        return NULL;
++    }
++    return (void *)((uintptr_t)addr + entry->addend);
++}
++
+ static uint8_t do_ld1_mmu(CPUState *cpu, vaddr addr, MemOpIdx oi,
+                           uintptr_t ra, MMUAccessType access_type)
+ {
+@@ -2331,11 +2358,15 @@ static uint8_t do_ld1_mmu(CPUState *cpu, vaddr addr, MemOpIdx oi,
+ static uint16_t do_ld2_mmu(CPUState *cpu, vaddr addr, MemOpIdx oi,
+                            uintptr_t ra, MMUAccessType access_type)
+ {
++    void *ram = mmu_lookup_ram(cpu, addr, oi, 2, access_type);
+     MMULookupLocals l;
+     bool crosspage;
+     uint16_t ret;
+     uint8_t a, b;
+ 
++    if (likely(ram)) {
++        return lduw_he_p(ram);
++    }
+     cpu_req_mo(cpu, TCG_MO_LD_LD | TCG_MO_ST_LD);
+     crosspage = mmu_lookup(cpu, addr, oi, ra, access_type, &l);
+     if (likely(!crosspage)) {
+@@ -2356,10 +2387,14 @@ static uint16_t do_ld2_mmu(CPUState *cpu, vaddr addr, MemOpIdx oi,
+ static uint32_t do_ld4_mmu(CPUState *cpu, vaddr addr, MemOpIdx oi,
+                            uintptr_t ra, MMUAccessType access_type)
+ {
++    void *ram = mmu_lookup_ram(cpu, addr, oi, 4, access_type);
+     MMULookupLocals l;
+     bool crosspage;
+     uint32_t ret;
+ 
++    if (likely(ram)) {
++        return (uint32_t)ldl_he_p(ram);
++    }
+     cpu_req_mo(cpu, TCG_MO_LD_LD | TCG_MO_ST_LD);
+     crosspage = mmu_lookup(cpu, addr, oi, ra, access_type, &l);
+     if (likely(!crosspage)) {
+@@ -2742,10 +2777,15 @@ static void do_st1_mmu(CPUState *cpu, vaddr addr, uint8_t val,
+ static void do_st2_mmu(CPUState *cpu, vaddr addr, uint16_t val,
+                        MemOpIdx oi, uintptr_t ra)
+ {
++    void *ram = mmu_lookup_ram(cpu, addr, oi, 2, MMU_DATA_STORE);
+     MMULookupLocals l;
+     bool crosspage;
+     uint8_t a, b;
+ 
++    if (likely(ram)) {
++        stw_he_p(ram, val);
++        return;
++    }
+     cpu_req_mo(cpu, TCG_MO_LD_ST | TCG_MO_ST_ST);
+     crosspage = mmu_lookup(cpu, addr, oi, ra, MMU_DATA_STORE, &l);
+     if (likely(!crosspage)) {
+@@ -2765,9 +2805,14 @@ static void do_st2_mmu(CPUState *cpu, vaddr addr, uint16_t val,
+ static void do_st4_mmu(CPUState *cpu, vaddr addr, uint32_t val,
+                        MemOpIdx oi, uintptr_t ra)
+ {
++    void *ram = mmu_lookup_ram(cpu, addr, oi, 4, MMU_DATA_STORE);
+     MMULookupLocals l;
+     bool crosspage;
+ 
++    if (likely(ram)) {
++        stl_he_p(ram, val);
++        return;
++    }
+     cpu_req_mo(cpu, TCG_MO_LD_ST | TCG_MO_ST_ST);
+     crosspage = mmu_lookup(cpu, addr, oi, ra, MMU_DATA_STORE, &l);
+     if (likely(!crosspage)) {
+diff --git a/accel/tcg/tb-internal.h b/accel/tcg/tb-internal.h
+index 40439f0..19f84c5 100644
+--- a/accel/tcg/tb-internal.h
++++ b/accel/tcg/tb-internal.h
+@@ -45,6 +45,7 @@ void tb_unlock_pages(TranslationBlock *);
+ #endif
+ 
+ #ifdef CONFIG_SOFTMMU
++bool tb_page_data_only(ram_addr_t start, unsigned len);
+ void tb_invalidate_phys_range_fast(CPUState *cpu, ram_addr_t ram_addr,
+                                    unsigned size, uintptr_t retaddr);
+ #endif /* CONFIG_SOFTMMU */
+diff --git a/accel/tcg/tb-maint.c b/accel/tcg/tb-maint.c
+index 78172dd..d51ccdb 100644
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -1306,6 +1306,14 @@ static bool page_has_code_at(PageDesc *p, tb_page_addr_t start,
+     return ret;
+ }
+ 
++/* Is [start, start + len) data only, in a page that has code? */
++bool tb_page_data_only(ram_addr_t start, unsigned len)
++{
++    PageDesc *p = page_find(start >> TARGET_PAGE_BITS);
++
++    return p && !page_has_code_at(p, start, start + len - 1);
++}
++
+ /*
+  * len must be <= 8 and start must be a multiple of len.
+  * Called via softmmu_template.h when code areas are written to with
+diff --git a/include/system/physmem.h b/include/system/physmem.h
+index 879f6ea..98159e3 100644
+--- a/include/system/physmem.h
++++ b/include/system/physmem.h
+@@ -18,6 +18,8 @@ bool physical_memory_get_dirty_flag(ram_addr_t addr, unsigned client);
+ 
+ bool physical_memory_is_clean(ram_addr_t addr);
+ 
++bool physical_memory_is_dirty_nocode(ram_addr_t addr);
++
+ uint8_t physical_memory_range_includes_clean(ram_addr_t start,
+                                              ram_addr_t length,
+                                              uint8_t mask);
+diff --git a/system/physmem.c b/system/physmem.c
+index c9869e4..e142769 100644
+--- a/system/physmem.c
++++ b/system/physmem.c
+@@ -960,6 +960,24 @@ bool physical_memory_is_clean(ram_addr_t addr)
+     return !(vga && code && migration);
+ }
+ 
++/*
++ * Is the page at @addr marked dirty for display and migration already?
++ * For use inside an RCU read section (cpu_exec has one).
++ */
++bool physical_memory_is_dirty_nocode(ram_addr_t addr)
++{
++    unsigned long page = addr >> TARGET_PAGE_BITS;
++    unsigned long idx = page / DIRTY_MEMORY_BLOCK_SIZE;
++    unsigned long offset = page % DIRTY_MEMORY_BLOCK_SIZE;
++    DirtyMemoryBlocks *vga, *migration;
++
++    vga = qatomic_rcu_read(&ram_list.dirty_memory[DIRTY_MEMORY_VGA]);
++    migration =
++        qatomic_rcu_read(&ram_list.dirty_memory[DIRTY_MEMORY_MIGRATION]);
++    return test_bit(offset, vga->blocks[idx]) &&
++           test_bit(offset, migration->blocks[idx]);
++}
++
+ static bool physical_memory_all_dirty(ram_addr_t start, ram_addr_t length,
+                                       unsigned client)
+ {
+-- 
+2.43.0
+

@@ -1,0 +1,108 @@
+QEMU 10.2.0 for RISC OS: beta 1 (25 December 2026)
+==================================================
+Runs emulated PCs, from a 486 to a Pentium III, in desktop windows. You need
+your own copy of whatever system the PC is to run: none is supplied.
+
+The user guide, with pictures, is on the icon bar menu.
+
+This is a beta. Keep copies of disc images that matter.
+
+What you need
+  RISC OS 5 on a machine with VFPv3. This beta has been tried on a Raspberry
+  Pi 4 and an ARMX6.
+  !SharedLibs and !MesaLibs (20.3.5-36 or later) in !Boot.Resources, from
+  PackMan.
+  About 100 MB of free memory for a PC with 64 MB.
+What helps
+  !RISC3D draws the picture, and 3D games, with the graphics processor.
+  MWC (1.18 or later) runs the PC on other processor cores, which leaves the
+  desktop's free. Without it everything shares one core.
+  SharedSound, StreamManager and SharedSoundBuffer in !System, for sound.
+
+Starting
+  Run !QEMU: its Choices window opens. The arrow by the name lists the PCs you
+  have. Interactive help (!Help) says what each setting does.
+
+  To set up a new PC:
+  1. Click New, and give it a name.
+  2. Click "New disc..." for an empty hard disc, and drag the icon to where it
+     should live. 500 MB suits Windows 95.
+  3. Drag the CD or floppy image that your system is installed from to its
+     box, choose "Start from", then click Start.
+  Hard disc images can be qcow2 or raw. A raw one takes its whole size on
+  your disc.
+
+  Save and Start close the window; with Adjust it stays open. A start file
+  from an earlier test, dropped on the window, becomes a PC in the list:
+  choose Save to keep it.
+
+  The plain QEMU icon is Choices. Its menu starts any of your PCs. Each PC
+  that's on has an icon of its own, with its name.
+  "!QEMU @Name" in an Obey file starts the PC whose settings are in
+  <Choices$Write>.QEMU.Machines.Name.
+
+While a PC is on
+  Mouse       Select in the window gives the PC the pointer. Menu gives it
+              back and opens the menu.
+  Keyboard    goes to the PC while the window has the input focus.
+  Shift-F11   full screen and back.
+  CD, floppy  drop an ISO or a floppy image on the window. Eject is on the
+              menu. Hard discs are only changed in Choices.
+  Close       hides the window, and the PC keeps running. Click its icon to
+              see it again.
+  Switch off  on the menu, or Quit on the icon's: as if at the wall. Shut it
+              down from inside first. If QEMU doesn't answer, choose it again
+              after five seconds.
+  The clock is set from this computer's when the PC starts.
+  Shut your PCs down before switching this computer off. Up to a second of
+  what a PC writes to its discs waits in memory.
+
+Windows 95 and 98
+  Windows 95 needs no changes for a fast processor. 64 MB suits it.
+  Graphics     Cirrus Logic 5446: Windows 95 has a driver for it.
+  Sound        Sound Blaster 16.
+  Network      AMD PCnet. Set TCP/IP to get its address by itself. The PC can
+               reach the internet and your network; nothing can reach it from
+               outside. "ping" beyond this computer may not work.
+  3D games     tick the 3dfx Voodoo card. It works beside the Cirrus, which
+               still draws the desktop, so Windows goes on naming the Cirrus
+               as its display. The PC needs 3dfx's own driver, which isn't
+               supplied: version 3.01.00 works in Windows 95.
+  Only Windows 95 has been run. Installing it from its CD, and Windows 98,
+  haven't been tried.
+
+Speed, with MWC 1.20 and RISC3D, one run each. Games in frames a second.
+                                              Raspberry Pi 4   ARMX6
+  Windows 95 ready                            26 seconds       about a minute
+  Age of Empires, battle, 800x600             50-54            6-9
+  Age of Empires II, town, 1024x768           35-39            5
+  Populous: The Beginning, village            20               3
+  The same, Direct3D on the 3dfx card         15               2
+
+Known problems
+  - The ARMX6 is too slow for these games.
+  - 3D games can be slower on the 3dfx card than drawn by the PC's processor.
+  - Windows has once stopped at "Please wait while your computer shuts down".
+  - Direct3D and Glide have only been tried with Populous.
+  - 64-bit systems can't run. A 32-bit Linux (Debian 12's installer) starts,
+    but takes three minutes.
+
+If something goes wrong
+  A box says why a PC can't start. A log of each run is in
+  <Wimp$ScrapDir>.qemulog (qemulog2 and so on for more than one PC).
+
+For experts
+  The Options box takes QEMU's own options, and "!QEMU -m 64 ..." in an Obey
+  file takes nothing but those: www.qemu.org/docs. File names are in Unix
+  form: /SDFS::Name.$/PC/disc.qcow2.
+  System variables: QEMU$Scale 100/150/200 (percent; 0 to fit), QEMU$MWC 0
+  (one core), QEMU$X87 0 (the PC's floating point without the ARM's),
+  QEMU$NEON 0, QEMU$LoopTime (billionths of a second for each turn of a "loop
+  $": 20 if not set, 0 for no delay), QEMU$DiscDelay (how long small disc
+  writes may wait in memory, in thousandths of a second: 1000 if not set).
+
+Licences
+  QEMU is by Fabrice Bellard and the QEMU team, GPL version 2 (COPYING). What
+  else is in here, whose it is, and its licences: the Licences directory.
+  The RISC OS port, the Choices window, the 3D card and its OpenGL drawing are
+  (C) 2026 Andrew Youll. Written with Claude as a coding assistant.

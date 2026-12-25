@@ -1,0 +1,707 @@
+From ee6732f18a1deab007f2db9e46266944b55e8f17 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 08:41:02 +0000
+Subject: [PATCH] RISC OS: menus by the Style Guide, an About box, the user
+ guide
+
+Info, Help..., User guide, Choices... and Quit are on the icon bar; what
+belongs to the emulated computer is in its window's menu. Full screen is
+Shift-F11, as Alt isn't for shortcuts, which gives Alt-Return to the guest.
+Escape in a question means Cancel: with named buttons the Wimp has it choose
+the leftmost one. Interactive help for the menus.
+---
+ ui/riscos-front/about.h | 124 ++++++++++++++++++++
+ ui/riscos-front/front.c |  58 +++++-----
+ ui/riscos.c             | 243 +++++++++++++++++++++++++++++-----------
+ 3 files changed, 331 insertions(+), 94 deletions(-)
+ create mode 100644 ui/riscos-front/about.h
+
+diff --git a/ui/riscos-front/about.h b/ui/riscos-front/about.h
+new file mode 100644
+index 0000000..90e0a13
+--- /dev/null
++++ b/ui/riscos-front/about.h
+@@ -0,0 +1,124 @@
++/*
++ * What the Choices window's program and an emulated computer both have: the
++ * version, the "About this program" box and the shape of a menu, all as the
++ * RISC OS Style Guide asks.
++ *
++ * Copyright (C) 2026 Andrew Youll
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#ifndef RISCOS_ABOUT_H
++#define RISCOS_ABOUT_H
++
++#include <string.h>
++#include <kernel.h>
++#include <swis.h>
++
++#ifndef RISCOS_VERSION
++#define RISCOS_VERSION "10.2.0 beta 1 (25-Dec-2026)"
++#endif
++
++#define MENU_TICK   0x1
++#define MENU_DOTTED 0x2                 /* a line under this item */
++
++/* The Shift symbol, in the machine's alphabet */
++static inline const char *shift_symbol(void)
++{
++    int a = 0;
++
++    _swix(OS_Byte, _INR(0, 1) | _OUT(1), 71, 127, &a);
++    return a == 111 ? "\342\207\221" : "\213";
++}
++
++static inline int about_window(void)
++{
++    static const char title[] = "About this program";
++    static const char *const text[5][2] = {
++        { "Name:", "QEMU" },
++        { "Purpose:", "Emulates a PC" },
++        { "Author:", "Andrew Youll and the QEMU developers" },
++        { "Licence:", "GNU General Public Licence, version 2" },
++        { "Version:", RISCOS_VERSION },
++    };
++    int b[22 + 10 * 8], h = 0, r;
++    unsigned char *c = (unsigned char *)b;
++
++    memset(b, 0, sizeof(b));
++    b[2] = 772;
++    b[3] = 276;
++    b[6] = -1;
++    b[7] = (int)0x84000012;             /* a title bar, and no more */
++    c[32] = 7, c[33] = 2, c[34] = 7, c[35] = 1;
++    c[36] = 3, c[37] = 1, c[38] = 12;
++    b[11] = -276;
++    b[12] = 772;
++    b[14] = 0x0700013D;
++    b[16] = 1;
++    b[18] = (int)title;
++    b[19] = -1;
++    b[20] = sizeof(title);
++    b[21] = 10;
++    for (r = 0; r < 5; r++) {
++        int *l = b + 22 + 16 * r, *d = l + 8, y = -8 - 52 * r;
++
++        l[0] = 8, l[1] = y - 48, l[2] = 148, l[3] = y;
++        l[4] = 0x17000311;              /* right justified, on grey */
++        l[5] = (int)text[r][0];
++        l[6] = (int)"";
++        l[7] = strlen(text[r][0]) + 1;
++        d[0] = 152, d[1] = y - 48, d[2] = 760, d[3] = y;
++        d[4] = 0x1700013D;              /* a display field */
++        d[5] = (int)text[r][1];
++        d[6] = (int)"R2";
++        d[7] = strlen(text[r][1]) + 1;
++    }
++    return _swix(Wimp_CreateWindow, _IN(1) | _OUT(0), b, &h) ? 0 : h;
++}
++
++/*
++ * A question about losing something, with ACTION and Cancel for buttons: 1
++ * for ACTION. Return means Cancel. So must Escape, but the Wimp has it choose
++ * the leftmost button, ACTION: so see whether that's what was pressed.
++ */
++static inline int ask_first(_kernel_oserror *question, const char *action)
++{
++    int button = 0, escape = 0;
++
++    _swix(Wimp_ReportError, _INR(0, 5) | _OUT(1), question,
++          2 | 1 << 8 | 4 << 9, "QEMU", "!qemu", 1, action, &button);
++    _swix(OS_Byte, _INR(0, 2) | _OUT(1), 129, -113 & 0xff, 0xff, &escape);
++    return button == 3 && (escape & 0xff) != 0xff;
++}
++
++/* The guide is a web page: without a browser it would open as text. */
++static inline void open_guide(void)
++{
++    char alias[256];
++    _kernel_swi_regs r = { { (int)"Alias$@RunType_FAF", (int)alias,
++                             sizeof(alias), 0, 0 } };
++
++    /* there, or too long for the buffer (&1E4) and so there */
++    _kernel_oserror *e = _kernel_swi(OS_ReadVarVal, &r, &r);
++    int n = !e || e->errnum == 0x1E4;
++
++    if (n) {
++        _swix(Wimp_StartTask, _IN(0), "Filer_Run <QEMU$Dir>.Guide.index/html");
++    } else {
++        _kernel_oserror e = { 0, "The user guide is a web page, and no web "
++                                 "browser has been seen yet. Open the "
++                                 "directory your browser is in, then try "
++                                 "again." };
++
++        _swix(Wimp_ReportError, _INR(0, 5), &e, 1 | 1 << 8 | 1 << 9, "QEMU",
++              "!qemu", 1, 0);
++    }
++}
++
++/* The menu item a help request is about: SEL ends with -1. */
++static inline int menu_item_at(const int *b, int *sel)
++{
++    sel[0] = -1;
++    return !_swix(Wimp_GetMenuState, _INR(0, 3), 1, sel, b[8], b[9]) &&
++           sel[0] >= 0;
++}
++
++#endif
+diff --git a/ui/riscos-front/front.c b/ui/riscos-front/front.c
+index 448894e..bd09f25 100644
+--- a/ui/riscos-front/front.c
++++ b/ui/riscos-front/front.c
+@@ -21,6 +21,7 @@
+ #include <swis.h>
+ #include <unixlib/local.h>
+ #include "machine.h"
++#include "about.h"
+ 
+ int __riscosify_control = __RISCOSIFY_NO_PROCESS; /* RISC OS names, as they are */
+ 
+@@ -28,9 +29,6 @@ int __riscosify_control = __RISCOSIFY_NO_PROCESS; /* RISC OS names, as they are
+ #define FRONT "QEMU Choices"
+ #define DIR   "<Choices$Write>.QEMU"
+ #define LIST  DIR ".Machines"
+-#ifndef VERSION
+-#define VERSION "10.2.0 beta 1 (25-Dec-2026)"
+-#endif
+ 
+ #define XTaskManager_EnumerateTasks 0x62681
+ 
+@@ -102,7 +100,7 @@ static const char *const help[N_ICONS] = {
+     [I_CARD_B] = "Click to choose the graphics card.",
+     [I_SCALE] = "How large to show the computer's screen.",
+     [I_SCALE_B] = "Click to choose how large to show the screen.",
+-    [I_FULL] = "Start with the computer filling the screen. Alt-Return "
++    [I_FULL] = "Start with the computer filling the screen. Shift-F11 "
+                "changes to and from a window.",
+     [I_VOODOO] = "Adds a 3dfx Voodoo card for 3D games. It works beside the "
+                  "graphics card above, and needs 3dfx's driver in Windows.",
+@@ -168,14 +166,11 @@ static int ask(const char *button, const char *fmt, ...)
+ {
+     _kernel_oserror e = { 0, "" };
+     va_list ap;
+-    int r = 0;
+ 
+     va_start(ap, fmt);
+     vsnprintf(e.errmess, sizeof(e.errmess), fmt, ap);
+     va_end(ap);
+-    _swix(Wimp_ReportError, _INR(0, 5) | _OUT(1), &e, 2 | 1 << 8 | 4 << 9,
+-          "QEMU", "!qemu", 1, button, &r);
+-    return r == 3;
++    return ask_first(&e, button);
+ }
+ 
+ static void icon_state(int w, int i, int eor, int clear)
+@@ -362,12 +357,6 @@ static int create(Window *w, int width, int height, const char *title, int n)
+ static void make_windows(void)
+ {
+     static Window w;
+-    static const char *const rows[4] = { "Name:", "Purpose:", "Author:",
+-                                         "Version:" };
+-    static const char *const about[4] = {
+-        "QEMU", "Emulates a PC", "Andrew Youll and the QEMU developers",
+-        VERSION
+-    };
+     Icon *i = w.icon;
+ 
+     label(&i[I_NAME_L], 16, 184, -20, "Computer");
+@@ -446,14 +435,7 @@ static void make_windows(void)
+     action(&i[D_SAVE], 488, -316, DW - 24, -248, "Save", V_DEFAULT);
+     dwin = create(&w, DW, DH, "New disc", ND_ICONS);
+ 
+-    memset(&w, 0, sizeof(w));
+-    for (int r = 0; r < 4; r++) {
+-        label(&i[2 * r], 8, 148, -8 - 52 * r, rows[r]);
+-        mk(&i[2 * r + 1], 152, -56 - 52 * r, 760, -8 - 52 * r, IF_TEXT |
+-           IF_BORDER | IF_HCENT | IF_VCENT | IF_FILLED | IF_COL(7, 1),
+-           about[r], V_DISPLAY, strlen(about[r]) + 1);
+-    }
+-    iwin = create(&w, 772, 216, "About this program", 8);
++    iwin = about_window();
+ }
+ 
+ /* ---- the list, and one computer in the window ---- */
+@@ -833,7 +815,16 @@ static void popup_menu(int i)
+           b[4] - b[6] + s[5]);
+ }
+ 
+-enum { B_INFO, B_CHOICES, B_START, B_HELP, B_QUIT };
++enum { B_INFO, B_HELP, B_GUIDE, B_START, B_CHOICES, B_QUIT, B_COUNT };
++static const char *const bar_help[B_COUNT] = {
++    [B_INFO] = "\\Rsee information about QEMU.",
++    [B_HELP] = "\\Sread QEMU's help.",
++    [B_GUIDE] = "\\Sopen the user guide.",
++    [B_START] = "\\Rstart one of your computers.",
++    [B_CHOICES] = "\\Sset up your computers, or make a new one.",
++    [B_QUIT] = "\\Sclose the Choices window and take this icon off the icon "
++               "bar. Computers that are on stay on.",
++};
+ 
+ static void bar_menu(int x)
+ {
+@@ -845,16 +836,18 @@ static void bar_menu(int x)
+     for (n = 0; n < listed; ) {
+         n = menu_add(&submenu, n, list[n].name, 0, -1);
+     }
+-    menu_new(&menu, "QEMU");
+-    menu_add(&menu, B_INFO, "Info", 0, iwin);
+-    menu_add(&menu, B_CHOICES, "Choices...", 0, -1);
+-    menu_add(&menu, B_START, "Start", 0, listed ? (int)&submenu : -1);
+     if (!listed) {
+-        menu.item[B_START].icon |= IF_SHADED;
++        menu_add(&submenu, 0, "No computers", 0, -1);
++        submenu.item[0].icon |= IF_SHADED;
+     }
++    menu_new(&menu, "QEMU");
++    menu_add(&menu, B_INFO, "Info", 0, iwin);
+     menu_add(&menu, B_HELP, "Help...", 0, -1);
++    menu_add(&menu, B_GUIDE, "User guide", 0, -1);
++    menu_add(&menu, B_START, "Start", 0, (int)&submenu);
++    menu_add(&menu, B_CHOICES, "Choices...", 0, -1);
+     menu_add(&menu, B_QUIT, "Quit", 0, -1);
+-    _swix(Wimp_CreateMenu, _INR(1, 3), &menu, x - 64, 96 + 44 * 5);
++    _swix(Wimp_CreateMenu, _INR(1, 3), &menu, x - 64, 96 + 44 * B_COUNT);
+ }
+ 
+ static int finished;
+@@ -883,6 +876,9 @@ static void menu_choice(const int *sel)
+         case B_HELP:
+             _swix(Wimp_StartTask, _IN(0), "Filer_Run <QEMU$Dir>.!Help");
+             break;
++        case B_GUIDE:
++            open_guide();
++            break;
+         case B_QUIT:
+             finished = may_leave();
+             break;
+@@ -1207,6 +1203,7 @@ static void click(int *b)
+ static void help_reply(int *b)
+ {
+     const char *t = NULL;
++    int sel[10];
+ 
+     if (b[8] == win && b[9] >= 0 && b[9] < N_ICONS) {
+         t = help[b[9]];
+@@ -1221,6 +1218,9 @@ static void help_reply(int *b)
+     } else if (b[8] == -2) {
+         t = "This is QEMU, a PC emulator.|MClick SELECT to choose, set up and "
+             "start a computer.";
++    } else if (b[8] != win && menu_item_at(b, sel)) {
++        t = menu_for == -1 ? sel[0] < B_COUNT ? bar_help[sel[0]] : NULL
++                           : "\\Schoose this.";
+     }
+     if (t) {
+         b[3] = b[2];
+diff --git a/ui/riscos.c b/ui/riscos.c
+index 56df98c..02a4727 100644
+--- a/ui/riscos.c
++++ b/ui/riscos.c
+@@ -38,6 +38,7 @@
+ #include "ui/riscos-main.h"
+ #include "riscos.h"
+ #include "riscos-front/machine.h"
++#include "riscos-front/about.h"
+ #include "qapi/error.h"
+ #include "qapi/qapi-commands-block.h"
+ #include <kernel.h>
+@@ -51,6 +52,8 @@
+ #define Message_DataLoadAck 4
+ #define Message_PreQuit     8
+ #define Message_ModeChange  0x400C1
++#define Message_HelpRequest 0x502
++#define Message_HelpReply   0x503
+ 
+ /* The heap goes in a dynamic area with a name. */
+ const char *const __dynamic_da_name = "QEMU Heap";
+@@ -610,10 +613,12 @@ static void keys_up(void)
+ 
+ static void show(bool full);
+ 
++#define KEY_F11 28
++
+ /* Every key held down now, and what changed since the last look. */
+ static void scan_keys(void)
+ {
+-    static bool alt_return;
++    static bool shift_f11;
+     unsigned char now[128] = { 0 };
+     int from = 3, i;
+ 
+@@ -632,15 +637,19 @@ static void scan_keys(void)
+         }
+         from = r1 + 1;
+     }
+-    /* Alt-Return is ours: full screen and back, once each time it's pressed */
+-    if (!now[73]) {
+-        alt_return = false;
+-    } else if (alt_return) {
+-        now[73] = 0;
+-    } else if (!keys_down[73] && (now[5] || now[8])) {
+-        alt_return = true;
++    /*
++     * Shift-F11 is ours: full screen and back, once each time it's pressed.
++     * (Not Alt-Return: RISC OS keeps Alt for characters, and Windows and its
++     * MS-DOS windows have a use for it.)
++     */
++    if (!now[KEY_F11]) {
++        shift_f11 = false;
++    } else if (shift_f11) {
++        now[KEY_F11] = 0;
++    } else if (!keys_down[KEY_F11] && (now[3] || now[6])) {
++        shift_f11 = true;
+         keys_up();
+-        keys_seen[73] = time_cs() | 1;
++        keys_seen[KEY_F11] = time_cs() | 1;
+         show(!fullscreen);
+         return;
+     }
+@@ -950,7 +959,8 @@ struct menu {
+     int width, height, gap;
+     struct menu_item item[MI_MAX];
+ };
+-static struct menu m_main, m_info, m_scale, m_eject;
++static struct menu m_main, m_bar, m_size, m_eject;
++static int win_info;
+ static char m_text[24][40];
+ static int m_ntext;
+ 
+@@ -965,14 +975,14 @@ static void menu_init(struct menu *m, const char *t)
+     m->height = 44;
+ }
+ 
+-static void menu_add(struct menu *m, int i, const char *text, bool tick,
+-                     bool shaded, struct menu *sub)
++static void menu_add(struct menu *m, int i, const char *text, int flags,
++                     bool shaded, int sub)
+ {
+     char *t = m_text[m_ntext++];
+ 
+     pstrcpy(t, 40, text);
+-    m->item[i].flags = (tick ? 1 : 0) | 0x80;
+-    m->item[i].submenu = sub ? (int)sub : -1;
++    m->item[i].flags = flags | 0x80;
++    m->item[i].submenu = sub;
+     m->item[i].icon_flags = 0x07000121 | (shaded ? 1 << 22 : 0);
+     m->item[i].data[0] = (int)t;
+     m->item[i].data[1] = -1;
+@@ -983,8 +993,36 @@ static void menu_add(struct menu *m, int i, const char *text, bool tick,
+     m->width = MAX(m->width, (int)strlen(t) * 16 + 16);
+ }
+ 
+-enum { MI_INFO, MI_FULL, MI_SCALE, MI_PAUSE, MI_CAD, MI_RESET, MI_POWER,
+-       MI_EJECT, MI_CHOICES, MI_QUIT, MI_COUNT };
++/*
++ * Two menus: the window's is about the emulated computer, the icon's about
++ * the program (RISC OS Style Guide, "Menus").
++ */
++enum { MI_FULL, MI_SIZE, MI_EJECT, MI_CAD, MI_PAUSE, MI_POWER, MI_RESET,
++       MI_OFF };
++enum { BI_INFO, BI_HELP, BI_GUIDE, BI_CHOICES, BI_QUIT, BI_COUNT };
++static bool bar_menu_open;              /* which one was opened last */
++static const char *const window_help[] = {
++    [MI_FULL] = "\\Sshow the emulated computer on the full screen, or go back "
++                "to a window. Shift-F11 does the same.",
++    [MI_SIZE] = "\\Rchoose how large the emulated computer's screen is shown.",
++    [MI_EJECT] = "\\Rtake out the CD or the floppy. To put one in, drop its "
++                 "image on the window.",
++    [MI_CAD] = "\\Spress Ctrl, Alt and Delete on the emulated computer.",
++    [MI_PAUSE] = "\\Sstop the emulated computer for a while, or let it go on.",
++    [MI_POWER] = "\\Spress the emulated computer's power button. Later "
++                 "versions of Windows, and Linux, shut themselves down.",
++    [MI_RESET] = "\\Sreset the emulated computer, as its reset button would.",
++    [MI_OFF] = "\\Sswitch the emulated computer off. Shut it down from inside "
++               "first if you can.",
++};
++static const char *const bar_help[] = {
++    [BI_INFO] = "\\Rsee information about QEMU.",
++    [BI_HELP] = "\\Sread QEMU's help.",
++    [BI_GUIDE] = "\\Sopen the user guide.",
++    [BI_CHOICES] = "\\Schange this computer's settings, for the next time it's "
++                   "started.",
++    [BI_QUIT] = "\\Sswitch this emulated computer off.",
++};
+ static const int scales[] = { 0, 100, 150, 200 };
+ 
+ static bool medium_there(int i)
+@@ -1045,54 +1083,58 @@ static void medium_changed(void)
+     }
+ }
+ 
+-static void show_menu(int x, int y)
++static void show_window_menu(int x, int y)
+ {
++    g_autofree char *full = g_strdup_printf("Full screen   %sF11",
++                                            shift_symbol());
+     int i;
+ 
++    bar_menu_open = false;
+     m_ntext = 0;
+-    menu_init(&m_info, "About");
+-    menu_add(&m_info, 0, "QEMU " QEMU_VERSION, false, true, NULL);
+-    menu_add(&m_info, 1, "RISC OS beta 1, GPL v2", false, true, NULL);
+-    menu_add(&m_info, 2, mwc ? "Using MWC's worker cores" : "On one core",
+-             false, true, NULL);
+-    menu_init(&m_scale, "Scale");
++    menu_init(&m_size, "Size");
+     for (i = 0; i < ARRAY_SIZE(scales); i++) {
+         g_autofree char *t = scales[i] ? g_strdup_printf("%d%%", scales[i])
+                                        : g_strdup("To fit");
+-        menu_add(&m_scale, i, t, scales[i] == scale_pct, false, NULL);
++        menu_add(&m_size, i, t, scales[i] == scale_pct ? MENU_TICK : 0, false,
++                 -1);
+     }
+-    menu_init(&m_main, APP);
+-    menu_add(&m_main, MI_INFO, "Info", false, false, &m_info);
+-    menu_add(&m_main, MI_FULL, "Full screen   Alt-Return", fullscreen, false,
+-             NULL);
+-    menu_add(&m_main, MI_SCALE, "Scale", false, false, &m_scale);
+-    menu_add(&m_main, MI_PAUSE, "Pause", paused, false, NULL);
+-    menu_add(&m_main, MI_CAD, "Send Ctrl-Alt-Delete", false, paused, NULL);
+-    menu_add(&m_main, MI_RESET, "Reset", false, false, NULL);
+-    menu_add(&m_main, MI_POWER, "Press power button", false, paused, NULL);
+     menu_init(&m_eject, "Eject");
+     for (i = 0; i < 2; i++) {
+-        menu_add(&m_eject, i, i ? "Floppy" : "CD", false,
+-                 !medium_there(i), NULL);
++        menu_add(&m_eject, i, i ? "Floppy" : "CD", 0, !medium_there(i), -1);
+     }
+-    menu_add(&m_main, MI_EJECT, "Eject", false, false, &m_eject);
+-    menu_add(&m_main, MI_CHOICES, "Choices...", false, false, NULL);
+-    menu_add(&m_main, MI_QUIT, "Quit", false, false, NULL);
++    menu_init(&m_main, APP);
++    menu_add(&m_main, MI_FULL, full, fullscreen ? MENU_TICK : 0, false, -1);
++    menu_add(&m_main, MI_SIZE, "Size", MENU_DOTTED, false, (int)&m_size);
++    menu_add(&m_main, MI_EJECT, "Eject", 0, false, (int)&m_eject);
++    menu_add(&m_main, MI_CAD, "Send Ctrl-Alt-Delete", MENU_DOTTED, paused, -1);
++    menu_add(&m_main, MI_PAUSE, "Pause", paused ? MENU_TICK : 0, false, -1);
++    menu_add(&m_main, MI_POWER, "Press power button", 0, paused, -1);
++    menu_add(&m_main, MI_RESET, "Reset...", 0, false, -1);
++    menu_add(&m_main, MI_OFF, "Switch off...", 0, false, -1);
+     _swix(Wimp_CreateMenu, _INR(1, 3), &m_main, x, y);
+ }
+ 
++static void show_bar_menu(int x)
++{
++    bar_menu_open = true;
++    m_ntext = 0;
++    menu_init(&m_bar, APP);
++    menu_add(&m_bar, BI_INFO, "Info", 0, !win_info, win_info ? win_info : -1);
++    menu_add(&m_bar, BI_HELP, "Help...", 0, false, -1);
++    menu_add(&m_bar, BI_GUIDE, "User guide", 0, false, -1);
++    menu_add(&m_bar, BI_CHOICES, "Choices...", 0, false, -1);
++    menu_add(&m_bar, BI_QUIT, "Quit", 0, false, -1);
++    _swix(Wimp_CreateMenu, _INR(1, 3), &m_bar, x, 96 + 44 * BI_COUNT);
++}
++
+ /* true: go ahead. The guest is switched off as if at the wall. */
+-static bool confirm(const char *what)
++static bool confirm(const char *question, const char *action)
+ {
+     _kernel_oserror e = { 0 };
+-    int button = 0;
+-
+-    snprintf(e.errmess, sizeof(e.errmess),
+-             "%s now? The emulated computer may lose work: shut it down from "
+-             "inside first if you can.", what);
+-    /* OK and Cancel; a question, no "Error from" */
+-    _swix(Wimp_ReportError, _INR(0, 2) | _OUT(1), &e, 1 | 2 | 16, APP, &button);
+-    return button == 1;
++
++    snprintf(e.errmess, sizeof(e.errmess), "%s It may lose work. If you can, "
++             "shut it down from inside first.", question);
++    return ask_first(&e, action);
+ }
+ 
+ /*
+@@ -1104,7 +1146,7 @@ static unsigned quit_at;
+ static void ask_quit(void)
+ {
+     if (quitting && time_cs() - quit_at > 500 &&
+-        confirm("It isn't answering. End it")) {
++        confirm("This computer isn't answering. End it?", "End it")) {
+         char w[200] = "no 3D card";
+ 
+         if (rop_where) {
+@@ -1113,19 +1155,43 @@ static void ask_quit(void)
+         ro_log("Ended because it didn't answer; 3D card: %s\n", w);
+         abort();
+     }
+-    if (!quitting && confirm("Quit")) {
++    if (!quitting &&
++        confirm("Switch this computer off?", "Switch off")) {
+         quitting = true, quit_at = time_cs();
+         post(EV_QUIT, 0, 0, 0, 0);
+     }
+ }
+ 
+-static void menu_select(const int *sel)
++static void bar_menu_select(int item)
++{
++    switch (item) {
++    case BI_HELP:
++        _swix(Wimp_StartTask, _IN(0), "Filer_Run <QEMU$Dir>.!Help");
++        break;
++    case BI_GUIDE:
++        open_guide();
++        break;
++    case BI_CHOICES: {
++        char cmd[128];
++
++        snprintf(cmd, sizeof(cmd), "Run <QEMU$Dir>.!Run --choices %s",
++                 riscos_machine_leaf);
++        _swix(Wimp_StartTask, _IN(0), cmd);
++        break;
++    }
++    case BI_QUIT:
++        ask_quit();
++        break;
++    }
++}
++
++static void window_menu_select(const int *sel)
+ {
+     switch (sel[0]) {
+     case MI_FULL:
+         show(!fullscreen);
+         break;
+-    case MI_SCALE:
++    case MI_SIZE:
+         if (sel[1] >= 0 && sel[1] < ARRAY_SIZE(scales)) {
+             scale_pct = scales[sel[1]];
+             choose_size();
+@@ -1146,7 +1212,7 @@ static void menu_select(const int *sel)
+         post(EV_CAD, 0, 0, 0, 0);
+         break;
+     case MI_RESET:
+-        if (confirm("Reset")) {
++        if (confirm("Reset this computer?", "Reset")) {
+             post(EV_RESET, 0, 0, 0, 0);
+         }
+         break;
+@@ -1158,27 +1224,68 @@ static void menu_select(const int *sel)
+             set_medium(sel[1], "");
+         }
+         break;
+-    case MI_CHOICES: {
+-        char cmd[128];
+-
+-        snprintf(cmd, sizeof(cmd), "Run <QEMU$Dir>.!Run --choices %s",
+-                 riscos_machine_leaf);
+-        _swix(Wimp_StartTask, _IN(0), cmd);
+-        break;
+-    }
+-    case MI_QUIT:
++    case MI_OFF:
+         ask_quit();
+         break;
+     }
+ }
+ 
++static void menu_select(const int *sel)
++{
++    int p[5] = { 0 };
++
++    _swix(Wimp_GetPointerInfo, _IN(1), p);
++    if (bar_menu_open) {
++        bar_menu_select(sel[0]);
++    } else {
++        window_menu_select(sel);
++    }
++    if ((p[2] & 1) && !quitting) {      /* Adjust keeps the menu open */
++        if (bar_menu_open) {
++            show_bar_menu(p[0]);
++        } else {
++            show_window_menu(p[0], p[1]);
++        }
++    }
++}
++
++static void help_reply(int *b)
++{
++    const char *t = NULL;
++    int sel[10];
++
++    if (b[8] == win_desk || b[8] == win_full) {
++        t = qatomic_read(&guest_absolute) ?
++            "This is the emulated computer's screen.|MDrop a CD or floppy "
++            "image here to put it in." :
++            "This is the emulated computer's screen.|MClick SELECT to give it "
++            "the pointer; press MENU to get it back.|MDrop a CD or floppy "
++            "image here to put it in.";
++    } else if (b[8] == -2) {
++        t = "This is an emulated computer.|MClick SELECT to show its screen.";
++    } else if (menu_item_at(b, sel)) {
++        if (bar_menu_open) {
++            t = sel[0] < BI_COUNT ? bar_help[sel[0]] : NULL;
++        } else {
++            t = sel[0] < ARRAY_SIZE(window_help) ? window_help[sel[0]] : NULL;
++        }
++    }
++    if (t) {
++        b[3] = b[2];
++        b[4] = Message_HelpReply;
++        pstrcpy((char *)&b[5], 236, t);
++        b[0] = 256;
++        _swix(Wimp_SendMessage, _INR(0, 2), 17, b, b[1]);
++    }
++}
++
+ /* ---- events ---- */
+ 
+ static void click(int *b)
+ {
+     if (b[3] == -2) {
+         if (b[2] == 2) {
+-            show_menu(b[0] - 64, 96 + 44 * MI_COUNT);
++            show_bar_menu(b[0] - 64);
+         } else {
+             show(fullscreen);
+         }
+@@ -1189,7 +1296,7 @@ static void click(int *b)
+     }
+     if (b[2] == 2) {
+         release_mouse();
+-        show_menu(b[0] - 64, b[1]);
++        show_window_menu(b[0] - 64, b[1]);
+         return;
+     }
+     if (!have_focus()) {
+@@ -1259,11 +1366,15 @@ static void event(int reason, int *b)
+             file_dropped(b);
+             break;
+         case Message_PreQuit:
+-            if (!quitting && !confirm("Quit")) {
++            if (!quitting &&
++                !confirm("Switch this computer off?", "Switch off")) {
+                 b[3] = b[2];
+                 _swix(Wimp_SendMessage, _INR(0, 2), 19, b, b[1]);
+             }
+             break;
++        case Message_HelpRequest:
++            help_reply(b);
++            break;
+         case Message_ModeChange:
+             release_mouse();
+             read_mode();
+@@ -1509,7 +1620,8 @@ static void open_log(void)
+ static void riscos_early_init(DisplayOptions *opts)
+ {
+     static const int messages[] = {
+-        Message_PreQuit, Message_DataLoad, Message_ModeChange, 0
++        Message_PreQuit, Message_DataLoad, Message_ModeChange,
++        Message_HelpRequest, 0
+     };
+     pthread_condattr_t a;
+     _kernel_oserror *e;
+@@ -1549,6 +1661,7 @@ static void riscos_init(DisplayState *ds, DisplayOptions *opts)
+     set_title();
+     win_desk = create_window(false);
+     win_full = create_window(true);
++    win_info = about_window();
+     memcpy(&ib[6], "!qemu\0\0\0\0\0\0", 12);
+     if (qemu_name) {            /* under the icon, as a disc's name is */
+         static char under[14];
+-- 
+2.43.0
+

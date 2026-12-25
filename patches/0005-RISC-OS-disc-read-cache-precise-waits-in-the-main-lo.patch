@@ -1,0 +1,368 @@
+From 8d9636d442da4caa75c5cb7d091534789ee8da0d Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:41:30 +0000
+Subject: [PATCH 05/34] RISC OS: disc read cache; precise waits in the main
+ loop
+
+---
+ block/file-posix.c          | 154 ++++++++++++++++++++++++++++++++++--
+ include/qemu/timer.h        |   5 ++
+ util/event_notifier-posix.c |   4 +
+ util/qemu-timer.c           |  66 ++++++++++++++++
+ 4 files changed, 221 insertions(+), 8 deletions(-)
+
+diff --git a/block/file-posix.c b/block/file-posix.c
+index af689c7..65947a1 100644
+--- a/block/file-posix.c
++++ b/block/file-posix.c
+@@ -1832,6 +1832,133 @@ static ssize_t handle_aiocb_rw_vector(RawPosixAIOData *aiocb)
+  * Returns the number of bytes handles or -errno in case of an error. Short
+  * reads are only returned if the end of the file is reached.
+  */
++#if defined(__riscos__) || defined(TEST_RISCOS_IO)
++/*
++ * RISC OS keeps no cache of file data worth the name, and every read is a
++ * SWI on core 0 (about 1.5 ms from an SD card), while guests often read a
++ * sector or two at a time.  So: whole 64 KB blocks, least recently used out.
++ * Only full blocks are kept (never the end of a file that may grow).
++ * Writes go straight to the file and update the blocks they touch.
++ */
++#define ROC_BLOCK 65536
++#define ROC_COUNT 256           /* 16 MB */
++static struct {
++    int fd;                     /* -1 = empty */
++    int64_t block;
++    uint32_t used;
++    char *data;
++} roc[ROC_COUNT];
++static pthread_mutex_t roc_lock = PTHREAD_MUTEX_INITIALIZER;
++static uint32_t roc_clock;
++static bool roc_ready;
++
++static void roc_forget(int fd)
++{
++    int i;
++
++    pthread_mutex_lock(&roc_lock);
++    for (i = 0; roc_ready && i < ROC_COUNT; i++) {
++        if (roc[i].fd == fd) {
++            roc[i].fd = -1;
++            roc[i].used = 0;
++        }
++    }
++    pthread_mutex_unlock(&roc_lock);
++}
++
++static int roc_find(int fd, int64_t block)
++{
++    int i;
++
++    for (i = 0; i < ROC_COUNT; i++) {
++        if (roc[i].fd == fd && roc[i].block == block) {
++            return i;
++        }
++    }
++    return -1;
++}
++
++/* One piece: up to the end of the 64 KB block that OFF is in. */
++static ssize_t roc_pread(int fd, char *buf, size_t len, int64_t off)
++{
++    int64_t block = off / ROC_BLOCK;
++    size_t in = off % ROC_BLOCK;
++    ssize_t got = 0;
++    int i, j;
++
++    len = MIN(len, ROC_BLOCK - in);
++    pthread_mutex_lock(&roc_lock);
++    if (!roc_ready) {
++        for (i = 0; i < ROC_COUNT; i++) {
++            roc[i].fd = -1;
++        }
++        roc_ready = true;
++    }
++    i = roc_find(fd, block);
++    if (i < 0) {
++        for (i = 0, j = 1; j < ROC_COUNT; j++) {
++            if (roc[j].used < roc[i].used) {
++                i = j;
++            }
++        }
++        roc[i].fd = -1;
++        roc[i].used = 0;
++        if (!roc[i].data) {
++            roc[i].data = g_malloc(ROC_BLOCK);
++        }
++        while (got < ROC_BLOCK) {
++            ssize_t r = pread(fd, roc[i].data + got, ROC_BLOCK - got,
++                              block * ROC_BLOCK + got);
++            if (r < 0 && errno == EINTR) {
++                continue;
++            }
++            if (r <= 0) {
++                break;
++            }
++            got += r;
++        }
++        if (got < ROC_BLOCK) {      /* the end of the file, or an error */
++            pthread_mutex_unlock(&roc_lock);
++            return pread(fd, buf, len, off);
++        }
++        roc[i].fd = fd;
++        roc[i].block = block;
++    }
++    roc[i].used = ++roc_clock;
++    memcpy(buf, roc[i].data + in, len);
++    pthread_mutex_unlock(&roc_lock);
++    return len;
++}
++
++static ssize_t roc_pwrite(int fd, const char *buf, size_t len, int64_t off)
++{
++    ssize_t r, done;
++
++    pthread_mutex_lock(&roc_lock);
++    r = pwrite(fd, buf, len, off);
++    for (done = 0; roc_ready && done < r; ) {
++        int64_t block = (off + done) / ROC_BLOCK;
++        size_t in = (off + done) % ROC_BLOCK;
++        size_t n = MIN(r - done, ROC_BLOCK - in);
++        int i = roc_find(fd, block);
++
++        if (i >= 0) {
++            memcpy(roc[i].data + in, buf + done, n);
++        }
++        done += n;
++    }
++    pthread_mutex_unlock(&roc_lock);
++    return r;
++}
++static int roc_close(int fd)
++{
++    roc_forget(fd);
++    return qemu_close(fd);
++}
++#define pread  roc_pread
++#define pwrite roc_pwrite
++#endif
++
+ static ssize_t handle_aiocb_rw_linear(RawPosixAIOData *aiocb, char *buf)
+ {
+     ssize_t offset = 0;
+@@ -1871,6 +1998,13 @@ static ssize_t handle_aiocb_rw_linear(RawPosixAIOData *aiocb, char *buf)
+ 
+     return offset;
+ }
++#if defined(__riscos__) || defined(TEST_RISCOS_IO)
++#undef pread
++#undef pwrite
++#define file_close(fd) roc_close(fd)
++#else
++#define file_close(fd) qemu_close(fd)
++#endif
+ 
+ static int handle_aiocb_rw(void *opaque)
+ {
+@@ -2407,6 +2541,10 @@ static int handle_aiocb_truncate(void *opaque)
+     PreallocMode prealloc = aiocb->truncate.prealloc;
+     Error **errp = aiocb->truncate.errp;
+ 
++#if defined(__riscos__) || defined(TEST_RISCOS_IO)
++    roc_forget(aiocb->aio_fildes);
++#endif
++
+     if (fstat(fd, &st) < 0) {
+         result = -errno;
+         error_setg_errno(errp, -result, "Could not stat file");
+@@ -2726,7 +2864,7 @@ static void raw_close(BlockDriverState *bs)
+ #if defined(CONFIG_BLKZONED)
+         g_free(bs->wps);
+ #endif
+-        qemu_close(s->fd);
++        file_close(s->fd);
+         s->fd = -1;
+     }
+ }
+@@ -3107,7 +3245,7 @@ out_unlock:
+     }
+ 
+ out_close:
+-    if (qemu_close(fd) != 0 && result == 0) {
++    if (file_close(fd) != 0 && result == 0) {
+         result = -errno;
+         error_setg_errno(errp, -result, "Could not close the new file");
+     }
+@@ -3905,7 +4043,7 @@ static int raw_check_perm(BlockDriverState *bs, uint64_t perm, uint64_t shared,
+ 
+ fail:
+     if (s->perm_change_fd) {
+-        qemu_close(s->perm_change_fd);
++        file_close(s->perm_change_fd);
+     }
+     s->perm_change_fd = 0;
+     return ret;
+@@ -3918,7 +4056,7 @@ static void raw_set_perm(BlockDriverState *bs, uint64_t perm, uint64_t shared)
+     /* For reopen, we have already switched to the new fd (.bdrv_set_perm is
+      * called after .bdrv_reopen_commit) */
+     if (s->perm_change_fd && s->fd != s->perm_change_fd) {
+-        qemu_close(s->fd);
++        file_close(s->fd);
+         s->fd = s->perm_change_fd;
+         s->open_flags = s->perm_change_flags;
+     }
+@@ -3936,7 +4074,7 @@ static void raw_abort_perm_update(BlockDriverState *bs)
+     /* For reopen, .bdrv_reopen_abort is called afterwards and will close
+      * the file descriptor. */
+     if (s->perm_change_fd) {
+-        qemu_close(s->perm_change_fd);
++        file_close(s->perm_change_fd);
+     }
+     s->perm_change_fd = 0;
+ 
+@@ -4122,7 +4260,7 @@ static bool setup_cdrom(char *bsd_path, Error **errp)
+         fd = qemu_open(test_partition, O_RDONLY | O_BINARY | O_LARGEFILE, NULL);
+         if (fd >= 0) {
+             partition_found = true;
+-            qemu_close(fd);
++            file_close(fd);
+             break;
+         }
+     }
+@@ -4559,7 +4697,7 @@ static int cdrom_probe_device(const char *filename)
+         prio = 100;
+ 
+ outc:
+-    qemu_close(fd);
++    file_close(fd);
+ out:
+     return prio;
+ }
+@@ -4672,7 +4810,7 @@ static int cdrom_reopen(BlockDriverState *bs)
+      * FreeBSD seems to not notice sometimes...
+      */
+     if (s->fd >= 0)
+-        qemu_close(s->fd);
++        file_close(s->fd);
+     fd = qemu_open(bs->filename, s->open_flags, NULL);
+     if (fd < 0) {
+         s->fd = -1;
+diff --git a/include/qemu/timer.h b/include/qemu/timer.h
+index 8b561cd..07c4d22 100644
+--- a/include/qemu/timer.h
++++ b/include/qemu/timer.h
+@@ -766,6 +766,11 @@ int qemu_timeout_ns_to_ms(int64_t ns);
+  */
+ int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout);
+ 
++#if defined(__riscos__) || defined(TEST_RISCOS_IO)
++/* Wake a thread that sleeps in qemu_poll_ns to look again. */
++void qemu_poll_kick(void);
++#endif
++
+ /**
+  * qemu_soonest_timeout:
+  * @timeout1: first timeout in nanoseconds (or -1 for infinite)
+diff --git a/util/event_notifier-posix.c b/util/event_notifier-posix.c
+index 83fdbb9..57a7f58 100644
+--- a/util/event_notifier-posix.c
++++ b/util/event_notifier-posix.c
+@@ -14,6 +14,7 @@
+ #include "qapi/error.h"
+ #include "qemu/cutils.h"
+ #include "qemu/event_notifier.h"
++#include "qemu/timer.h"
+ #include "qemu/main-loop.h"
+ 
+ #ifdef CONFIG_EVENTFD
+@@ -121,6 +122,9 @@ int event_notifier_set(EventNotifier *e)
+     if (ret < 0 && errno != EAGAIN) {
+         return -errno;
+     }
++#if defined(__riscos__) || defined(TEST_RISCOS_IO)
++    qemu_poll_kick();
++#endif
+     return 0;
+ }
+ 
+diff --git a/util/qemu-timer.c b/util/qemu-timer.c
+index 2a6be4c..67af38d 100644
+--- a/util/qemu-timer.c
++++ b/util/qemu-timer.c
+@@ -323,8 +323,74 @@ int qemu_timeout_ns_to_ms(int64_t ns)
+ /* qemu implementation of g_poll which uses a nanosecond timeout but is
+  * otherwise identical to g_poll
+  */
++#if defined(__riscos__) || defined(TEST_RISCOS_IO)
++/*
++ * UnixLib's poll waits by giving up the task's turn again and again, which
++ * is coarse (a guest's clock ticks come late) and costs SWIs.  So look, then
++ * sleep on a condition until the next timer; event notifiers signal it.
++ * Anything else that becomes ready is seen within 10 ms.
++ */
++static pthread_mutex_t kick_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t kick_cond;
++static pthread_once_t kick_once = PTHREAD_ONCE_INIT;
++static unsigned kick_count;
++
++static void kick_init(void)
++{
++    pthread_condattr_t a;
++
++    pthread_condattr_init(&a);
++    pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
++    pthread_cond_init(&kick_cond, &a);
++    pthread_condattr_destroy(&a);
++}
++
++void qemu_poll_kick(void)
++{
++    pthread_once(&kick_once, kick_init);
++    pthread_mutex_lock(&kick_lock);
++    kick_count++;
++    pthread_cond_broadcast(&kick_cond);
++    pthread_mutex_unlock(&kick_lock);
++}
++
++static int riscos_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
++{
++    int64_t now = get_clock();
++    int64_t end = timeout < 0 ? INT64_MAX : now + timeout;
++
++    pthread_once(&kick_once, kick_init);
++    for (;;) {
++        unsigned seen;
++        int r;
++
++        pthread_mutex_lock(&kick_lock);
++        seen = kick_count;
++        pthread_mutex_unlock(&kick_lock);
++        r = g_poll(fds, nfds, 0);
++        now = get_clock();
++        if (r != 0 || now >= end) {
++            return r;
++        }
++        now = MIN(end, now + 10 * SCALE_MS);
++        pthread_mutex_lock(&kick_lock);
++        while (kick_count == seen && get_clock() < now) {
++            struct timespec ts = { now / NANOSECONDS_PER_SECOND,
++                                   now % NANOSECONDS_PER_SECOND };
++            pthread_cond_timedwait(&kick_cond, &kick_lock, &ts);
++        }
++        pthread_mutex_unlock(&kick_lock);
++    }
++}
++#endif
++
+ int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
+ {
++#if defined(__riscos__) || defined(TEST_RISCOS_IO)
++    if (timeout != 0) {
++        return riscos_poll_ns(fds, nfds, timeout);
++    }
++#endif
+ #ifdef CONFIG_PPOLL
+     if (timeout < 0) {
+         return ppoll((struct pollfd *)fds, nfds, NULL, NULL);
+-- 
+2.43.0
+

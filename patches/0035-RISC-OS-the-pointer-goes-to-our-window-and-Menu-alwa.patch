@@ -1,0 +1,100 @@
+From 06037311dd59043500a4156d0a6d886264dddc64 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 00:50:55 +0000
+Subject: [PATCH] RISC OS: the pointer goes to our window, and Menu always
+ frees it
+
+With another window lying over the middle of ours, the captured pointer's
+clicks went to that window, and so did the Menu press that frees it.
+---
+ ui/riscos.c | 38 +++++++++++++++++++++++++++++++++++---
+ 1 file changed, 35 insertions(+), 3 deletions(-)
+
+diff --git a/ui/riscos.c b/ui/riscos.c
+index 74a2fd9..56df98c 100644
+--- a/ui/riscos.c
++++ b/ui/riscos.c
+@@ -535,7 +535,21 @@ static void release_mouse(void)
+     buttons_up();
+ }
+ 
+-static void capture_mouse(void)
++/* Whether the pointer is over our window, and not one lying on it */
++static bool pointer_is_ours(void)
++{
++    int p[5];
++
++    return _swix(Wimp_GetPointerInfo, _IN(1), p) || p[3] == current_window();
++}
++
++/*
++ * Give the guest the pointer, after a click at x, y. The Wimp goes on
++ * sending clicks to whatever is under the pointer, so that has to be us: the
++ * window comes to the front, and if something still covers the middle of it
++ * the pointer stays where the click was.
++ */
++static void capture_mouse(int x, int y)
+ {
+     int st[9], box[4];
+ 
+@@ -543,6 +557,8 @@ static void capture_mouse(void)
+     if (captured || paused || _swix(Wimp_GetWindowState, _IN(1), st)) {
+         return;
+     }
++    st[7] = -1;
++    _swix(Wimp_OpenWindow, _IN(1), st);
+     cap_cx = (MAX(st[1], 0) + MIN(st[3], scr_w << eigx)) / 2;
+     cap_cy = (MAX(st[2], 0) + MIN(st[4], scr_h << eigy)) / 2;
+     box[0] = MAX(st[1], 0);
+@@ -551,6 +567,11 @@ static void capture_mouse(void)
+     box[3] = MIN(st[4], scr_h << eigy) - 1;
+     os_word21(1, box, 4);
+     os_word21(3, (int[]) { cap_cx, cap_cy }, 2);
++    if (!pointer_is_ours()) {
++        cap_cx = x;
++        cap_cy = y;
++        os_word21(3, (int[]) { cap_cx, cap_cy }, 2);
++    }
+     _swix(OS_Byte, _INR(0, 1), 106, 0);             /* no pointer */
+     captured = true;
+     set_title();
+@@ -757,6 +778,7 @@ static void poll_mouse(void)
+     static const InputButton btn[3] = { INPUT_BUTTON_LEFT, INPUT_BUTTON_MIDDLE,
+                                         INPUT_BUTTON_RIGHT };
+     static int last_x = -1, last_y = -1;
++    static unsigned int checked;
+     int x, y, b, i;
+ 
+     if (captured) {
+@@ -764,8 +786,18 @@ static void poll_mouse(void)
+         if (x != cap_cx || y != cap_cy) {
+             post(EV_REL, (x - cap_cx) >> eigx, -((y - cap_cy) >> eigy), 0, 0);
+             os_word21(3, (int[]) { cap_cx, cap_cy }, 2);
++        } else if (time_cs() - checked >= 20) {
++            checked = time_cs();
++            if (!pointer_is_ours()) {       /* something opened over us */
++                release_mouse();
++                return;
++            }
++        }
++        if (b & 2) {                        /* Menu gives the pointer back */
++            release_mouse();
++            return;
+         }
+-        b &= 5;                             /* Menu gives the pointer back */
++        b &= 5;
+     } else if (qatomic_read(&guest_absolute)) {
+         int p[5], st[9], bx, by, bw, bh, px, py;
+ 
+@@ -1173,7 +1205,7 @@ static void click(int *b)
+         }
+         last_buttons |= b[2] & 5;
+     } else if (!captured && b[2] == 4) {
+-        capture_mouse();
++        capture_mouse(b[0], b[1]);
+         last_buttons = 4;                   /* this press isn't the guest's */
+     }
+ }
+-- 
+2.43.0
+

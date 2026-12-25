@@ -1,0 +1,37 @@
+| Resources.RunPC for !QEMU - starts one emulated PC, with QEMU's options.
+| !Run comes here with the options it was given.
+
+| --- Shared libraries -------------------------------------------------
+| !SharedLibs and !MesaLibs (riscos-mesa 20.3.5-36 or later) belong in
+| !Boot.Resources; booting !MesaLibs puts the loader this program needs
+| into !SharedLibs. !RISC3D (optional) puts the drawing on the GPU. The
+| VideoOverlay module (in !System on a Raspberry Pi) lets the display
+| hardware stretch the picture when the GPU isn't used.
+If "<SharedLibs$Dir>" = "" Then IfThere Boot:Resources.!SharedLibs.!Boot Then Run Boot:Resources.!SharedLibs.!Boot
+If "<MesaLibs$Dir>" = "" Then IfThere Boot:Resources.!MesaLibs.!Boot Then Run Boot:Resources.!MesaLibs.!Boot
+Unset QEMU$SO2
+IfThere SharedLibs:lib.ld-riscos-eabihf/so Then Set QEMU$SO2 1
+If "<QEMU$SO2>" = "" Then Error QEMU needs !SharedLibs and !MesaLibs 20.3.5-36 or later in !Boot.Resources
+Unset QEMU$SO2
+If "<MesaLibs$Dir>" = "" Then Error QEMU needs !MesaLibs (riscos-mesa 20.3.5-36 or later) in !Boot.Resources
+Set qemu-i386$LD$Env "LD_LIBRARY_PATH=/MesaLibs:"
+RMEnsure VideoOverlay 0.00 IfThere System:Modules.VideoOverlay Then RMLoad System:Modules.VideoOverlay
+
+| --- Sound (optional) -------------------------------------------------
+| Through SharedSoundBuffer, StreamManager and SharedSound. Without them
+| the PC runs silently.
+RMEnsure SharedSound 1.07 IfThere System:Modules.SSound Then RMLoad System:Modules.SSound
+RMEnsure StreamManager 0.03 IfThere System:Modules.StreamMan Then RMLoad System:Modules.StreamMan
+RMEnsure SharedSoundBuffer 0.07 IfThere System:Modules.SSBuffer Then RMLoad System:Modules.SSBuffer
+
+Set QEMU$Args %*0
+
+| --- Memory -----------------------------------------------------------
+| The program is in the WimpSlot; the emulated computer's memory goes in a
+| dynamic area, "QEMU Heap".
+WimpSlot -min 21700K -max 21700K
+
+| A log in <Wimp$ScrapDir>.qemulog; "off" for none.
+Set QEMU$Log /|<Wimp$ScrapDir>/qemulog
+
+Do Run <QEMU$Dir>.qemu-i386 -display riscos <QEMU$Args>

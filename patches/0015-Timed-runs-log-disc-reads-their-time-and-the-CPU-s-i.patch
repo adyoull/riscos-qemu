@@ -1,0 +1,174 @@
+From 973f12ec14eb11fe685f667c9fd8342735759dba Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:26:00 +0000
+Subject: [PATCH 15/34] Timed runs: log disc reads, their time, and the CPU's
+ idle time
+
+---
+ block/file-posix.c       |  9 +++++++++
+ include/qemu/run-stats.h | 13 +++++++++++++
+ system/cpus.c            |  5 +++++
+ ui/timed-shots.c         |  8 ++++++--
+ util/meson.build         |  1 +
+ util/run-stats.c         |  5 +++++
+ 6 files changed, 39 insertions(+), 2 deletions(-)
+ create mode 100644 include/qemu/run-stats.h
+ create mode 100644 util/run-stats.c
+
+diff --git a/block/file-posix.c b/block/file-posix.c
+index 65947a1..05eded6 100644
+--- a/block/file-posix.c
++++ b/block/file-posix.c
+@@ -23,6 +23,8 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "qemu/run-stats.h"
++#include "qemu/timer.h"
+ #include "qapi/error.h"
+ #include "qemu/cutils.h"
+ #include "qemu/error-report.h"
+@@ -1884,6 +1886,7 @@ static ssize_t roc_pread(int fd, char *buf, size_t len, int64_t off)
+     int64_t block = off / ROC_BLOCK;
+     size_t in = off % ROC_BLOCK;
+     ssize_t got = 0;
++    int64_t since;
+     int i, j;
+ 
+     len = MIN(len, ROC_BLOCK - in);
+@@ -1906,6 +1909,7 @@ static ssize_t roc_pread(int fd, char *buf, size_t len, int64_t off)
+         if (!roc[i].data) {
+             roc[i].data = g_malloc(ROC_BLOCK);
+         }
++        since = get_clock();
+         while (got < ROC_BLOCK) {
+             ssize_t r = pread(fd, roc[i].data + got, ROC_BLOCK - got,
+                               block * ROC_BLOCK + got);
+@@ -1917,6 +1921,8 @@ static ssize_t roc_pread(int fd, char *buf, size_t len, int64_t off)
+             }
+             got += r;
+         }
++        run_stats.disc_reads++;
++        run_stats.disc_ns += get_clock() - since;
+         if (got < ROC_BLOCK) {      /* the end of the file, or an error */
+             pthread_mutex_unlock(&roc_lock);
+             return pread(fd, buf, len, off);
+@@ -1933,9 +1939,12 @@ static ssize_t roc_pread(int fd, char *buf, size_t len, int64_t off)
+ static ssize_t roc_pwrite(int fd, const char *buf, size_t len, int64_t off)
+ {
+     ssize_t r, done;
++    int64_t since = get_clock();
+ 
+     pthread_mutex_lock(&roc_lock);
+     r = pwrite(fd, buf, len, off);
++    run_stats.disc_writes++;
++    run_stats.disc_ns += get_clock() - since;
+     for (done = 0; roc_ready && done < r; ) {
+         int64_t block = (off + done) / ROC_BLOCK;
+         size_t in = (off + done) % ROC_BLOCK;
+diff --git a/include/qemu/run-stats.h b/include/qemu/run-stats.h
+new file mode 100644
+index 0000000..8955a2b
+--- /dev/null
++++ b/include/qemu/run-stats.h
+@@ -0,0 +1,13 @@
++/* Where the time goes, for the log of a timed run (ui/timed-shots.c). */
++#ifndef QEMU_RUN_STATS_H
++#define QEMU_RUN_STATS_H
++
++typedef struct RunStats {
++    unsigned disc_reads;        /* real ones, of whole cache blocks */
++    unsigned disc_writes;
++    int64_t disc_ns;
++    int64_t idle_ns;            /* the emulated CPU halted */
++} RunStats;
++extern RunStats run_stats;
++
++#endif
+diff --git a/system/cpus.c b/system/cpus.c
+index ef2d2f2..388a050 100644
+--- a/system/cpus.c
++++ b/system/cpus.c
+@@ -23,6 +23,8 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "qemu/run-stats.h"
++#include "qemu/timer.h"
+ #include "monitor/monitor.h"
+ #include "qemu/coroutine-tls.h"
+ #include "qapi/error.h"
+@@ -461,17 +463,20 @@ void qemu_process_cpu_events_common(CPUState *cpu)
+ 
+ void qemu_process_cpu_events(CPUState *cpu)
+ {
++    int64_t since = 0;
+     bool slept = false;
+ 
+     qatomic_set(&cpu->exit_request, false);
+     while (cpu_thread_is_idle(cpu)) {
+         if (!slept) {
+             slept = true;
++            since = get_clock();
+             qemu_plugin_vcpu_idle_cb(cpu);
+         }
+         qemu_cond_wait(cpu->halt_cond, &bql);
+     }
+     if (slept) {
++        run_stats.idle_ns += get_clock() - since;
+         qemu_plugin_vcpu_resume_cb(cpu);
+     }
+ 
+diff --git a/ui/timed-shots.c b/ui/timed-shots.c
+index bdae06f..314c843 100644
+--- a/ui/timed-shots.c
++++ b/ui/timed-shots.c
+@@ -7,6 +7,7 @@
+  */
+ #include "qemu/osdep.h"
+ #include "qemu/timer.h"
++#include "qemu/run-stats.h"
+ #include "ui/console.h"
+ #include "ui/surface.h"
+ #include "system/runstate.h"
+@@ -67,9 +68,12 @@ static void timed_shot(void *opaque)
+         }
+         pixman_image_unref(im);
+     }
+-    printf("shot %d at %.2f s: %dx%d sum %08x%s\n", n,
++    printf("shot %d at %.2f s: %dx%d sum %08x%s; so far %u disc reads, "
++           "%u writes, %.1f s; CPU idle %.1f s\n", n,
+            (get_clock() - start) / 1e9, w, h, sum,
+-           sum == last_sum ? " same" : "");
++           sum == last_sum ? " same" : "", run_stats.disc_reads,
++           run_stats.disc_writes, run_stats.disc_ns / 1e9,
++           run_stats.idle_ns / 1e9);
+     fflush(stdout);
+     last_sum = sum;
+     if (n >= count) {
+diff --git a/util/meson.build b/util/meson.build
+index 407362b..3373ebf 100644
+--- a/util/meson.build
++++ b/util/meson.build
+@@ -138,6 +138,7 @@ elif cpu == 's390x'
+   util_ss.add(files('s390x_pci_mmio.c'))
+ endif
+ 
++util_ss.add(files('run-stats.c'))
+ if host_os == 'riscos'
+   util_ss.add(files('riscos-compat.c', 'riscos-tls.c'))
+ endif
+diff --git a/util/run-stats.c b/util/run-stats.c
+new file mode 100644
+index 0000000..19d6b7b
+--- /dev/null
++++ b/util/run-stats.c
+@@ -0,0 +1,5 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#include "qemu/osdep.h"
++#include "qemu/run-stats.h"
++
++RunStats run_stats;
+-- 
+2.43.0
+

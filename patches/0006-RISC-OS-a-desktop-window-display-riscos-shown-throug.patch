@@ -1,0 +1,2069 @@
+From f5e01bcefd07c154758ce3401cea47e86e714b26 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 17:58:00 +0000
+Subject: [PATCH 06/34] RISC OS: a desktop window (-display riscos), shown
+ through riscos-mesa's EGL
+
+---
+ include/ui/riscos-main.h |   11 +
+ meson.build              |    1 +
+ meson_options.txt        |    3 +
+ qapi/ui.json             |    4 +
+ system/datadir.c         |    6 +
+ system/main.c            |   21 +-
+ ui/console.c             |    3 +
+ ui/meson.build           |    3 +
+ ui/riscos-present.c      |  498 +++++++++++++++
+ ui/riscos.c              | 1313 ++++++++++++++++++++++++++++++++++++++
+ ui/riscos.h              |   39 ++
+ util/qemu-thread-posix.c |    5 +-
+ 12 files changed, 1904 insertions(+), 3 deletions(-)
+ create mode 100644 include/ui/riscos-main.h
+ create mode 100644 ui/riscos-present.c
+ create mode 100644 ui/riscos.c
+ create mode 100644 ui/riscos.h
+
+diff --git a/include/ui/riscos-main.h b/include/ui/riscos-main.h
+new file mode 100644
+index 0000000..29bd7d4
+--- /dev/null
++++ b/include/ui/riscos-main.h
+@@ -0,0 +1,11 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef UI_RISCOS_MAIN_H
++#define UI_RISCOS_MAIN_H
++/*
++ * Set by "-display riscos": what the first thread does while the main loop
++ * runs in another. WORKERS: that one is on an MWC worker core. ENDED says
++ * when the main loop has finished, and with what status.
++ */
++extern int (*riscos_ui)(bool workers, bool (*ended)(int *status));
++int riscos_ui_main(bool workers, bool (*ended)(int *status));
++#endif
+diff --git a/meson.build b/meson.build
+index fda9773..8482392 100644
+--- a/meson.build
++++ b/meson.build
+@@ -2489,6 +2489,7 @@ if glusterfs.found()
+   config_host_data.set('CONFIG_GLUSTERFS_FTRUNCATE_HAS_STAT', glusterfs_ftruncate_has_stat)
+   config_host_data.set('CONFIG_GLUSTERFS_IOCB_HAS_STAT', glusterfs_iocb_has_stat)
+ endif
++config_host_data.set('CONFIG_RISCOS_UI', get_option('riscos_ui'))
+ config_host_data.set('CONFIG_GTK', gtk.found())
+ config_host_data.set('CONFIG_VTE', vte.found())
+ config_host_data.set('CONFIG_GTK_CLIPBOARD', have_gtk_clipboard)
+diff --git a/meson_options.txt b/meson_options.txt
+index 544cd9e..b65f34e 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -390,3 +390,6 @@ option('rust', type: 'feature', value: 'disabled',
+        description: 'Rust support')
+ option('strict_rust_lints', type: 'boolean', value: false,
+        description: 'Enable stricter set of Rust warnings')
++
++option('riscos_ui', type : 'boolean', value : false,
++       description: 'RISC OS desktop window (needs riscos-mesa)')
+diff --git a/qapi/ui.json b/qapi/ui.json
+index e3da776..213c526 100644
+--- a/qapi/ui.json
++++ b/qapi/ui.json
+@@ -1511,6 +1511,9 @@
+ #     application to connect to it.  The server will redirect the
+ #     serial console and QEMU monitors.  (Since 4.0)
+ #
++# @riscos: A RISC OS desktop window, shown through riscos-mesa's EGL.
++#     (Since 10.2)
++#
+ # @dbus: Start a D-Bus service for the display.  (Since 7.0)
+ #
+ # Since: 2.12
+@@ -1525,6 +1528,7 @@
+     { 'name': 'curses', 'if': 'CONFIG_CURSES' },
+     { 'name': 'cocoa', 'if': 'CONFIG_COCOA' },
+     { 'name': 'spice-app', 'if': 'CONFIG_SPICE' },
++    { 'name': 'riscos', 'if': 'CONFIG_RISCOS_UI' },
+     { 'name': 'dbus', 'if': 'CONFIG_DBUS_DISPLAY' }
+   ]
+ }
+diff --git a/system/datadir.c b/system/datadir.c
+index f96f8fc..5e77dee 100644
+--- a/system/datadir.c
++++ b/system/datadir.c
+@@ -100,6 +100,12 @@ void qemu_add_default_firmwarepath(void)
+         qemu_add_data_dir(get_relocated_path(dirs[i]));
+     }
+ 
++#ifdef __riscos__
++    if (getenv("QEMU$Dir")) {
++        qemu_add_data_dir(g_strdup("/<QEMU$Dir>/bios"));
++    }
++#endif
++
+     /* try to find datadir relative to the executable path */
+     qemu_add_data_dir(get_relocated_path(CONFIG_QEMU_DATADIR));
+ }
+diff --git a/system/main.c b/system/main.c
+index 968aaeb..16f5deb 100644
+--- a/system/main.c
++++ b/system/main.c
+@@ -28,6 +28,7 @@
+ #include "system/replay.h"
+ #include "system/system.h"
+ #include "ui/timed-shots.h"
++#include "ui/riscos-main.h"
+ 
+ #ifdef CONFIG_SDL
+ /*
+@@ -53,8 +54,25 @@ static pthread_mutex_t core0_lock = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_cond_t core0_cond = PTHREAD_COND_INITIALIZER;
+ static int core0_status = -1;
+ 
++int (*riscos_ui)(bool workers, bool (*ended)(int *status));
++static bool on_workers;
++
++static bool main_loop_ended(int *status)
++{
++    bool ended;
++
++    pthread_mutex_lock(&core0_lock);
++    ended = core0_status >= 0;
++    *status = MAX(core0_status, 0);
++    pthread_mutex_unlock(&core0_lock);
++    return ended;
++}
++
+ static int riscos_core0_main(void)
+ {
++    if (riscos_ui) {
++        return riscos_ui(on_workers, main_loop_ended);
++    }
+     pthread_mutex_lock(&core0_lock);
+     while (core0_status < 0) {
+         pthread_cond_wait(&core0_cond, &core0_lock);
+@@ -114,7 +132,8 @@ int main(int argc, char **argv)
+     qemu_init(argc, argv);
+     timed_shots_init();
+ #ifdef __riscos__
+-    if (!qemu_main && riscos_want_main_thread()) {
++    on_workers = riscos_want_main_thread();
++    if (!qemu_main && (on_workers || riscos_ui)) {
+         qemu_main = riscos_core0_main;
+     }
+ #endif
+diff --git a/ui/console.c b/ui/console.c
+index 2d00828..8ee50ca 100644
+--- a/ui/console.c
++++ b/ui/console.c
+@@ -1513,6 +1513,9 @@ void qemu_display_register(QemuDisplay *ui)
+ bool qemu_display_find_default(DisplayOptions *opts)
+ {
+     static DisplayType prio[] = {
++#if defined(CONFIG_RISCOS_UI)
++        DISPLAY_TYPE_RISCOS,
++#endif
+ #if defined(CONFIG_GTK)
+         DISPLAY_TYPE_GTK,
+ #endif
+diff --git a/ui/meson.build b/ui/meson.build
+index 28483e4..c6c59be 100644
+--- a/ui/meson.build
++++ b/ui/meson.build
+@@ -1,5 +1,8 @@
+ system_ss.add(pixman)
+ system_ss.add(when: pixman, if_true: files('timed-shots.c'))
++if get_option('riscos_ui')
++  system_ss.add(files('riscos.c', 'riscos-present.c'))
++endif
+ system_ss.add(png)
+ system_ss.add(files(
+   'clipboard.c',
+diff --git a/ui/riscos-present.c b/ui/riscos-present.c
+new file mode 100644
+index 0000000..db76285
+--- /dev/null
++++ b/ui/riscos-present.c
+@@ -0,0 +1,498 @@
++/*
++ * RISC OS display: frames through riscos-mesa's EGL (!MesaLibs).
++ *
++ *   OpenGL, where RISC3D draws on the GPU: each frame is a texture (an
++ *     EGLImage over our own memory where that's offered), drawn as one quad
++ *     at the frame's own size; the GPU's present scales it to the window.
++ *   Otherwise no OpenGL: the surface is locked (EGL_KHR_lock_surface), the
++ *     frame copied in, and EGL stretches it, through the VideoOverlay where
++ *     there is one.
++ *
++ * From the same author's !GearDox (gdpresent.c) and !PCSX (glpresent.c).
++ *
++ * Copyright (C) 2026 Andrew Youll
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#define EGL_EGLEXT_PROTOTYPES 1
++#include <EGL/egl.h>
++#include <EGL/eglext.h>
++#include <EGL/eglext_riscos.h>
++#include <GL/gl.h>
++#include "riscos.h"
++
++#ifndef GL_BGRA
++#define GL_BGRA 0x80E1
++#endif
++#ifndef EGL_LINUX_DRM_FOURCC_EXT
++#define EGL_LINUX_DRM_FOURCC_EXT 0x3271
++#endif
++#define DRM_FORMAT_XRGB8888 0x34325258      /* 'XR24': B, G, R, X bytes, as the core */
++typedef void (*image_target_fn)(GLenum target, void *image);
++
++#ifndef GL_UNPACK_ROW_LENGTH
++#define GL_UNPACK_ROW_LENGTH 0x0CF2
++#endif
++
++#define MAX_RENDER 4096
++#define MAX_COPY 2048           /* the overlay's limit (riscos-mesa) */
++
++static EGLDisplay dpy = EGL_NO_DISPLAY;
++static EGLConfig cfg;
++static EGLContext ctx = EGL_NO_CONTEXT;
++static int use_gl, linear, overlay, active;
++static int windows[2] = { -1, -1 };
++static struct {
++    EGLSurface s;
++    int rw, rh;          /* render size set */
++    int swaps, interval; /* interval: 1 once the swap interval is set */
++} surf[2] = { { EGL_NO_SURFACE, 0, 0, 0 }, { EGL_NO_SURFACE, 0, 0, 0 } };
++static int current = -1;     /* surface current to ctx */
++
++static GLuint tex;
++static int tex_w, tex_h;
++static int logged_gl;
++
++/* The texture is an EGLImage over our own page-aligned
++   copy of the frame (EGL_RISCOS_image_memory), so nothing goes through
++   glTexSubImage2D's conversion and tiling on the CPU */
++static int want_image = 1, have_image_ext;
++static image_target_fn image_target;
++static EGLImageKHR image = EGL_NO_IMAGE_KHR;
++static unsigned char *stage;            /* the copy: 4 KB aligned, whole pages */
++static size_t stage_size;
++static int stage_w, stage_h, stage_pitch;
++static GLuint image_tex;
++
++/* Render at the frame's own size and let the present
++   (or the plot) scale it to the window, not at the window's size */
++static int render_frame = 1;
++
++static unsigned us_show, n_frames;
++
++static char describe[200];
++
++static void log_egl(const char *what)
++{
++    ro_log("Mesa: %s failed, EGL error 0x%x\n", what, (unsigned)eglGetError());
++}
++
++const char *rop_describe(void)
++{
++    return describe;
++}
++
++void rop_times(unsigned *us, unsigned *frames)
++{
++    *us = us_show;
++    *frames = n_frames;
++    us_show = n_frames = 0;
++}
++
++bool rop_init(int win_desk, int win_full, bool want_linear)
++{
++    EGLint n = 0, major, minor;
++    EGLint want[] = { EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
++                      EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_NONE, EGL_NONE, EGL_NONE };
++    EGLConfig cfgs[16];
++    int i, pick;
++
++    rop_quit();
++    windows[ROP_DESK] = win_desk;
++    windows[ROP_FULL] = win_full;
++    linear = want_linear;
++    dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
++    if (dpy == EGL_NO_DISPLAY || !eglInitialize(dpy, &major, &minor)) {
++        log_egl("eglInitialize");
++        dpy = EGL_NO_DISPLAY;
++        return 0;
++    }
++    /* RISC3D or software for OpenGL 2.1, before making anything */
++    pick = riscos_mesa_pick_renderer(EGL_OPENGL_API, 2, 1);
++    use_gl = pick == RISCOS_MESA_RISC3D;
++    overlay = !use_gl;
++    if (!use_gl)          /* the copy path locks the surface */
++        want[3] |= EGL_LOCK_SURFACE_BIT_KHR;
++    if (!eglChooseConfig(dpy, want, cfgs, 16, &n) || n < 1) {
++        log_egl("eglChooseConfig");
++        rop_quit();
++        return 0;
++    }
++    /* the core's colour order (0x00RRGGBB) if there's a choice: the copy
++       is then a straight copy */
++    cfg = cfgs[0];
++    for (i = 0; i < n; i++) {
++        EGLint vis = -1;
++        eglGetConfigAttrib(dpy, cfgs[i], EGL_NATIVE_VISUAL_ID, &vis);
++        if (vis == EGL_RISCOS_VISUAL_TRGB) {
++            cfg = cfgs[i];
++            break;
++        }
++    }
++    if (use_gl) {
++        EGLint sw = EGL_FALSE;
++        eglBindAPI(EGL_OPENGL_API);
++        ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, NULL);
++        if (ctx == EGL_NO_CONTEXT) {
++            log_egl("eglCreateContext");
++            rop_quit();
++            return 0;
++        }
++        eglQueryContext(dpy, ctx, EGL_CONTEXT_SOFTWARE_RISCOS, &sw);
++        {
++            const char *ext = eglQueryString(dpy, EGL_EXTENSIONS);
++            have_image_ext = ext && strstr(ext, "EGL_RISCOS_image_memory") != NULL;
++            image_target = (image_target_fn)eglGetProcAddress("glEGLImageTargetTexture2DOES");
++            if (want_image && (!have_image_ext || !image_target))
++                ro_log("Mesa: no image textures (%s): uploading instead\n",
++                         !have_image_ext ? "EGL_RISCOS_image_memory isn't offered" :
++                         "glEGLImageTargetTexture2DOES isn't there");
++        }
++        snprintf(describe, sizeof describe, "EGL %d.%d (%s), OpenGL on %s, %s, %s, render at %s%s",
++                 (int)major, (int)minor, eglQueryString(dpy, EGL_VERSION),
++                 sw == EGL_TRUE ? "software" : "RISC3D", linear ? "bilinear" : "nearest",
++                 want_image && have_image_ext && image_target ? "image textures" : "uploads",
++                 render_frame ? "the frame's size" : "the window's size",
++                 overlay ? ", overlay wanted" : "");
++    } else
++        snprintf(describe, sizeof describe, "EGL %d.%d (%s), copy (OpenGL would be %s)%s",
++                 (int)major, (int)minor, eglQueryString(dpy, EGL_VERSION),
++                 pick == RISCOS_MESA_RISC3D ? "RISC3D" : "software",
++                 overlay ? ", overlay wanted" : "");
++    active = 1;
++    logged_gl = 0;
++    ro_log("Mesa: %s\n", describe);
++    return 1;
++}
++
++void rop_quit(void)
++{
++    int i;
++    if (dpy == EGL_NO_DISPLAY)
++        return;
++    eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
++    for (i = 0; i < 2; i++) {
++        if (surf[i].s != EGL_NO_SURFACE)
++            eglDestroySurface(dpy, surf[i].s);
++        surf[i].s = EGL_NO_SURFACE;
++        surf[i].rw = surf[i].rh = surf[i].swaps = surf[i].interval = 0;
++    }
++    if (image != EGL_NO_IMAGE_KHR)
++        eglDestroyImageKHR(dpy, image);
++    image = EGL_NO_IMAGE_KHR;
++    image_tex = 0;
++    if (ctx != EGL_NO_CONTEXT)
++        eglDestroyContext(dpy, ctx);
++    ctx = EGL_NO_CONTEXT;
++    current = -1;
++    tex = 0;
++    tex_w = tex_h = 0;
++    eglTerminate(dpy);
++    free(stage);
++    stage = NULL;
++    stage_size = 0;
++    stage_w = stage_h = 0;
++    dpy = EGL_NO_DISPLAY;
++    active = 0;
++}
++
++/* The surface for window WHICH, made the first time it's needed (the
++   window is open by then), at render size rw x rh. */
++static EGLSurface get_surface(int which, int rw, int rh)
++{
++    if (surf[which].s == EGL_NO_SURFACE) {
++        EGLint attrs[] = { EGL_RENDER_WIDTH_RISCOS, rw, EGL_RENDER_HEIGHT_RISCOS, rh,
++                           EGL_OVERLAY_RISCOS, overlay ? EGL_TRUE : EGL_FALSE, EGL_NONE };
++        surf[which].s = eglCreateWindowSurface(dpy, cfg, (EGLNativeWindowType)windows[which],
++                                               attrs);
++        if (surf[which].s == EGL_NO_SURFACE) {
++            log_egl("eglCreateWindowSurface");
++            return EGL_NO_SURFACE;
++        }
++        surf[which].rw = rw;
++        surf[which].rh = rh;
++    } else if (rw != surf[which].rw || rh != surf[which].rh) {
++        eglSurfaceAttrib(dpy, surf[which].s, EGL_RENDER_WIDTH_RISCOS, rw);
++        eglSurfaceAttrib(dpy, surf[which].s, EGL_RENDER_HEIGHT_RISCOS, rh);
++        surf[which].rw = rw;
++        surf[which].rh = rh;
++    }
++    return surf[which].s;
++}
++
++/* copy: the render size for showing an fw x fh frame in the box of a
++   win_w x win_h window, and where the frame goes in it */
++static void layout_copy(int fw, int fh, int win_w, int win_h, int bx, int by, int bw, int bh,
++                        int *rw, int *rh, int *px, int *py)
++{
++    if (bw <= 0 || bh <= 0)
++        bw = win_w, bh = win_h, bx = by = 0;
++    *rw = (int)((long long)fw * win_w / bw);
++    *rh = (int)((long long)fh * win_h / bh);
++    if (*rw > MAX_COPY) *rw = MAX_COPY;
++    if (*rh > MAX_COPY) *rh = MAX_COPY;
++    if (*rw < fw) *rw = fw;
++    if (*rh < fh) *rh = fh;
++    *px = (int)((long long)bx * *rw / win_w);
++    *py = (int)((long long)by * *rh / win_h);
++    if (*px + fw > *rw) *px = *rw - fw;
++    if (*py + fh > *rh) *py = *rh - fh;
++}
++
++static int frame_copy(EGLSurface s, const struct ro_frame *v, int px, int py)
++{
++    static const EGLint lock_attrs[] = { EGL_LOCK_USAGE_HINT_KHR, EGL_WRITE_SURFACE_BIT_KHR,
++                                         EGL_NONE };
++    EGLint ptr = 0, pitch = 0, red = 0, w = 0, h = 0;
++    int fw = v->width, fh = v->height, y;
++    unsigned char *dst;
++    if (!eglLockSurfaceKHR(dpy, s, lock_attrs)) {
++        log_egl("eglLockSurfaceKHR");
++        return 0;
++    }
++    eglQuerySurface(dpy, s, EGL_BITMAP_POINTER_KHR, &ptr);
++    eglQuerySurface(dpy, s, EGL_BITMAP_PITCH_KHR, &pitch);
++    eglQuerySurface(dpy, s, EGL_BITMAP_PIXEL_RED_OFFSET_KHR, &red);
++    eglQuerySurface(dpy, s, EGL_WIDTH, &w);
++    eglQuerySurface(dpy, s, EGL_HEIGHT, &h);
++    dst = (unsigned char *)ptr;
++    if (dst == NULL || pitch < w * 4 || px + fw > w || py + fh > h) {
++        eglUnlockSurfaceKHR(dpy, s);
++        ro_log("Mesa: locked surface %dx%d doesn't fit the frame %dx%d at %d,%d\n",
++                 (int)w, (int)h, fw, fh, px, py);
++        return 0;
++    }
++    for (y = 0; y < py; y++)
++        memset(dst + y * pitch, 0, w * 4);
++    for (y = 0; y < fh; y++) {
++        unsigned *d = (unsigned *)(dst + (y + py) * pitch);
++        const unsigned *sr = (const unsigned *)((const char *)v->buf + y * v->width * 4);
++        if (px > 0)
++            memset(d, 0, px * 4);
++        if (red == 16) {                 /* 0x00RRGGBB, as the core; its top
++                                            byte is 0xFF, which RISC OS
++                                            doesn't take as "nothing" */
++            int x;
++            for (x = 0; x < fw; x++)
++                d[px + x] = sr[x] & 0x00ffffffu;
++        } else {                         /* 0x00BBGGRR */
++            int x;
++            for (x = 0; x < fw; x++) {
++                unsigned p = sr[x];
++                d[px + x] = (p & 0xff00) | ((p & 0xff) << 16) | ((p >> 16) & 0xff);
++            }
++        }
++        if (px + fw < w)
++            memset(d + px + fw, 0, (w - px - fw) * 4);
++    }
++    for (y = py + fh; y < h; y++)
++        memset(dst + y * pitch, 0, w * 4);
++    eglUnlockSurfaceKHR(dpy, s);
++    return 1;
++}
++
++/* The frame into the stage (made or remade for its size) and the image
++   texture told to read it again. 0: the image can't be had (uploads from
++   then on). */
++static int bind_image(const struct ro_frame *v)
++{
++    int fw = v->width, fh = v->height, y;
++    if (fw != stage_w || fh != stage_h) {
++        static const EGLint none = EGL_NONE;
++        int pitch = (fw * 4 + 15) & ~15;
++        size_t size = ((size_t)pitch * fh + 4095) & ~(size_t)4095;
++        (void)none;
++        if (image_tex)
++            glDeleteTextures(1, &image_tex);
++        image_tex = 0;
++        if (image != EGL_NO_IMAGE_KHR)
++            eglDestroyImageKHR(dpy, image);
++        image = EGL_NO_IMAGE_KHR;
++        free(stage);
++        stage = NULL;
++        if (posix_memalign((void **)&stage, 4096, size) != 0) {
++            stage = NULL;
++            want_image = 0;
++            ro_log("Mesa: no memory for the image stage: uploading instead\n");
++            return 0;
++        }
++        memset(stage, 0, size);              /* every page has a page behind it */
++        stage_size = size;
++        stage_w = fw;
++        stage_h = fh;
++        stage_pitch = pitch;
++        {
++            EGLint attrs[] = { EGL_WIDTH, fw, EGL_HEIGHT, fh, EGL_ROW_BYTES_RISCOS, pitch,
++                               EGL_LINUX_DRM_FOURCC_EXT, DRM_FORMAT_XRGB8888, EGL_NONE };
++            image = eglCreateImageKHR(dpy, EGL_NO_CONTEXT, EGL_MEMORY_RISCOS,
++                                      (EGLClientBuffer)stage, attrs);
++        }
++        if (image == EGL_NO_IMAGE_KHR) {
++            log_egl("eglCreateImageKHR (EGL_MEMORY_RISCOS)");
++            want_image = 0;
++            return 0;
++        }
++        glGenTextures(1, &image_tex);
++        ro_log("Mesa: image texture %dx%d over %u bytes\n", fw, fh, (unsigned)size);
++    }
++    for (y = 0; y < fh; y++)
++        memcpy(stage + (size_t)y * stage_pitch, (const char *)v->buf + (size_t)y * v->width * 4,
++               (size_t)fw * 4);
++    glBindTexture(GL_TEXTURE_2D, image_tex);
++    image_target(GL_TEXTURE_2D, image);       /* read the memory again */
++    return 1;
++}
++
++static int frame_gl(int which, EGLSurface s, const struct ro_frame *v, int rw, int rh,
++                    int bx, int by, int bw, int bh)
++{
++    float smax, tmax;
++    int fw = v->width, fh = v->height;
++    if (current != which) {
++        if (!eglMakeCurrent(dpy, s, s, ctx)) {
++            log_egl("eglMakeCurrent");
++            return 0;
++        }
++        current = which;
++    }
++    if (!logged_gl) {
++        ro_log("Mesa: GL %s, %s\n", (const char *)glGetString(GL_VERSION),
++                 (const char *)glGetString(GL_RENDERER));
++        logged_gl = 1;
++    }
++    if (want_image && have_image_ext && image_target && bind_image(v)) {
++        smax = tmax = 1.0f;
++    } else {
++        if (tex == 0)
++            glGenTextures(1, &tex);
++        glBindTexture(GL_TEXTURE_2D, tex);
++        if (tex_w < fw || tex_h < fh) {
++            tex_w = tex_h = 1;
++            while (tex_w < fw) tex_w <<= 1;
++            while (tex_h < fh) tex_h <<= 1;
++            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, tex_w, tex_h, 0, GL_BGRA, GL_UNSIGNED_BYTE, NULL);
++        }
++        glPixelStorei(GL_UNPACK_ROW_LENGTH, v->width);
++        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
++        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, fw, fh, GL_BGRA, GL_UNSIGNED_BYTE, v->buf);
++        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
++        smax = (float)fw / tex_w;
++        tmax = (float)fh / tex_h;
++    }
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, linear ? GL_LINEAR : GL_NEAREST);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, linear ? GL_LINEAR : GL_NEAREST);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++
++    glViewport(0, 0, rw, rh);
++    glClearColor(0, 0, 0, 1);
++    glClear(GL_COLOR_BUFFER_BIT);
++    /* GL counts up from the bottom; the box is from the top */
++    glViewport(bx, rh - by - bh, bw, bh);
++    glMatrixMode(GL_PROJECTION);
++    glLoadIdentity();
++    glMatrixMode(GL_MODELVIEW);
++    glLoadIdentity();
++    glDisable(GL_DEPTH_TEST);
++    glDisable(GL_BLEND);
++    glEnable(GL_TEXTURE_2D);
++    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
++    glBegin(GL_QUADS);                   /* the frame's top row is t = 0 */
++    glTexCoord2f(0, tmax);     glVertex2f(-1, -1);
++    glTexCoord2f(smax, tmax);  glVertex2f(1, -1);
++    glTexCoord2f(smax, 0);     glVertex2f(1, 1);
++    glTexCoord2f(0, 0);        glVertex2f(-1, 1);
++    glEnd();
++    return 1;
++}
++
++bool rop_frame(int which, const struct ro_frame *v, int win_w, int win_h,
++              int bx, int by, int bw, int bh)
++{
++    int rw, rh, ok;
++    EGLSurface s;
++    unsigned t0 = ro_time_us();
++    if (!active || which < 0 || which > 1 || v == NULL || v->width <= 0 || v->height <= 0)
++        return 0;
++    if (bw <= 0 || bh <= 0)
++        bx = by = 0, bw = win_w, bh = win_h;
++    if (use_gl && render_frame) {
++        /* the frame's own size: the box is the frame 1:1, and the present
++           (or the plot) scales the surface to the window */
++        int px, py;
++        layout_copy(v->width, v->height, win_w, win_h, bx, by, bw, bh, &rw, &rh, &px, &py);
++        if ((s = get_surface(which, rw, rh)) == EGL_NO_SURFACE)
++            return 0;
++        ok = frame_gl(which, s, v, rw, rh, px, py, v->width, v->height);
++    } else if (use_gl) {
++        /* the window's own size: the GPU presents it 1:1 */
++        rw = win_w < MAX_RENDER ? win_w : MAX_RENDER;
++        rh = win_h < MAX_RENDER ? win_h : MAX_RENDER;
++        if (rw != win_w || rh != win_h) {
++            bx = (int)((long long)bx * rw / win_w);
++            bw = (int)((long long)bw * rw / win_w);
++            by = (int)((long long)by * rh / win_h);
++            bh = (int)((long long)bh * rh / win_h);
++        }
++        if ((s = get_surface(which, rw, rh)) == EGL_NO_SURFACE)
++            return 0;
++        ok = frame_gl(which, s, v, rw, rh, bx, by, bw, bh);
++    } else {
++        int px, py;
++        layout_copy(v->width, v->height, win_w, win_h, bx, by, bw, bh, &rw, &rh, &px, &py);
++        if ((s = get_surface(which, rw, rh)) == EGL_NO_SURFACE)
++            return 0;
++        ok = frame_copy(s, v, px, py);
++    }
++    if (!ok)
++        return 0;
++    if (use_gl && !surf[which].interval) {
++        /* never wait for the vsync; applies to the current surface */
++        eglSwapInterval(dpy, 0);
++        surf[which].interval = 1;
++    }
++    {
++        if (!eglSwapBuffers(dpy, s)) {
++            log_egl("eglSwapBuffers");
++            return 0;
++        }
++        us_show += ro_time_us() - t0;
++        n_frames++;
++    }
++    if (++surf[which].swaps == 120 || surf[which].swaps % 1000 == 0) {   /* settled, then now and then */
++        EGLint o = 0, p = 0;
++        eglQuerySurface(dpy, s, EGL_OVERLAY_RISCOS, &o);
++        eglQuerySurface(dpy, s, EGL_PRESENT_RISCOS, &p);
++        ro_log("Mesa: %s window, render %dx%d, frame %dx%d, %s\n",
++                 which == ROP_FULL ? "full screen" : "desktop", rw, rh, v->width, v->height,
++                 p == EGL_TRUE ? "presented by the GPU" :
++                 o == 1 ? "shown through the overlay" :
++                 o == 2 ? "overlay hidden (overlapped)" : "plotted by the CPU");
++    }
++    return 1;
++}
++
++bool rop_redraw(int *block)
++{
++    if (!active)
++        return 0;
++    return eglRedrawWindowRISCOS(dpy, block) == EGL_TRUE;
++}
++
++void rop_idle(void)
++{
++    if (active && overlay)
++        eglCheckOverlaysRISCOS(dpy);
++}
++
++void rop_window_closed(int which)
++{
++    if (!active || which < 0 || which > 1 || surf[which].s == EGL_NO_SURFACE)
++        return;
++    if (overlay) {
++        /* off hides and frees it now; on again: it comes back once frames do */
++        eglSurfaceAttrib(dpy, surf[which].s, EGL_OVERLAY_RISCOS, EGL_FALSE);
++        eglSurfaceAttrib(dpy, surf[which].s, EGL_OVERLAY_RISCOS, EGL_TRUE);
++    }
++    surf[which].swaps = 0;
++}
+diff --git a/ui/riscos.c b/ui/riscos.c
+new file mode 100644
+index 0000000..1bf761d
+--- /dev/null
++++ b/ui/riscos.c
+@@ -0,0 +1,1313 @@
++/*
++ * RISC OS display: a Wimp task with an icon bar icon, a window and a
++ * borderless full screen window ("-display riscos").
++ *
++ * Who runs where: this file's Wimp part, riscos_ui_main, is the program's
++ * first thread, so it's on core 0. QEMU's main loop is another thread (on an
++ * MWC worker core when there is one: see system/main.c), and never calls the
++ * Wimp. They meet in two places only:
++ *   - frames: the main loop's refresh copies the guest's screen into one of
++ *     three buffers and swaps it for the "ready" one; the Wimp part swaps
++ *     that for the one it's showing. Neither waits for the other.
++ *   - input: the Wimp part queues events; a bottom half in the main loop
++ *     passes them on, with the big QEMU lock held as it has to be.
++ *
++ * With MWC, the workers' SWIs (disc reads and so on) are served in our
++ * task's turn, so MWC's forward word is our poll word: Wimp_PollIdle comes
++ * back as soon as there's one waiting, or a frame. Without MWC every thread
++ * shares core 0, and only runs while this one sleeps between polls.
++ *
++ * Copyright (C) 2026 Andrew Youll
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/main-loop.h"
++#include "qemu/cutils.h"
++#include "qemu/error-report.h"
++#include "qemu/timer.h"
++#include "qemu-main.h"
++#include "qemu-version.h"
++#include "ui/console.h"
++#include "ui/surface.h"
++#include "ui/input.h"
++#include "system/runstate.h"
++#include "system/runstate-action.h"
++#include "system/system.h"
++#include "ui/riscos-main.h"
++#include "riscos.h"
++#include <kernel.h>
++#include <swis.h>
++
++#define APP "QEMU"
++#define TASK_WORD 0x4B534154
++
++#define Message_Quit        0
++#define Message_PreQuit     8
++#define Message_ModeChange  0x400C1
++
++/* The heap goes in a dynamic area with a name. */
++const char *const __dynamic_da_name = "QEMU Heap";
++
++/* ------------------------------------------------------------------ */
++/* Frames: main loop -> Wimp                                           */
++
++static struct {
++    uint32_t *buf;
++    size_t size;
++    int w, h;
++} fb[3];
++static int fb_back, fb_ready = 1, fb_front = 2;     /* indexes into fb */
++static bool fb_new;
++static pthread_mutex_t fb_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t fb_cond;
++
++static DisplayChangeListener dcl;
++static bool dirty;
++static int guest_absolute;
++static volatile int visible;
++
++/* our poll word, in the RMA; NULL if there's no memory for it */
++static volatile int *pollword;
++
++static void wake_wimp(void)
++{
++    if (pollword) {
++        *pollword = 1;
++    }
++}
++
++static void ro_gfx_update(DisplayChangeListener *l, int x, int y, int w, int h)
++{
++    dirty = true;
++}
++
++static void ro_gfx_switch(DisplayChangeListener *l, DisplaySurface *s)
++{
++    dirty = true;
++}
++
++static void publish(void)
++{
++    DisplaySurface *s = qemu_console_surface(dcl.con);
++    int w = surface_width(s), h = surface_height(s), i = fb_back;
++    size_t need = (size_t)w * h * 4;
++
++    if (w < 32 || h < 32) {
++        return;                 /* between two screen modes */
++    }
++    if (fb[i].size < need) {
++        g_free(fb[i].buf);
++        fb[i].buf = g_malloc(need);
++        fb[i].size = need;
++    }
++    fb[i].w = w;
++    fb[i].h = h;
++    if (surface_format(s) == PIXMAN_x8r8g8b8) {
++        for (int y = 0; y < h; y++) {
++            memcpy(fb[i].buf + y * w,
++                   (uint8_t *)surface_data(s) + (size_t)y * surface_stride(s),
++                   (size_t)w * 4);
++        }
++    } else {
++        pixman_image_t *im = pixman_image_create_bits(PIXMAN_x8r8g8b8, w, h,
++                                                      fb[i].buf, w * 4);
++        pixman_image_composite(PIXMAN_OP_SRC, s->image, NULL, im,
++                               0, 0, 0, 0, 0, 0, w, h);
++        pixman_image_unref(im);
++    }
++    pthread_mutex_lock(&fb_lock);
++    fb_back = fb_ready;
++    fb_ready = i;
++    fb_new = true;
++    pthread_cond_signal(&fb_cond);
++    pthread_mutex_unlock(&fb_lock);
++    wake_wimp();
++}
++
++/* The console's refresh timer, in the main loop with the big lock held. */
++static void ro_refresh(DisplayChangeListener *l)
++{
++    static int interval;
++    int want = visible ? 16 : 200;
++
++    if (want != interval) {
++        interval = want;
++        update_displaychangelistener(l, want);
++    }
++    qatomic_set(&guest_absolute, qemu_input_is_absolute(l->con));
++    if (!visible) {
++        return;                 /* dirty stays for when it's opened again */
++    }
++    graphic_hw_update(l->con);
++    if (dirty) {
++        dirty = false;
++        publish();
++    }
++}
++
++static const DisplayChangeListenerOps dcl_ops = {
++    .dpy_name       = "riscos",
++    .dpy_refresh    = ro_refresh,
++    .dpy_gfx_update = ro_gfx_update,
++    .dpy_gfx_switch = ro_gfx_switch,
++};
++
++/* ------------------------------------------------------------------ */
++/* Input and requests: Wimp -> main loop                               */
++
++enum ev_type { EV_KEY, EV_REL, EV_ABS, EV_BTN, EV_CAD, EV_RESET, EV_POWER,
++               EV_QUIT, EV_REDRAW, EV_PAUSE };
++struct ev {
++    enum ev_type type;
++    int a, b, c, d;
++};
++#define EVQ 256
++static struct ev evq[EVQ];
++static unsigned ev_in, ev_out;
++static pthread_mutex_t ev_lock = PTHREAD_MUTEX_INITIALIZER;
++static QEMUBH *ev_bh;
++
++static void post(enum ev_type type, int a, int b, int c, int d)
++{
++    bool full;
++
++    pthread_mutex_lock(&ev_lock);
++    full = ev_in - ev_out >= EVQ;
++    if (!full) {
++        evq[ev_in++ % EVQ] = (struct ev) { type, a, b, c, d };
++    }
++    pthread_mutex_unlock(&ev_lock);
++    if (!full) {
++        qemu_bh_schedule(ev_bh);
++    }
++}
++
++static void ev_drain(void *opaque)
++{
++    static const QKeyCode cad[] = { Q_KEY_CODE_CTRL, Q_KEY_CODE_ALT,
++                                    Q_KEY_CODE_DELETE };
++    QemuConsole *con = dcl.con;
++    int i;
++
++    for (;;) {
++        struct ev e;
++
++        pthread_mutex_lock(&ev_lock);
++        if (ev_in == ev_out) {
++            pthread_mutex_unlock(&ev_lock);
++            return;
++        }
++        e = evq[ev_out++ % EVQ];
++        pthread_mutex_unlock(&ev_lock);
++
++        switch (e.type) {
++        case EV_KEY:
++            qemu_input_event_send_key_qcode(con, e.a, e.b);
++            if (e.c) {
++                /* the guest's keyboard only holds 16 bytes: pace them */
++                qemu_input_event_send_key_delay(e.c);
++            }
++            break;
++        case EV_REL:
++            qemu_input_queue_rel(con, INPUT_AXIS_X, e.a);
++            qemu_input_queue_rel(con, INPUT_AXIS_Y, e.b);
++            qemu_input_event_sync();
++            break;
++        case EV_ABS:
++            qemu_input_queue_abs(con, INPUT_AXIS_X, e.a, 0, e.c);
++            qemu_input_queue_abs(con, INPUT_AXIS_Y, e.b, 0, e.d);
++            qemu_input_event_sync();
++            break;
++        case EV_BTN:
++            qemu_input_queue_btn(con, e.a, e.b);
++            qemu_input_event_sync();
++            break;
++        case EV_CAD:
++            for (i = 0; i < 3; i++) {
++                qemu_input_event_send_key_qcode(con, cad[i], true);
++            }
++            for (i = 2; i >= 0; i--) {
++                qemu_input_event_send_key_qcode(con, cad[i], false);
++            }
++            break;
++        case EV_RESET:
++            qemu_system_reset_request(SHUTDOWN_CAUSE_HOST_UI);
++            break;
++        case EV_POWER:
++            qemu_system_powerdown_request();
++            break;
++        case EV_QUIT:
++            /* even with -no-shutdown */
++            shutdown_action = SHUTDOWN_ACTION_POWEROFF;
++            qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_UI);
++            break;
++        case EV_REDRAW:
++            dirty = true;
++            break;
++        case EV_PAUSE:
++            if (e.a) {
++                vm_stop(RUN_STATE_PAUSED);
++            } else {
++                vm_start();
++            }
++            break;
++        }
++    }
++}
++
++/* ------------------------------------------------------------------ */
++/* The Wimp part: core 0 only from here on                             */
++
++static int task;
++static int win_desk = -1, win_full = -1;
++static bool fullscreen, paused, closed = true, egl_ok, quitting, mwc;
++static char title[160];
++static int eigx, eigy, scr_w, scr_h;    /* pixels */
++static int guest_w = 640, guest_h = 480;
++static int box_w = 640, box_h = 480;    /* the window's picture, pixels */
++static int scale_pct;                   /* 0: as large as fits, up to 200 */
++static int fwd_swi;                     /* MWC_SetForwardWord, 0 if none */
++
++/* the mouse, while a guest with a relative one has it */
++static bool captured;
++static int cap_cx, cap_cy, last_buttons;
++
++static unsigned char keys_down[128];    /* what the guest was told */
++static unsigned keys_seen[128];         /* when a scan last saw it pressed */
++
++/* RISC OS internal key numbers (OS_Byte 121) to QEMU's key codes */
++static const unsigned char keymap[128] = {
++    [3] = Q_KEY_CODE_SHIFT, [4] = Q_KEY_CODE_CTRL, [5] = Q_KEY_CODE_ALT,
++    [6] = Q_KEY_CODE_SHIFT_R, [7] = Q_KEY_CODE_CTRL_R, [8] = Q_KEY_CODE_ALT_R,
++    [16] = Q_KEY_CODE_Q, [17] = Q_KEY_CODE_3, [18] = Q_KEY_CODE_4,
++    [19] = Q_KEY_CODE_5, [20] = Q_KEY_CODE_F4, [21] = Q_KEY_CODE_8,
++    [22] = Q_KEY_CODE_F7, [23] = Q_KEY_CODE_MINUS, [25] = Q_KEY_CODE_LEFT,
++    [26] = Q_KEY_CODE_KP_6, [27] = Q_KEY_CODE_KP_7, [28] = Q_KEY_CODE_F11,
++    [29] = Q_KEY_CODE_F12, [30] = Q_KEY_CODE_F10,
++    [31] = Q_KEY_CODE_SCROLL_LOCK, [32] = Q_KEY_CODE_PRINT,
++    [33] = Q_KEY_CODE_W, [34] = Q_KEY_CODE_E, [35] = Q_KEY_CODE_T,
++    [36] = Q_KEY_CODE_7, [37] = Q_KEY_CODE_I, [38] = Q_KEY_CODE_9,
++    [39] = Q_KEY_CODE_0, [41] = Q_KEY_CODE_DOWN, [42] = Q_KEY_CODE_KP_8,
++    [43] = Q_KEY_CODE_KP_9, [44] = Q_KEY_CODE_PAUSE,
++    [45] = Q_KEY_CODE_GRAVE_ACCENT, [47] = Q_KEY_CODE_BACKSPACE,
++    [48] = Q_KEY_CODE_1, [49] = Q_KEY_CODE_2, [50] = Q_KEY_CODE_D,
++    [51] = Q_KEY_CODE_R, [52] = Q_KEY_CODE_6, [53] = Q_KEY_CODE_U,
++    [54] = Q_KEY_CODE_O, [55] = Q_KEY_CODE_P,
++    [56] = Q_KEY_CODE_BRACKET_LEFT, [57] = Q_KEY_CODE_UP,
++    [58] = Q_KEY_CODE_KP_ADD, [59] = Q_KEY_CODE_KP_SUBTRACT,
++    [60] = Q_KEY_CODE_KP_ENTER, [61] = Q_KEY_CODE_INSERT,
++    [62] = Q_KEY_CODE_HOME, [63] = Q_KEY_CODE_PGUP,
++    [64] = Q_KEY_CODE_CAPS_LOCK, [65] = Q_KEY_CODE_A, [66] = Q_KEY_CODE_X,
++    [67] = Q_KEY_CODE_F, [68] = Q_KEY_CODE_Y, [69] = Q_KEY_CODE_J,
++    [70] = Q_KEY_CODE_K, [73] = Q_KEY_CODE_RET, [74] = Q_KEY_CODE_KP_DIVIDE,
++    [76] = Q_KEY_CODE_KP_DECIMAL, [77] = Q_KEY_CODE_NUM_LOCK,
++    [78] = Q_KEY_CODE_PGDN, [79] = Q_KEY_CODE_APOSTROPHE,
++    [81] = Q_KEY_CODE_S, [82] = Q_KEY_CODE_C, [83] = Q_KEY_CODE_G,
++    [84] = Q_KEY_CODE_H, [85] = Q_KEY_CODE_N, [86] = Q_KEY_CODE_L,
++    [87] = Q_KEY_CODE_SEMICOLON, [88] = Q_KEY_CODE_BRACKET_RIGHT,
++    [89] = Q_KEY_CODE_DELETE, [91] = Q_KEY_CODE_KP_MULTIPLY,
++    [93] = Q_KEY_CODE_EQUAL,
++    [94] = Q_KEY_CODE_LESS, [95] = Q_KEY_CODE_LESS, /* between Shift and Z */
++    [96] = Q_KEY_CODE_TAB, [97] = Q_KEY_CODE_Z, [98] = Q_KEY_CODE_SPC,
++    [99] = Q_KEY_CODE_V, [100] = Q_KEY_CODE_B, [101] = Q_KEY_CODE_M,
++    [102] = Q_KEY_CODE_COMMA, [103] = Q_KEY_CODE_DOT,
++    [104] = Q_KEY_CODE_SLASH, [105] = Q_KEY_CODE_END, [106] = Q_KEY_CODE_KP_0,
++    [107] = Q_KEY_CODE_KP_1, [108] = Q_KEY_CODE_KP_3,
++    [112] = Q_KEY_CODE_ESC, [113] = Q_KEY_CODE_F1, [114] = Q_KEY_CODE_F2,
++    [115] = Q_KEY_CODE_F3, [116] = Q_KEY_CODE_F5, [117] = Q_KEY_CODE_F6,
++    [118] = Q_KEY_CODE_F8, [119] = Q_KEY_CODE_F9,
++    [120] = Q_KEY_CODE_BACKSLASH,   /* "# ~" on PC keyboards */
++    [121] = Q_KEY_CODE_RIGHT, [122] = Q_KEY_CODE_KP_4,
++    [123] = Q_KEY_CODE_KP_5, [124] = Q_KEY_CODE_KP_2,
++    [125] = Q_KEY_CODE_META_L, [126] = Q_KEY_CODE_META_R,
++    [127] = Q_KEY_CODE_MENU,
++};
++
++unsigned ro_time_us(void)
++{
++    return (unsigned)(get_clock() / 1000);
++}
++
++static unsigned time_cs(void)
++{
++    unsigned t = 0;
++
++    _swix(OS_ReadMonotonicTime, _OUT(0), &t);
++    return t;
++}
++
++void ro_log(const char *fmt, ...)
++{
++    va_list ap;
++
++    va_start(ap, fmt);
++    vfprintf(stderr, fmt, ap);
++    va_end(ap);
++    fflush(stderr);
++}
++
++static int current_window(void)
++{
++    return fullscreen ? win_full : win_desk;
++}
++
++/* The window's size for the guest's screen: small modes as 4:3 pictures. */
++static void choose_size(void)
++{
++    int bw = guest_w, bh = guest_h, pct = scale_pct;
++
++    if (bw <= 720 && bh <= 480) {
++        bw = 640;
++        bh = 480;
++    }
++    if (!pct) {
++        pct = 100;
++        while (pct < 200 && bw * (pct + 50) / 100 <= scr_w - 160 &&
++               bh * (pct + 50) / 100 <= scr_h - 160) {
++            pct += 50;
++        }
++    }
++    box_w = bw * pct / 100;
++    box_h = bh * pct / 100;
++}
++
++static void read_mode(void)
++{
++    int xl = 0, yl = 0;
++
++    _swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1, 4, &eigx);
++    _swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1, 5, &eigy);
++    _swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1, 11, &xl);
++    _swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1, 12, &yl);
++    scr_w = xl + 1;
++    scr_h = yl + 1;
++    choose_size();
++}
++
++/* where the picture goes in the window: pixels from the top left */
++static void picture_box(int *x, int *y, int *w, int *h)
++{
++    int ww = fullscreen ? scr_w : box_w, wh = fullscreen ? scr_h : box_h;
++    int aw = guest_w, ah = guest_h;
++
++    if (aw <= 720 && ah <= 480) {
++        aw = 4;
++        ah = 3;
++    }
++    *w = ww;
++    *h = (int)((int64_t)ww * ah / aw);
++    if (*h > wh) {
++        *h = wh;
++        *w = (int)((int64_t)wh * aw / ah);
++    }
++    *x = (ww - *w) / 2;
++    *y = (wh - *h) / 2;
++}
++
++static void set_title(void)
++{
++    char old[sizeof(title)];
++
++    pstrcpy(old, sizeof(old), title);
++    snprintf(title, sizeof(title), "QEMU%s%s%s%s", qemu_name ? ": " : "",
++             qemu_name ? qemu_name : "", paused ? " (paused)" : "",
++             captured ? "  [Menu gives the pointer back]" : "");
++    if (win_desk >= 0 && strcmp(old, title)) {
++        _swix(Wimp_ForceRedraw, _INR(0, 2), win_desk, TASK_WORD, 3);
++    }
++}
++
++static int create_window(bool full)
++{
++    int b[23], h = -1;
++    unsigned char *c = (unsigned char *)b;
++
++    memset(b, 0, sizeof(b));
++    b[6] = -1;
++    b[7] = full ? (int)0x80000020 : (int)0x87000002;
++    c[32] = 7; c[33] = 2; c[34] = 7; c[35] = 7;     /* black work area */
++    c[36] = 3; c[37] = 1; c[38] = 12;
++    b[11] = -0x4000;
++    b[12] = 0x4000;
++    b[14] = full ? 0 : 0x13D;
++    b[15] = 3 << 12;                                /* report clicks */
++    b[16] = 1;
++    b[18] = (int)title;
++    b[19] = -1;
++    b[20] = sizeof(title);
++    if (_swix(Wimp_CreateWindow, _IN(1) | _OUT(0), b, &h)) {
++        return -1;
++    }
++    return h;
++}
++
++/* ---- the pointer ---- */
++
++static void os_word21(int op, const int *v, int n)
++{
++    unsigned char blk[9];
++    int i;
++
++    blk[0] = op;
++    for (i = 0; i < n; i++) {
++        blk[1 + 2 * i] = v[i];
++        blk[2 + 2 * i] = v[i] >> 8;
++    }
++    _swix(OS_Word, _INR(0, 1), 21, blk);
++}
++
++static void buttons_up(void)
++{
++    static const InputButton btn[3] = { INPUT_BUTTON_LEFT, INPUT_BUTTON_MIDDLE,
++                                        INPUT_BUTTON_RIGHT };
++    int i;
++
++    for (i = 0; i < 3; i++) {
++        if (last_buttons & (4 >> i)) {
++            post(EV_BTN, btn[i], false, 0, 0);
++        }
++    }
++    last_buttons = 0;
++}
++
++static void release_mouse(void)
++{
++    if (captured) {
++        int all[4] = { 0, 0, (scr_w << eigx) - 1, (scr_h << eigy) - 1 };
++
++        captured = false;
++        os_word21(1, all, 4);
++        _swix(OS_Byte, _INR(0, 1), 106, 1);         /* the pointer back */
++        set_title();
++    }
++    buttons_up();
++}
++
++static void capture_mouse(void)
++{
++    int st[9], box[4];
++
++    st[0] = current_window();
++    if (captured || paused || _swix(Wimp_GetWindowState, _IN(1), st)) {
++        return;
++    }
++    cap_cx = (MAX(st[1], 0) + MIN(st[3], scr_w << eigx)) / 2;
++    cap_cy = (MAX(st[2], 0) + MIN(st[4], scr_h << eigy)) / 2;
++    box[0] = MAX(st[1], 0);
++    box[1] = MAX(st[2], 0);
++    box[2] = MIN(st[3], scr_w << eigx) - 1;
++    box[3] = MIN(st[4], scr_h << eigy) - 1;
++    os_word21(1, box, 4);
++    os_word21(3, (int[]) { cap_cx, cap_cy }, 2);
++    _swix(OS_Byte, _INR(0, 1), 106, 0);             /* no pointer */
++    captured = true;
++    set_title();
++}
++
++/* ---- focus and keys ---- */
++
++static bool have_focus(void)
++{
++    int b[6];
++
++    if (_swix(Wimp_GetCaretPosition, _IN(1), b)) {
++        return false;
++    }
++    return b[0] == win_desk || b[0] == win_full;
++}
++
++static void claim_focus(void)
++{
++    /* an invisible caret, so that the keys come to us */
++    _swix(Wimp_SetCaretPosition, _INR(0, 5), current_window(), -1, 0, 0,
++          1 << 25, -1);
++}
++
++static void keys_up(void)
++{
++    int i;
++
++    for (i = 0; i < 128; i++) {
++        if (keys_down[i]) {
++            keys_down[i] = 0;
++            post(EV_KEY, keymap[i], false, 0, 0);
++        }
++    }
++}
++
++static void show(bool full);
++
++/* Every key held down now, and what changed since the last look. */
++static void scan_keys(void)
++{
++    static bool alt_return;
++    unsigned char now[128] = { 0 };
++    int from = 3, i;
++
++    while (from < 128) {
++        int r1 = 0xff;
++
++        if (_swix(OS_Byte, _INR(0, 1) | _OUT(1), 121, from, &r1)) {
++            break;
++        }
++        r1 &= 0xff;
++        if (r1 >= 128 || r1 < from) {
++            break;
++        }
++        if (r1 < 9 || r1 > 15) {            /* 9-11 are the mouse buttons */
++            now[r1] = 1;
++        }
++        from = r1 + 1;
++    }
++    /* Alt-Return is ours: full screen and back, once each time it's pressed */
++    if (!now[73]) {
++        alt_return = false;
++    } else if (alt_return) {
++        now[73] = 0;
++    } else if (!keys_down[73] && (now[5] || now[8])) {
++        alt_return = true;
++        keys_up();
++        keys_seen[73] = time_cs() | 1;
++        show(!fullscreen);
++        return;
++    }
++    /* releases first, then presses, Shift and friends (3-8) before others */
++    for (i = 127; i >= 0; i--) {
++        if (keys_down[i] && !now[i]) {
++            keys_down[i] = 0;
++            if (keymap[i]) {
++                post(EV_KEY, keymap[i], false, 0, 0);
++            }
++        }
++    }
++    for (i = 0; i < 128; i++) {
++        if (now[i] && !keys_down[i]) {
++            keys_down[i] = 1;
++            keys_seen[i] = time_cs() | 1;
++            if (keymap[i]) {
++                post(EV_KEY, keymap[i], true, 0, 0);
++            }
++        }
++    }
++}
++
++/*
++ * A key the Wimp reports (Key_Pressed). Normally the scans have seen it. One
++ * pressed and let go between two scans, when the desktop is busy, they
++ * haven't: the guest gets a quick press of it here. The shifted characters
++ * are a UK keyboard's.
++ */
++static void key_typed(int code)
++{
++    static const char plain[] = "1234567890-=[];'#,./\\`";
++    static const char shifted[] = "!\"\243$%^&*()_+{}:@~<>?|\254";
++    static const struct {
++        short code;
++        unsigned char inkey;
++    } special[] = {
++        { 13, 73 }, { 27, 112 }, { 8, 47 }, { 127, 89 }, { 32, 98 },
++        { 30, 62 }, { 0x18A, 96 }, { 0x18B, 105 }, { 0x18C, 25 },
++        { 0x18D, 121 }, { 0x18E, 41 }, { 0x18F, 57 }, { 0x19E, 78 },
++        { 0x19F, 63 }, { 0x1CD, 61 }, { 0x181, 113 }, { 0x182, 114 },
++        { 0x183, 115 }, { 0x184, 20 }, { 0x185, 116 }, { 0x186, 117 },
++        { 0x187, 22 }, { 0x188, 118 }, { 0x189, 119 }, { 0x1CA, 30 },
++        { 0x1CB, 28 }, { 0x1CC, 29 },
++    };
++    QKeyCode q = 0;
++    bool shift = false;
++    int i, k = -1;
++
++    for (i = 0; i < ARRAY_SIZE(special); i++) {
++        if (special[i].code == code) {
++            k = special[i].inkey;
++        }
++    }
++    if (k < 0 && code > 32 && code < 256) {
++        static const char *const names = "abcdefghijklmnopqrstuvwxyz";
++        const char *p;
++        int c = code;
++
++        if (c >= 'A' && c <= 'Z') {
++            int caps = 0;
++
++            /* Caps Lock (OS_Byte 202, bit 4 clear when it's on) */
++            _swix(OS_Byte, _INR(0, 2) | _OUT(1), 202, 0, 255, &caps);
++            shift = caps & 16;
++            c += 32;
++        }
++        p = strchr(names, c);
++        if (p) {
++            static const QKeyCode letters[26] = {
++                Q_KEY_CODE_A, Q_KEY_CODE_B, Q_KEY_CODE_C, Q_KEY_CODE_D,
++                Q_KEY_CODE_E, Q_KEY_CODE_F, Q_KEY_CODE_G, Q_KEY_CODE_H,
++                Q_KEY_CODE_I, Q_KEY_CODE_J, Q_KEY_CODE_K, Q_KEY_CODE_L,
++                Q_KEY_CODE_M, Q_KEY_CODE_N, Q_KEY_CODE_O, Q_KEY_CODE_P,
++                Q_KEY_CODE_Q, Q_KEY_CODE_R, Q_KEY_CODE_S, Q_KEY_CODE_T,
++                Q_KEY_CODE_U, Q_KEY_CODE_V, Q_KEY_CODE_W, Q_KEY_CODE_X,
++                Q_KEY_CODE_Y, Q_KEY_CODE_Z
++            };
++            q = letters[p - names];
++        } else {
++            static const QKeyCode marks[] = {
++                Q_KEY_CODE_1, Q_KEY_CODE_2, Q_KEY_CODE_3, Q_KEY_CODE_4,
++                Q_KEY_CODE_5, Q_KEY_CODE_6, Q_KEY_CODE_7, Q_KEY_CODE_8,
++                Q_KEY_CODE_9, Q_KEY_CODE_0, Q_KEY_CODE_MINUS,
++                Q_KEY_CODE_EQUAL, Q_KEY_CODE_BRACKET_LEFT,
++                Q_KEY_CODE_BRACKET_RIGHT, Q_KEY_CODE_SEMICOLON,
++                Q_KEY_CODE_APOSTROPHE, Q_KEY_CODE_BACKSLASH,
++                Q_KEY_CODE_COMMA, Q_KEY_CODE_DOT, Q_KEY_CODE_SLASH,
++                Q_KEY_CODE_LESS, Q_KEY_CODE_GRAVE_ACCENT
++            };
++            p = strchr(plain, c);
++            if (p) {
++                q = marks[p - plain];
++            } else {
++                p = strchr(shifted, c);
++                if (p) {
++                    q = marks[p - shifted];
++                    shift = true;
++                }
++            }
++        }
++        for (i = 0; q && i < 128; i++) {
++            if (keymap[i] == q) {
++                k = i;
++            }
++        }
++    }
++    if (k < 0) {
++        return;
++    }
++    if (keys_down[k]) {
++        return;                             /* held: the guest repeats it */
++    }
++    if (keys_seen[k] && time_cs() - keys_seen[k] < 50) {
++        keys_seen[k] = 0;                   /* a scan had it */
++        return;
++    }
++    if (shift && !keys_down[3] && !keys_down[6]) {
++        post(EV_KEY, Q_KEY_CODE_SHIFT, true, 5, 0);
++    }
++    post(EV_KEY, keymap[k], true, 5, 0);
++    post(EV_KEY, keymap[k], false, 5, 0);
++    if (shift && !keys_down[3] && !keys_down[6]) {
++        post(EV_KEY, Q_KEY_CODE_SHIFT, false, 5, 0);
++    }
++}
++
++/*
++ * The pointer. A guest with a tablet gets positions while the pointer is
++ * over its screen, and the RISC OS pointer stays; one with a mouse gets
++ * movement, once Select has given it the pointer.
++ */
++static void poll_mouse(void)
++{
++    static const InputButton btn[3] = { INPUT_BUTTON_LEFT, INPUT_BUTTON_MIDDLE,
++                                        INPUT_BUTTON_RIGHT };
++    static int last_x = -1, last_y = -1;
++    int x, y, b, i;
++
++    if (captured) {
++        _swix(OS_Mouse, _OUTR(0, 2), &x, &y, &b);
++        if (x != cap_cx || y != cap_cy) {
++            post(EV_REL, (x - cap_cx) >> eigx, -((y - cap_cy) >> eigy), 0, 0);
++            os_word21(3, (int[]) { cap_cx, cap_cy }, 2);
++        }
++        b &= 5;                             /* Menu gives the pointer back */
++    } else if (qatomic_read(&guest_absolute)) {
++        int p[5], st[9], bx, by, bw, bh, px, py;
++
++        st[0] = current_window();
++        if (_swix(Wimp_GetPointerInfo, _IN(1), p) ||
++            _swix(Wimp_GetWindowState, _IN(1), st)) {
++            return;
++        }
++        picture_box(&bx, &by, &bw, &bh);
++        px = ((p[0] - st[1] + st[5]) >> eigx) - bx;
++        py = ((st[4] - st[6] - p[1]) >> eigy) - by;
++        if (p[3] == current_window() || last_buttons) {
++            px = MIN(MAX(px, 0), bw - 1);
++            py = MIN(MAX(py, 0), bh - 1);
++            if (px != last_x || py != last_y) {
++                post(EV_ABS, px, py, bw, bh);
++                last_x = px;
++                last_y = py;
++            }
++        }
++        /* presses arrive as Wimp events; look for the releases here */
++        b = p[2] & 5 & last_buttons;
++    } else {
++        return;
++    }
++    for (i = 0; i < 3; i++) {
++        int bit = 4 >> i;
++
++        if ((b ^ last_buttons) & bit) {
++            post(EV_BTN, btn[i], !!(b & bit), 0, 0);
++        }
++    }
++    last_buttons = b;
++}
++
++/* ---- windows ---- */
++
++static void open_window(bool centre)
++{
++    static bool opened;
++    int w = (fullscreen ? scr_w : box_w) << eigx;
++    int h = (fullscreen ? scr_h : box_h) << eigy;
++    int b[9], e[4] = { 0, -h, w, 0 };
++
++    _swix(Wimp_SetExtent, _INR(0, 1), current_window(), e);
++    b[0] = current_window();
++    if (fullscreen) {
++        b[1] = 0;
++        b[4] = h;
++    } else if (centre || !opened || _swix(Wimp_GetWindowState, _IN(1), b)) {
++        b[1] = ((scr_w << eigx) - w) / 2;
++        b[4] = ((scr_h << eigy) + h) / 2;
++        opened = true;
++    }
++    b[2] = b[4] - h;
++    b[3] = b[1] + w;
++    b[5] = b[6] = 0;
++    b[7] = -1;
++    _swix(Wimp_OpenWindow, _IN(1), b);
++}
++
++static void close_window(int w)
++{
++    release_mouse();
++    keys_up();
++    _swix(Wimp_CloseWindow, _IN(1), &w);
++    if (egl_ok) {
++        rop_window_closed(w == win_full ? ROP_FULL : ROP_DESK);
++    }
++}
++
++static void show(bool full)
++{
++    release_mouse();
++    if (full != fullscreen) {
++        close_window(current_window());
++    }
++    fullscreen = full;
++    open_window(false);
++    closed = false;
++    visible = 1;
++    claim_focus();
++    post(EV_REDRAW, 0, 0, 0, 0);
++}
++
++static void present(void)
++{
++    struct ro_frame f;
++    int x, y, w, h;
++    bool got;
++
++    pthread_mutex_lock(&fb_lock);
++    got = fb_new;
++    if (got) {
++        int i = fb_front;
++
++        fb_front = fb_ready;
++        fb_ready = i;
++        fb_new = false;
++    }
++    pthread_mutex_unlock(&fb_lock);
++    if (!got || closed) {
++        return;
++    }
++    f.buf = fb[fb_front].buf;
++    f.width = fb[fb_front].w;
++    f.height = fb[fb_front].h;
++    if (f.width != guest_w || f.height != guest_h) {
++        int ow = box_w, oh = box_h;
++
++        guest_w = f.width;
++        guest_h = f.height;
++        ro_log("Guest screen %dx%d\n", guest_w, guest_h);
++        choose_size();
++        if (!fullscreen && (ow != box_w || oh != box_h)) {
++            release_mouse();
++            open_window(false);
++        }
++    }
++    picture_box(&x, &y, &w, &h);
++    if (egl_ok) {
++        rop_frame(fullscreen ? ROP_FULL : ROP_DESK, &f,
++                  fullscreen ? scr_w : box_w, fullscreen ? scr_h : box_h,
++                  x, y, w, h);
++    }
++}
++
++static void redraw(int *b)
++{
++    int more = 0;
++
++    if (egl_ok && fb[fb_front].buf && rop_redraw(b)) {
++        return;
++    }
++    _swix(Wimp_RedrawWindow, _IN(1) | _OUT(0), b, &more);
++    while (more) {                          /* the window's black is enough */
++        _swix(Wimp_GetRectangle, _IN(1) | _OUT(0), b, &more);
++    }
++}
++
++/* ---- the menu ---- */
++
++struct menu_item {
++    int flags, submenu, icon_flags, data[3];
++};
++struct menu {
++    char title[12];
++    unsigned char colours[4];
++    int width, height, gap;
++    struct menu_item item[10];
++};
++static struct menu m_main, m_info, m_scale;
++static char m_text[24][40];
++static int m_ntext;
++
++static void menu_init(struct menu *m, const char *t)
++{
++    memset(m, 0, sizeof(*m));
++    strncpy(m->title, t, sizeof(m->title));
++    m->colours[0] = 7;
++    m->colours[1] = 2;
++    m->colours[2] = 7;
++    m->width = 16 * 12;
++    m->height = 44;
++}
++
++static void menu_add(struct menu *m, int i, const char *text, bool tick,
++                     bool shaded, struct menu *sub)
++{
++    char *t = m_text[m_ntext++];
++
++    pstrcpy(t, 40, text);
++    m->item[i].flags = (tick ? 1 : 0) | 0x80;
++    m->item[i].submenu = sub ? (int)sub : -1;
++    m->item[i].icon_flags = 0x07000121 | (shaded ? 1 << 22 : 0);
++    m->item[i].data[0] = (int)t;
++    m->item[i].data[1] = -1;
++    m->item[i].data[2] = 40;
++    if (i > 0) {
++        m->item[i - 1].flags &= ~0x80;
++    }
++    m->width = MAX(m->width, (int)strlen(t) * 16 + 16);
++}
++
++enum { MI_INFO, MI_FULL, MI_SCALE, MI_PAUSE, MI_CAD, MI_RESET, MI_POWER,
++       MI_QUIT };
++static const int scales[] = { 0, 100, 150, 200 };
++
++static void show_menu(int x, int y)
++{
++    int i;
++
++    m_ntext = 0;
++    menu_init(&m_info, "About");
++    menu_add(&m_info, 0, "QEMU " QEMU_VERSION, false, true, NULL);
++    menu_add(&m_info, 1, "RISC OS port, GPL v2", false, true, NULL);
++    menu_add(&m_info, 2, mwc ? "Using MWC's worker cores" : "On one core",
++             false, true, NULL);
++    menu_init(&m_scale, "Scale");
++    for (i = 0; i < ARRAY_SIZE(scales); i++) {
++        g_autofree char *t = scales[i] ? g_strdup_printf("%d%%", scales[i])
++                                       : g_strdup("To fit");
++        menu_add(&m_scale, i, t, scales[i] == scale_pct, false, NULL);
++    }
++    menu_init(&m_main, APP);
++    menu_add(&m_main, MI_INFO, "Info", false, false, &m_info);
++    menu_add(&m_main, MI_FULL, "Full screen   Alt-Return", fullscreen, false,
++             NULL);
++    menu_add(&m_main, MI_SCALE, "Scale", false, false, &m_scale);
++    menu_add(&m_main, MI_PAUSE, "Pause", paused, false, NULL);
++    menu_add(&m_main, MI_CAD, "Send Ctrl-Alt-Delete", false, paused, NULL);
++    menu_add(&m_main, MI_RESET, "Reset", false, false, NULL);
++    menu_add(&m_main, MI_POWER, "Press power button", false, paused, NULL);
++    menu_add(&m_main, MI_QUIT, "Quit", false, false, NULL);
++    _swix(Wimp_CreateMenu, _INR(1, 3), &m_main, x, y);
++}
++
++/* true: go ahead. The guest is switched off as if at the wall. */
++static bool confirm(const char *what)
++{
++    _kernel_oserror e = { 0 };
++    int button = 0;
++
++    snprintf(e.errmess, sizeof(e.errmess),
++             "%s now? The emulated computer may lose work: shut it down from "
++             "inside first if you can.", what);
++    /* OK and Cancel; a question, no "Error from" */
++    _swix(Wimp_ReportError, _INR(0, 2) | _OUT(1), &e, 1 | 2 | 16, APP, &button);
++    return button == 1;
++}
++
++static void ask_quit(void)
++{
++    if (!quitting && confirm("Quit")) {
++        quitting = true;
++        post(EV_QUIT, 0, 0, 0, 0);
++    }
++}
++
++static void menu_select(const int *sel)
++{
++    switch (sel[0]) {
++    case MI_FULL:
++        show(!fullscreen);
++        break;
++    case MI_SCALE:
++        if (sel[1] >= 0 && sel[1] < ARRAY_SIZE(scales)) {
++            scale_pct = scales[sel[1]];
++            choose_size();
++            if (!closed && !fullscreen) {
++                open_window(false);
++                post(EV_REDRAW, 0, 0, 0, 0);
++            }
++        }
++        break;
++    case MI_PAUSE:
++        paused = !paused;
++        release_mouse();
++        keys_up();
++        post(EV_PAUSE, paused, 0, 0, 0);
++        set_title();
++        break;
++    case MI_CAD:
++        post(EV_CAD, 0, 0, 0, 0);
++        break;
++    case MI_RESET:
++        if (confirm("Reset")) {
++            post(EV_RESET, 0, 0, 0, 0);
++        }
++        break;
++    case MI_POWER:
++        post(EV_POWER, 0, 0, 0, 0);
++        break;
++    case MI_QUIT:
++        ask_quit();
++        break;
++    }
++}
++
++/* ---- events ---- */
++
++static void click(int *b)
++{
++    if (b[3] == -2) {
++        if (b[2] == 2) {
++            show_menu(b[0] - 64, 96 + 44 * 8);
++        } else {
++            show(fullscreen);
++        }
++        return;
++    }
++    if (b[3] != win_desk && b[3] != win_full) {
++        return;
++    }
++    if (b[2] == 2) {
++        release_mouse();
++        show_menu(b[0] - 64, b[1]);
++        return;
++    }
++    if (!have_focus()) {
++        claim_focus();
++    }
++    if (qatomic_read(&guest_absolute)) {
++        poll_mouse();                       /* where, then the press */
++        if ((b[2] & 4) && !(last_buttons & 4)) {
++            post(EV_BTN, INPUT_BUTTON_LEFT, true, 0, 0);
++        }
++        if ((b[2] & 1) && !(last_buttons & 1)) {
++            post(EV_BTN, INPUT_BUTTON_RIGHT, true, 0, 0);
++        }
++        last_buttons |= b[2] & 5;
++    } else if (!captured && b[2] == 4) {
++        capture_mouse();
++        last_buttons = 4;                   /* this press isn't the guest's */
++    }
++}
++
++static void event(int reason, int *b)
++{
++    switch (reason) {
++    case 1:
++        redraw(b);
++        break;
++    case 2:
++        _swix(Wimp_OpenWindow, _IN(1), b);
++        release_mouse();
++        break;
++    case 3:
++        close_window(b[0]);
++        if (b[0] == win_full) {
++            show(false);
++        } else {
++            closed = true;
++            visible = 0;
++        }
++        break;
++    case 6:
++        click(b);
++        break;
++    case 8:
++        if (!paused) {
++            scan_keys();
++            key_typed(b[6]);
++        }
++        break;
++    case 9:
++        menu_select(b);
++        break;
++    case 11:
++        release_mouse();
++        keys_up();
++        break;
++    case 17:
++    case 18:
++        switch (b[4]) {
++        case Message_Quit:
++            if (!quitting) {
++                quitting = true;
++                post(EV_QUIT, 0, 0, 0, 0);
++            }
++            break;
++        case Message_PreQuit:
++            if (!quitting && !confirm("Quit")) {
++                b[3] = b[2];
++                _swix(Wimp_SendMessage, _INR(0, 2), 19, b, b[1]);
++            }
++            break;
++        case Message_ModeChange:
++            release_mouse();
++            read_mode();
++            if (!closed) {
++                show(fullscreen);
++            }
++            break;
++        }
++        break;
++    }
++}
++
++/* ---- start, loop, finish ---- */
++
++static void ui_finish(void)
++{
++    static bool done;
++
++    if (done) {
++        return;
++    }
++    done = true;
++    if (captured) {
++        release_mouse();
++    }
++    if (fwd_swi) {
++        _swix(fwd_swi, _IN(0), 0);
++    }
++    if (egl_ok) {
++        rop_quit();
++    }
++    if (task) {
++        _swix(Wimp_CloseDown, _INR(0, 1), task, TASK_WORD);
++    }
++    if (pollword) {
++        volatile int *p = pollword;
++
++        pollword = NULL;
++        _swix(OS_Module, _IN(0) | _IN(2), 7, p);
++    }
++}
++
++static void find_mwc(void)
++{
++    int num, r1 = 0, r7 = 0, r8 = 0;
++
++    if (!_swix(OS_SWINumberFromString, _IN(1) | _OUT(0), "MWC_Info", &num) &&
++        !_swix(num, _OUT(1) | _OUT(7) | _OUT(8), &r1, &r7, &r8) &&
++        r1 > 0 && r8 >= 7 && pollword) {
++        if (!_swix(r7 + 24, _IN(0), pollword)) {    /* MWC_SetForwardWord */
++            fwd_swi = r7 + 24;
++        }
++    }
++}
++
++int riscos_ui_main(bool workers, bool (*ended)(int *status))
++{
++    static int b[64];
++    unsigned t_idle = time_cs(), t_log = t_idle;
++    int status = 0;
++
++    mwc = workers;
++    if (mwc) {
++        find_mwc();
++    }
++    ro_log("Wimp task on core 0; main loop %s; forwarded SWIs %s\n",
++           mwc ? "on a worker" : "shares core 0",
++           fwd_swi ? "wake us" : "wait for our turn");
++    show(fullscreen);
++    while (!ended(&status)) {
++        int reason = 0, wait;
++        bool focus;
++        _kernel_oserror *e;
++
++        /* the keys and the mouse need looking at; otherwise we're woken */
++        wait = closed ? 10 : captured || have_focus() ? 1 : 2;
++        if (!mwc) {
++            /* the other threads only run while we wait below, in our turn */
++            struct timespec ts;
++            int64_t t = get_clock() + 15 * SCALE_MS;
++
++            ts.tv_sec = t / NANOSECONDS_PER_SECOND;
++            ts.tv_nsec = t % NANOSECONDS_PER_SECOND;
++            pthread_mutex_lock(&fb_lock);
++            if (!fb_new) {
++                pthread_cond_timedwait(&fb_cond, &fb_lock, &ts);
++            }
++            pthread_mutex_unlock(&fb_lock);
++            wait = 0;
++        }
++        if (pollword) {
++            e = _swix(Wimp_PollIdle, _INR(0, 3) | _OUT(0), 3 << 22, b,
++                      time_cs() + wait, pollword, &reason);
++            *pollword = 0;
++        } else {
++            e = _swix(Wimp_PollIdle, _INR(0, 2) | _OUT(0), 0, b,
++                      time_cs() + wait, &reason);
++        }
++        if (e) {
++            ro_log("Wimp_PollIdle: %s\n", e->errmess);
++            post(EV_QUIT, 0, 0, 0, 0);
++            break;
++        }
++        if (reason != 0 && reason != 13) {
++            event(reason, b);
++        }
++        focus = !closed && have_focus();
++        if (focus && !paused) {
++            scan_keys();
++        }
++        if (!closed && !paused && (focus || !captured)) {
++            poll_mouse();
++        }
++        present();
++        if (!closed && egl_ok && time_cs() - t_idle >= 20) {
++            rop_idle();
++            t_idle = time_cs();
++        }
++        if (time_cs() - t_log >= 1000) {
++            unsigned us, n;
++
++            rop_times(&us, &n);
++            if (n) {
++                ro_log("%u frames shown in %u cs, %.2f ms each on core 0\n",
++                       n, time_cs() - t_log, us / 1000.0 / n);
++            }
++            t_log = time_cs();
++        }
++    }
++    ui_finish();
++    return status;
++}
++
++/*
++ * QEMU$Log: where the messages go, "off" for nowhere (a desktop program has
++ * nowhere to print them). A second QEMU can't open the first one's log, so
++ * it tries the name with a 2 (to 9) after it.
++ */
++static void open_log(void)
++{
++    const char *log = getenv("QEMU$Log");
++    int i;
++
++    if (!log || !*log) {
++        return;
++    }
++    for (i = 1; i < 10 && strcmp(log, "off"); i++) {
++        g_autofree char *name = i == 1 ? g_strdup(log)
++                                       : g_strdup_printf("%s%d", log, i);
++        FILE *f = fopen(name, "w");
++
++        if (f) {
++            dup2(fileno(f), 2);
++            dup2(2, 1);
++            fclose(f);
++            return;
++        }
++    }
++    if (freopen("/dev/null", "w", stderr)) {
++        dup2(2, 1);
++    }
++}
++
++static void riscos_early_init(DisplayOptions *opts)
++{
++    static const int messages[] = {
++        Message_PreQuit, Message_ModeChange, 0
++    };
++    pthread_condattr_t a;
++    _kernel_oserror *e;
++
++    e = _swix(Wimp_Initialise, _INR(0, 3) | _OUT(1), 380, TASK_WORD, APP,
++              messages, &task);
++    if (e) {
++        error_report("The RISC OS display can't start: %s (in a TaskWindow, "
++                     "use -display none, or start QEMU from the desktop)",
++                     e->errmess);
++        exit(1);
++    }
++    atexit(ui_finish);
++    open_log();
++    pthread_condattr_init(&a);
++    pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
++    pthread_cond_init(&fb_cond, &a);
++    _swix(OS_Module, _IN(0) | _IN(3) | _OUT(2), 6, 16, &pollword);
++    if (pollword) {
++        *pollword = 0;
++    }
++}
++
++static void riscos_init(DisplayState *ds, DisplayOptions *opts)
++{
++    const char *s = getenv("QEMU$Scale");
++    int ib[9] = { -1, 0, 0, 68, 68, 0x301A };
++
++    dcl.con = qemu_console_lookup_by_index(0);
++    if (!dcl.con) {
++        error_report("The emulated computer has no display to show");
++        exit(1);
++    }
++    scale_pct = s ? MIN(MAX(atoi(s), 0), 400) : 0;
++    read_mode();
++    set_title();
++    win_desk = create_window(false);
++    win_full = create_window(true);
++    memcpy(&ib[6], "!qemu\0\0\0\0\0\0", 12);
++    _swix(Wimp_CreateIcon, _INR(0, 1), 0, ib);
++    egl_ok = rop_init(win_desk, win_full, true);
++    if (!egl_ok) {
++        ro_log("No EGL: nothing can be shown\n");
++    }
++    fullscreen = opts->has_full_screen && opts->full_screen;
++    ev_bh = qemu_bh_new(ev_drain, NULL);
++    dcl.ops = &dcl_ops;
++    visible = 1;
++    register_displaychangelistener(&dcl);
++    riscos_ui = riscos_ui_main;
++}
++
++static QemuDisplay qemu_display_riscos = {
++    .type       = DISPLAY_TYPE_RISCOS,
++    .early_init = riscos_early_init,
++    .init       = riscos_init,
++};
++
++static void register_riscos(void)
++{
++    qemu_display_register(&qemu_display_riscos);
++}
++type_init(register_riscos);
+diff --git a/ui/riscos.h b/ui/riscos.h
+new file mode 100644
+index 0000000..d611ef6
+--- /dev/null
++++ b/ui/riscos.h
+@@ -0,0 +1,39 @@
++/*
++ * RISC OS display: shared between ui/riscos.c (the Wimp task) and
++ * ui/riscos-present.c (frames through riscos-mesa's EGL).
++ *
++ * Copyright (C) 2026 Andrew Youll
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#ifndef UI_RISCOS_H
++#define UI_RISCOS_H
++
++struct ro_frame {
++    const uint32_t *buf;        /* 0x00RRGGBB words, no gaps between rows */
++    int width, height;
++};
++
++unsigned ro_time_us(void);
++void ro_log(const char *fmt, ...) G_GNUC_PRINTF(1, 2);
++
++enum { ROP_DESK, ROP_FULL };
++
++/* EGL for the two windows; false if it can't be had. */
++bool rop_init(int win_desk, int win_full, bool linear);
++void rop_quit(void);
++/*
++ * Shows a frame in window WHICH (win_w x win_h pixels) in the box bx, by,
++ * bw, bh (pixels from the top left), black round it.
++ */
++bool rop_frame(int which, const struct ro_frame *f, int win_w, int win_h,
++               int bx, int by, int bw, int bh);
++/* Redraw_Window_Request: true if EGL redrew the window. */
++bool rop_redraw(int *block);
++/* No frame is coming for a while: call now and then. */
++void rop_idle(void);
++void rop_window_closed(int which);
++const char *rop_describe(void);
++/* Microseconds spent showing frames, and how many, since the last call. */
++void rop_times(unsigned *us, unsigned *frames);
++
++#endif
+diff --git a/util/qemu-thread-posix.c b/util/qemu-thread-posix.c
+index 56e6c0e..bd868e0 100644
+--- a/util/qemu-thread-posix.c
++++ b/util/qemu-thread-posix.c
+@@ -424,11 +424,12 @@ void qemu_thread_create(QemuThread *thread, const char *name,
+     {
+         const char *mwc = getenv("QEMU$MWC");
+         const char *io = getenv("QEMU$MWCIO");
+-        /* QEMU$MWCIO 1: disc threads (which also unpack qcow2) as well */
++        /* disc threads (which also unpack qcow2) too, unless QEMU$MWCIO is 0:
++         * on core 0 they would only run in our task's turns */
+         pthread_attr_setmwc_np(&attr, !(mwc && *mwc == '0') &&
+                                       (g_str_has_prefix(name, "CPU ") ||
+                                        strcmp(name, "qemu_main") == 0 ||
+-                                       (io && *io == '1' &&
++                                       (!(io && *io == '0') &&
+                                         strcmp(name, "worker") == 0)));
+     }
+ #endif
+-- 
+2.43.0
+

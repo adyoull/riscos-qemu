@@ -1,0 +1,55 @@
+From d46ee13b3a114bf1336cc14779e577ead51c7a05 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 13:54:06 +0000
+Subject: [PATCH 37/38] RISC OS: all threads on worker cores, so none holds the
+ big lock on core 0
+
+"call_rcu" was left on core 0, where it only ran in slivers of the window's
+turns. When a turn ended while it held the big lock, the emulated CPU and
+the timers waited for it: up to 10 s at a time beside a web browser, and
+Windows looked frozen.
+---
+ util/qemu-thread-posix.c | 22 ++++++++++++----------
+ 1 file changed, 12 insertions(+), 10 deletions(-)
+
+diff --git a/util/qemu-thread-posix.c b/util/qemu-thread-posix.c
+index 651df35..c1345d4 100644
+--- a/util/qemu-thread-posix.c
++++ b/util/qemu-thread-posix.c
+@@ -419,21 +419,23 @@ void qemu_thread_create(QemuThread *thread, const char *name,
+ 
+ #ifdef __riscos__
+     /*
+-     * Emulated CPUs go on MWC's worker cores, unless QEMU$MWC is 0.  Without
+-     * MWC UnixLib ignores this and they share core 0 with the main loop.
++     * Everything goes on MWC's worker cores, unless QEMU$MWC is 0. A thread
++     * on core 0 only runs in our task's turns, and hardly at all beside the
++     * window (ui/riscos.c). If it's there holding the big lock when the turn
++     * ends, the CPU and the timers wait for it: seconds, with a busy
++     * desktop. "call_rcu" did that. Without MWC UnixLib ignores this and all
++     * threads share core 0.
++     * Signals only come to threads on core 0.
+      */
+     {
+         const char *mwc = qemu_setting("MWC");
+         const char *io = qemu_setting("MWCIO");
+-        /* disc threads (which also unpack qcow2) too, unless QEMU$MWCIO is 0:
+-         * on core 0 they would only run in our task's turns */
++        bool disc = strcmp(name, "worker") == 0 ||
++                    strcmp(name, "disc writer") == 0;
++
+         pthread_attr_setmwc_np(&attr, !(mwc && *mwc == '0') &&
+-                                      (g_str_has_prefix(name, "CPU ") ||
+-                                       strcmp(name, "qemu_main") == 0 ||
+-                                       strcmp(name, "voodoo") == 0 ||
+-                                       (!(io && *io == '0') &&
+-                                        (strcmp(name, "worker") == 0 ||
+-                                         strcmp(name, "disc writer") == 0))));
++                                      !(disc && io && *io == '0') &&
++                                      strcmp(name, "signalfd_compat") != 0);
+     }
+ #endif
+ 
+-- 
+2.43.0
+

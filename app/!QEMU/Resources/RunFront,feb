@@ -1,0 +1,4 @@
+| Resources.RunFront for !QEMU - the Choices window. %0, if there, is the
+| file name of one of <Choices$Write>.QEMU.Machines.
+WimpSlot -min 1024K -max 1024K
+Run <QEMU$Dir>.Front %0

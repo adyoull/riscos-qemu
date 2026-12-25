@@ -1,0 +1,178 @@
+From 87f706555c9dff821b81787a398aadf6779cf3c9 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 11:52:36 +0000
+Subject: [PATCH 03/34] RISC OS: timed screenshots for unattended runs; disc
+ threads on MWC as an option
+
+---
+ include/ui/timed-shots.h |  5 +++
+ system/main.c            |  2 +
+ ui/meson.build           |  1 +
+ ui/timed-shots.c         | 93 ++++++++++++++++++++++++++++++++++++++++
+ util/qemu-thread-posix.c |  8 +++-
+ 5 files changed, 107 insertions(+), 2 deletions(-)
+ create mode 100644 include/ui/timed-shots.h
+ create mode 100644 ui/timed-shots.c
+
+diff --git a/include/ui/timed-shots.h b/include/ui/timed-shots.h
+new file mode 100644
+index 0000000..5f5dd57
+--- /dev/null
++++ b/include/ui/timed-shots.h
+@@ -0,0 +1,5 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef UI_TIMED_SHOTS_H
++#define UI_TIMED_SHOTS_H
++void timed_shots_init(void);
++#endif
+diff --git a/system/main.c b/system/main.c
+index b8f7157..f440ff7 100644
+--- a/system/main.c
++++ b/system/main.c
+@@ -27,6 +27,7 @@
+ #include "qemu/main-loop.h"
+ #include "system/replay.h"
+ #include "system/system.h"
++#include "ui/timed-shots.h"
+ 
+ #ifdef CONFIG_SDL
+ /*
+@@ -69,6 +70,7 @@ int (*qemu_main)(void) = os_darwin_cfrunloop_main;
+ int main(int argc, char **argv)
+ {
+     qemu_init(argc, argv);
++    timed_shots_init();
+ 
+     /*
+      * qemu_init acquires the BQL and replay mutex lock. BQL is acquired when
+diff --git a/ui/meson.build b/ui/meson.build
+index 6371422..28483e4 100644
+--- a/ui/meson.build
++++ b/ui/meson.build
+@@ -1,4 +1,5 @@
+ system_ss.add(pixman)
++system_ss.add(when: pixman, if_true: files('timed-shots.c'))
+ system_ss.add(png)
+ system_ss.add(files(
+   'clipboard.c',
+diff --git a/ui/timed-shots.c b/ui/timed-shots.c
+new file mode 100644
+index 0000000..bdae06f
+--- /dev/null
++++ b/ui/timed-shots.c
+@@ -0,0 +1,93 @@
++/*
++ * Unattended test runs: QEMU$Shots = "SECS COUNT PREFIX" writes the guest's
++ * screen to PREFIX<n>/ppm every SECS seconds if it changed, prints a line
++ * for each, and quits after COUNT.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/timer.h"
++#include "ui/console.h"
++#include "ui/surface.h"
++#include "system/runstate.h"
++#include "system/system.h"
++#include "ui/timed-shots.h"
++
++static QEMUTimer *timer;
++static int secs, count, n;
++static char prefix[256];
++static int64_t start;
++static uint32_t last_sum;
++
++static void timed_shot(void *opaque)
++{
++    QemuConsole *con = qemu_console_lookup_by_index(0);
++    DisplaySurface *s;
++    pixman_image_t *im;
++    uint32_t sum = 2166136261u;
++    int w = 0, h = 0, x, y;
++
++    n++;
++    if (con) {
++        graphic_hw_update(con);
++        s = qemu_console_surface(con);
++        w = surface_width(s);
++        h = surface_height(s);
++        im = pixman_image_create_bits(PIXMAN_x8r8g8b8, w, h, NULL, 0);
++        pixman_image_composite(PIXMAN_OP_SRC, (s)->image, NULL, im,
++                               0, 0, 0, 0, 0, 0, w, h);
++        for (y = 0; y < h; y++) {
++            uint32_t *p = pixman_image_get_data(im) +
++                          y * (pixman_image_get_stride(im) / 4);
++            for (x = 0; x < w; x++) {
++                sum = (sum ^ (p[x] & 0xffffff)) * 16777619u;
++            }
++        }
++        if (sum != last_sum) {
++            char *name = g_strdup_printf("%s%03d.ppm", prefix, n);
++            FILE *f = fopen(name, "wb");
++            uint8_t *row = g_malloc(w * 3);
++
++            if (f) {
++                fprintf(f, "P6\n%d %d\n255\n", w, h);
++                for (y = 0; y < h; y++) {
++                    uint32_t *p = pixman_image_get_data(im) +
++                                  y * (pixman_image_get_stride(im) / 4);
++                    for (x = 0; x < w; x++) {
++                        row[x * 3] = p[x] >> 16;
++                        row[x * 3 + 1] = p[x] >> 8;
++                        row[x * 3 + 2] = p[x];
++                    }
++                    fwrite(row, 3, w, f);
++                }
++                fclose(f);
++            }
++            g_free(row);
++            g_free(name);
++        }
++        pixman_image_unref(im);
++    }
++    printf("shot %d at %.2f s: %dx%d sum %08x%s\n", n,
++           (get_clock() - start) / 1e9, w, h, sum,
++           sum == last_sum ? " same" : "");
++    fflush(stdout);
++    last_sum = sum;
++    if (n >= count) {
++        qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_QMP_QUIT);
++        return;
++    }
++    timer_mod(timer, start / SCALE_MS + (int64_t)(n + 1) * secs * 1000);
++}
++
++void timed_shots_init(void)
++{
++    const char *e = getenv("QEMU$Shots");
++
++    if (!e || sscanf(e, "%d %d %255s", &secs, &count, prefix) != 3 ||
++        secs < 1) {
++        return;
++    }
++    start = get_clock();
++    timer = timer_new_ms(QEMU_CLOCK_REALTIME, timed_shot, NULL);
++    timer_mod(timer, start / SCALE_MS + secs * 1000);
++}
+diff --git a/util/qemu-thread-posix.c b/util/qemu-thread-posix.c
+index 7a51dca..0aaf7bf 100644
+--- a/util/qemu-thread-posix.c
++++ b/util/qemu-thread-posix.c
+@@ -423,8 +423,12 @@ void qemu_thread_create(QemuThread *thread, const char *name,
+      */
+     {
+         const char *mwc = getenv("QEMU$MWC");
+-        pthread_attr_setmwc_np(&attr, g_str_has_prefix(name, "CPU ") &&
+-                                      !(mwc && *mwc == '0'));
++        const char *io = getenv("QEMU$MWCIO");
++        /* QEMU$MWCIO 1: disc threads (which also unpack qcow2) as well */
++        pthread_attr_setmwc_np(&attr, !(mwc && *mwc == '0') &&
++                                      (g_str_has_prefix(name, "CPU ") ||
++                                       (io && *io == '1' &&
++                                        strcmp(name, "worker") == 0)));
+     }
+ #endif
+ 
+-- 
+2.43.0
+

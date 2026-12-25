@@ -1,0 +1,900 @@
+From 6d00b68d668128ba625c53f591b0ae9b7351694f Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:25:59 +0000
+Subject: [PATCH 11/34] target/i386: quick paths for everyday x87 arithmetic
+
+Normal numbers, to nearest or towards zero, at any precision, with integers;
+bit for bit and flag for flag as a real x87 (60 million random cases of each
+operation). softfloat keeps the rest.
+---
+ target/i386/tcg/fpu_helper.c | 251 ++++++++++++++++----
+ target/i386/tcg/x87-fast.h   | 427 +++++++++++++++++++++++++++++++++++
+ 2 files changed, 637 insertions(+), 41 deletions(-)
+ create mode 100644 target/i386/tcg/x87-fast.h
+
+diff --git a/target/i386/tcg/fpu_helper.c b/target/i386/tcg/fpu_helper.c
+index b3b2382..aaa8b63 100644
+--- a/target/i386/tcg/fpu_helper.c
++++ b/target/i386/tcg/fpu_helper.c
+@@ -27,6 +27,7 @@
+ #include "fpu/softfloat.h"
+ #include "fpu/softfloat-macros.h"
+ #include "helper-tcg.h"
++#include "x87-fast.h"
+ #include "access.h"
+ 
+ /* float macros */
+@@ -218,10 +219,91 @@ static void merge_exception_flags(CPUX86State *env, int old_flags)
+                        (new_flags & float_flag_input_denormal_used ? FPUS_DE : 0)));
+ }
+ 
+-static inline floatx80 helper_fdiv(CPUX86State *env, floatx80 a, floatx80 b)
++/* The everyday cases (x87-fast.h) round to nearest or towards zero. */
++static inline bool x87_quick(CPUX86State *env)
+ {
+-    int old_flags = save_exception_flags(env);
+-    floatx80 ret = floatx80_div(a, b, &env->fp_status);
++    FloatRoundMode mode = get_float_rounding_mode(&env->fp_status);
++
++    return mode == float_round_nearest_even || mode == float_round_to_zero;
++}
++
++static inline unsigned x87_chop(CPUX86State *env)
++{
++    return get_float_rounding_mode(&env->fp_status) == float_round_to_zero ?
++           X87_CHOP : 0;
++}
++
++static inline unsigned x87_how(CPUX86State *env)
++{
++    switch (get_floatx80_rounding_precision(&env->fp_status)) {
++    case floatx80_precision_s:
++        return X87_SINGLE | x87_chop(env);
++    case floatx80_precision_d:
++        return X87_DOUBLE | x87_chop(env);
++    default:
++        return X87_EXTENDED | x87_chop(env);
++    }
++}
++
++static inline void x87_done(CPUX86State *env, bool inexact)
++{
++    fpu_set_exception(env, inexact ? FPUS_PE : 0);
++}
++
++/* FIST: programs in C set it to chop for each one. */
++static inline bool x87_fist(CPUX86State *env, int64_t *ret, bool *inexact)
++{
++    return x87_quick(env) &&
++           x87_to_int(env->fpregs[env->fpstt].d, x87_chop(env), ret, inexact);
++}
++
++static floatx80 do_fadd(CPUX86State *env, floatx80 a, floatx80 b,
++                        unsigned negate)
++{
++    bool inexact = false;
++    floatx80 ret;
++    int old_flags;
++
++    if (x87_quick(env) &&
++        x87_add(a, b, negate, x87_how(env), &ret, &inexact)) {
++        x87_done(env, inexact);
++        return ret;
++    }
++    old_flags = save_exception_flags(env);
++    ret = negate ? floatx80_sub(a, b, &env->fp_status)
++                 : floatx80_add(a, b, &env->fp_status);
++    merge_exception_flags(env, old_flags);
++    return ret;
++}
++
++static floatx80 do_fmul(CPUX86State *env, floatx80 a, floatx80 b)
++{
++    bool inexact = false;
++    floatx80 ret;
++    int old_flags;
++
++    if (x87_quick(env) && x87_mul(a, b, x87_how(env), &ret, &inexact)) {
++        x87_done(env, inexact);
++        return ret;
++    }
++    old_flags = save_exception_flags(env);
++    ret = floatx80_mul(a, b, &env->fp_status);
++    merge_exception_flags(env, old_flags);
++    return ret;
++}
++
++static floatx80 helper_fdiv(CPUX86State *env, floatx80 a, floatx80 b)
++{
++    bool inexact = false;
++    int old_flags;
++    floatx80 ret;
++
++    if (x87_quick(env) && x87_div(a, b, x87_how(env), &ret, &inexact)) {
++        x87_done(env, inexact);
++        return ret;
++    }
++    old_flags = save_exception_flags(env);
++    ret = floatx80_div(a, b, &env->fp_status);
+     merge_exception_flags(env, old_flags);
+     return ret;
+ }
+@@ -240,12 +322,17 @@ static void fpu_raise_exception(CPUX86State *env, uintptr_t retaddr)
+ 
+ void helper_flds_FT0(CPUX86State *env, uint32_t val)
+ {
+-    int old_flags = save_exception_flags(env);
++    int old_flags;
+     union {
+         float32 f;
+         uint32_t i;
+     } u;
+ 
++    if (x87_from_f32(val, &FT0)) {
++        x87_done(env, false);
++        return;
++    }
++    old_flags = save_exception_flags(env);
+     u.i = val;
+     FT0 = float32_to_floatx80(u.f, &env->fp_status);
+     merge_exception_flags(env, old_flags);
+@@ -253,12 +340,17 @@ void helper_flds_FT0(CPUX86State *env, uint32_t val)
+ 
+ void helper_fldl_FT0(CPUX86State *env, uint64_t val)
+ {
+-    int old_flags = save_exception_flags(env);
++    int old_flags;
+     union {
+         float64 f;
+         uint64_t i;
+     } u;
+ 
++    if (x87_from_f64(val, &FT0)) {
++        x87_done(env, false);
++        return;
++    }
++    old_flags = save_exception_flags(env);
+     u.i = val;
+     FT0 = float64_to_floatx80(u.f, &env->fp_status);
+     merge_exception_flags(env, old_flags);
+@@ -271,13 +363,20 @@ void helper_fildl_FT0(CPUX86State *env, int32_t val)
+ 
+ void helper_flds_ST0(CPUX86State *env, uint32_t val)
+ {
+-    int old_flags = save_exception_flags(env);
++    int old_flags;
+     int new_fpstt;
+     union {
+         float32 f;
+         uint32_t i;
+     } u;
+ 
++    if (x87_from_f32(val, &env->fpregs[(env->fpstt - 1) & 7].d)) {
++        env->fpstt = (env->fpstt - 1) & 7;
++        env->fptags[env->fpstt] = 0; /* validate stack entry */
++        x87_done(env, false);
++        return;
++    }
++    old_flags = save_exception_flags(env);
+     new_fpstt = (env->fpstt - 1) & 7;
+     u.i = val;
+     env->fpregs[new_fpstt].d = float32_to_floatx80(u.f, &env->fp_status);
+@@ -288,13 +387,20 @@ void helper_flds_ST0(CPUX86State *env, uint32_t val)
+ 
+ void helper_fldl_ST0(CPUX86State *env, uint64_t val)
+ {
+-    int old_flags = save_exception_flags(env);
++    int old_flags;
+     int new_fpstt;
+     union {
+         float64 f;
+         uint64_t i;
+     } u;
+ 
++    if (x87_from_f64(val, &env->fpregs[(env->fpstt - 1) & 7].d)) {
++        env->fpstt = (env->fpstt - 1) & 7;
++        env->fptags[env->fpstt] = 0; /* validate stack entry */
++        x87_done(env, false);
++        return;
++    }
++    old_flags = save_exception_flags(env);
+     new_fpstt = (env->fpstt - 1) & 7;
+     u.i = val;
+     env->fpregs[new_fpstt].d = float64_to_floatx80(u.f, &env->fp_status);
+@@ -338,12 +444,18 @@ void helper_fildll_ST0(CPUX86State *env, int64_t val)
+ 
+ uint32_t helper_fsts_ST0(CPUX86State *env)
+ {
+-    int old_flags = save_exception_flags(env);
++    bool inexact = false;
++    int old_flags;
+     union {
+         float32 f;
+         uint32_t i;
+     } u;
+ 
++    if (x87_quick(env) && x87_to_f32(ST0, x87_chop(env), &u.i, &inexact)) {
++        x87_done(env, inexact);
++        return u.i;
++    }
++    old_flags = save_exception_flags(env);
+     u.f = floatx80_to_float32(ST0, &env->fp_status);
+     merge_exception_flags(env, old_flags);
+     return u.i;
+@@ -351,12 +463,18 @@ uint32_t helper_fsts_ST0(CPUX86State *env)
+ 
+ uint64_t helper_fstl_ST0(CPUX86State *env)
+ {
+-    int old_flags = save_exception_flags(env);
++    bool inexact = false;
++    int old_flags;
+     union {
+         float64 f;
+         uint64_t i;
+     } u;
+ 
++    if (x87_quick(env) && x87_to_f64(ST0, x87_chop(env), &u.i, &inexact)) {
++        x87_done(env, inexact);
++        return u.i;
++    }
++    old_flags = save_exception_flags(env);
+     u.f = floatx80_to_float64(ST0, &env->fp_status);
+     merge_exception_flags(env, old_flags);
+     return u.i;
+@@ -364,9 +482,16 @@ uint64_t helper_fstl_ST0(CPUX86State *env)
+ 
+ int32_t helper_fist_ST0(CPUX86State *env)
+ {
+-    int old_flags = save_exception_flags(env);
++    bool inexact = false;
++    int64_t quick;
++    int old_flags;
+     int32_t val;
+ 
++    if (x87_fist(env, &quick, &inexact) && quick == (int16_t)quick) {
++        x87_done(env, inexact);
++        return quick;
++    }
++    old_flags = save_exception_flags(env);
+     val = floatx80_to_int32(ST0, &env->fp_status);
+     if (val != (int16_t)val) {
+         set_float_exception_flags(float_flag_invalid, &env->fp_status);
+@@ -378,9 +503,16 @@ int32_t helper_fist_ST0(CPUX86State *env)
+ 
+ int32_t helper_fistl_ST0(CPUX86State *env)
+ {
+-    int old_flags = save_exception_flags(env);
++    bool inexact = false;
++    int64_t quick;
++    int old_flags;
+     int32_t val;
+ 
++    if (x87_fist(env, &quick, &inexact) && quick == (int32_t)quick) {
++        x87_done(env, inexact);
++        return quick;
++    }
++    old_flags = save_exception_flags(env);
+     val = floatx80_to_int32(ST0, &env->fp_status);
+     if (get_float_exception_flags(&env->fp_status) & float_flag_invalid) {
+         val = 0x80000000;
+@@ -391,9 +523,16 @@ int32_t helper_fistl_ST0(CPUX86State *env)
+ 
+ int64_t helper_fistll_ST0(CPUX86State *env)
+ {
+-    int old_flags = save_exception_flags(env);
++    bool inexact = false;
++    int64_t quick;
++    int old_flags;
+     int64_t val;
+ 
++    if (x87_fist(env, &quick, &inexact)) {
++        x87_done(env, inexact);
++        return quick;
++    }
++    old_flags = save_exception_flags(env);
+     val = floatx80_to_int64(ST0, &env->fp_status);
+     if (get_float_exception_flags(&env->fp_status) & float_flag_invalid) {
+         val = 0x8000000000000000ULL;
+@@ -527,8 +666,16 @@ static const int fcom_ccval[4] = {0x0100, 0x4000, 0x0000, 0x4500};
+ 
+ void helper_fcom_ST0_FT0(CPUX86State *env)
+ {
+-    int old_flags = save_exception_flags(env);
++    int old_flags;
+     FloatRelation ret;
++    int quick;
++
++    if (x87_compare(ST0, FT0, &quick)) {
++        env->fpus = (env->fpus & ~0x4500) | fcom_ccval[quick + 1];
++        x87_done(env, false);
++        return;
++    }
++    old_flags = save_exception_flags(env);
+ 
+     ret = floatx80_compare(ST0, FT0, &env->fp_status);
+     env->fpus = (env->fpus & ~0x4500) | fcom_ccval[ret + 1];
+@@ -537,8 +684,16 @@ void helper_fcom_ST0_FT0(CPUX86State *env)
+ 
+ void helper_fucom_ST0_FT0(CPUX86State *env)
+ {
+-    int old_flags = save_exception_flags(env);
++    int old_flags;
+     FloatRelation ret;
++    int quick;
++
++    if (x87_compare(ST0, FT0, &quick)) {
++        env->fpus = (env->fpus & ~0x4500) | fcom_ccval[quick + 1];
++        x87_done(env, false);
++        return;
++    }
++    old_flags = save_exception_flags(env);
+ 
+     ret = floatx80_compare_quiet(ST0, FT0, &env->fp_status);
+     env->fpus = (env->fpus & ~0x4500) | fcom_ccval[ret + 1];
+@@ -549,9 +704,19 @@ static const int fcomi_ccval[4] = {CC_C, CC_Z, 0, CC_Z | CC_P | CC_C};
+ 
+ void helper_fcomi_ST0_FT0(CPUX86State *env)
+ {
+-    int old_flags = save_exception_flags(env);
++    int old_flags;
+     int eflags;
+     FloatRelation ret;
++    int quick;
++
++    if (x87_compare(ST0, FT0, &quick)) {
++        eflags = cpu_cc_compute_all(env) & ~(CC_Z | CC_P | CC_C);
++        CC_SRC = eflags | fcomi_ccval[quick + 1];
++        CC_OP = CC_OP_EFLAGS;
++        x87_done(env, false);
++        return;
++    }
++    old_flags = save_exception_flags(env);
+ 
+     ret = floatx80_compare(ST0, FT0, &env->fp_status);
+     eflags = cpu_cc_compute_all(env) & ~(CC_Z | CC_P | CC_C);
+@@ -562,9 +727,19 @@ void helper_fcomi_ST0_FT0(CPUX86State *env)
+ 
+ void helper_fucomi_ST0_FT0(CPUX86State *env)
+ {
+-    int old_flags = save_exception_flags(env);
++    int old_flags;
+     int eflags;
+     FloatRelation ret;
++    int quick;
++
++    if (x87_compare(ST0, FT0, &quick)) {
++        eflags = cpu_cc_compute_all(env) & ~(CC_Z | CC_P | CC_C);
++        CC_SRC = eflags | fcomi_ccval[quick + 1];
++        CC_OP = CC_OP_EFLAGS;
++        x87_done(env, false);
++        return;
++    }
++    old_flags = save_exception_flags(env);
+ 
+     ret = floatx80_compare_quiet(ST0, FT0, &env->fp_status);
+     eflags = cpu_cc_compute_all(env) & ~(CC_Z | CC_P | CC_C);
+@@ -575,30 +750,22 @@ void helper_fucomi_ST0_FT0(CPUX86State *env)
+ 
+ void helper_fadd_ST0_FT0(CPUX86State *env)
+ {
+-    int old_flags = save_exception_flags(env);
+-    ST0 = floatx80_add(ST0, FT0, &env->fp_status);
+-    merge_exception_flags(env, old_flags);
++    ST0 = do_fadd(env, ST0, FT0, 0);
+ }
+ 
+ void helper_fmul_ST0_FT0(CPUX86State *env)
+ {
+-    int old_flags = save_exception_flags(env);
+-    ST0 = floatx80_mul(ST0, FT0, &env->fp_status);
+-    merge_exception_flags(env, old_flags);
++    ST0 = do_fmul(env, ST0, FT0);
+ }
+ 
+ void helper_fsub_ST0_FT0(CPUX86State *env)
+ {
+-    int old_flags = save_exception_flags(env);
+-    ST0 = floatx80_sub(ST0, FT0, &env->fp_status);
+-    merge_exception_flags(env, old_flags);
++    ST0 = do_fadd(env, ST0, FT0, 0x8000);
+ }
+ 
+ void helper_fsubr_ST0_FT0(CPUX86State *env)
+ {
+-    int old_flags = save_exception_flags(env);
+-    ST0 = floatx80_sub(FT0, ST0, &env->fp_status);
+-    merge_exception_flags(env, old_flags);
++    ST0 = do_fadd(env, FT0, ST0, 0x8000);
+ }
+ 
+ void helper_fdiv_ST0_FT0(CPUX86State *env)
+@@ -615,30 +782,22 @@ void helper_fdivr_ST0_FT0(CPUX86State *env)
+ 
+ void helper_fadd_STN_ST0(CPUX86State *env, int st_index)
+ {
+-    int old_flags = save_exception_flags(env);
+-    ST(st_index) = floatx80_add(ST(st_index), ST0, &env->fp_status);
+-    merge_exception_flags(env, old_flags);
++    ST(st_index) = do_fadd(env, ST(st_index), ST0, 0);
+ }
+ 
+ void helper_fmul_STN_ST0(CPUX86State *env, int st_index)
+ {
+-    int old_flags = save_exception_flags(env);
+-    ST(st_index) = floatx80_mul(ST(st_index), ST0, &env->fp_status);
+-    merge_exception_flags(env, old_flags);
++    ST(st_index) = do_fmul(env, ST(st_index), ST0);
+ }
+ 
+ void helper_fsub_STN_ST0(CPUX86State *env, int st_index)
+ {
+-    int old_flags = save_exception_flags(env);
+-    ST(st_index) = floatx80_sub(ST(st_index), ST0, &env->fp_status);
+-    merge_exception_flags(env, old_flags);
++    ST(st_index) = do_fadd(env, ST(st_index), ST0, 0x8000);
+ }
+ 
+ void helper_fsubr_STN_ST0(CPUX86State *env, int st_index)
+ {
+-    int old_flags = save_exception_flags(env);
+-    ST(st_index) = floatx80_sub(ST0, ST(st_index), &env->fp_status);
+-    merge_exception_flags(env, old_flags);
++    ST(st_index) = do_fadd(env, ST0, ST(st_index), 0x8000);
+ }
+ 
+ void helper_fdiv_STN_ST0(CPUX86State *env, int st_index)
+@@ -2298,7 +2457,17 @@ void helper_fyl2x(CPUX86State *env)
+ 
+ void helper_fsqrt(CPUX86State *env)
+ {
+-    int old_flags = save_exception_flags(env);
++    int old_flags;
++    floatx80 quick;
++
++    /* Once the inexact flag is up, nobody can tell if this was. */
++    if (x87_quick(env) && (env->fpus & FPUS_PE) &&
++        x87_sqrt(ST0, x87_how(env), &quick)) {
++        ST0 = quick;
++        x87_done(env, false);
++        return;
++    }
++    old_flags = save_exception_flags(env);
+     if (floatx80_is_neg(ST0)) {
+         env->fpus &= ~0x4700;  /* (C3,C2,C1,C0) <-- 0000 */
+         env->fpus |= 0x400;
+diff --git a/target/i386/tcg/x87-fast.h b/target/i386/tcg/x87-fast.h
+new file mode 100644
+index 0000000..bb81f2c
+--- /dev/null
++++ b/target/i386/tcg/x87-fast.h
+@@ -0,0 +1,427 @@
++/*
++ * x87 arithmetic, the everyday cases, with integer and host arithmetic.
++ *
++ * softfloat unpacks to 128 bits and handles every case in one general
++ * path, which on a 32-bit host costs hundreds of instructions an operation.
++ * These functions do normal numbers (and most zeros), rounding to nearest
++ * or towards zero, at whichever precision the control word asks for; they
++ * give exactly what the x87 gives.  For anything else they return false and do nothing, and
++ * the caller goes to softfloat.  *inexact is set (never cleared) if the
++ * result was rounded.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++#ifndef I386_X87_FAST_H
++#define I386_X87_FAST_H
++
++#define X87_TOP (1ull << 63)
++
++/* Bits of the 64-bit mantissa below the precision. */
++enum { X87_EXTENDED = 0, X87_DOUBLE = 11, X87_SINGLE = 40 };
++/* Added to that: round towards zero */
++enum { X87_CHOP = 64 };
++
++static inline bool x87_normal(floatx80 a)
++{
++    return (uint32_t)(a.high & 0x7fff) - 1 < 0x7ffe && (a.low & X87_TOP);
++}
++
++static inline bool x87_zero(floatx80 a)
++{
++    return !(a.high & 0x7fff) && !a.low;
++}
++
++/* Round mant (top bit set) and the 64 bits below it. */
++static inline bool x87_round(unsigned sign, int exp, uint64_t mant,
++                             uint64_t rest, unsigned how, floatx80 *ret,
++                             bool *inexact)
++{
++    unsigned drop = how & 63;
++    bool up, lost;
++
++    if (exp < 1) {
++        return false;
++    }
++    if (drop == 0) {
++        lost = rest != 0;
++        up = (rest >> 63) && ((rest << 1) || (mant & 1)) && !(how & X87_CHOP);
++        mant += up;
++    } else {
++        uint64_t unit = 1ull << drop;
++        uint64_t low = mant & (unit - 1), half = unit >> 1;
++
++        lost = low || rest;
++        up = (low > half || (low == half && (rest || (mant & unit)))) &&
++             !(how & X87_CHOP);
++        mant -= low;
++        if (up) {
++            mant += unit;
++        }
++    }
++    if (up && mant == 0) {
++        mant = X87_TOP;
++        exp++;
++    }
++    if (exp > 0x7ffe) {
++        return false;
++    }
++    ret->low = mant;
++    ret->high = sign << 15 | exp;
++    *inexact |= lost;
++    return true;
++}
++
++static inline bool x87_mul(floatx80 a, floatx80 b, unsigned how,
++                           floatx80 *ret, bool *inexact)
++{
++    unsigned sign = (a.high ^ b.high) >> 15;
++    int exp;
++    uint64_t hi, lo, m1, m2;
++    uint32_t a1, a0, b1, b0;
++
++    if (!x87_normal(a) || !x87_normal(b)) {
++        if ((x87_zero(a) || x87_normal(a)) && (x87_zero(b) || x87_normal(b))) {
++            ret->low = 0;
++            ret->high = sign << 15;
++            return true;
++        }
++        return false;
++    }
++    exp = (a.high & 0x7fff) + (b.high & 0x7fff) - 0x3ffe;
++    a1 = a.low >> 32, a0 = a.low, b1 = b.low >> 32, b0 = b.low;
++    lo = (uint64_t)a0 * b0;
++    m1 = (uint64_t)a1 * b0 + (lo >> 32);
++    m2 = (uint64_t)a0 * b1 + (uint32_t)m1;
++    hi = (uint64_t)a1 * b1 + (m1 >> 32) + (m2 >> 32);
++    lo = m2 << 32 | (uint32_t)lo;
++    if (!(hi & X87_TOP)) {
++        hi = hi << 1 | lo >> 63;
++        lo <<= 1;
++        exp--;
++    }
++    return x87_round(sign, exp, hi, lo, how, ret, inexact);
++}
++
++/* a + b, or a - b with negate 0x8000 */
++static inline bool x87_add(floatx80 a, floatx80 b, unsigned negate,
++                           unsigned how, floatx80 *ret, bool *inexact)
++{
++    unsigned sign;
++    int exp, d;
++    uint64_t hi, lo, bh, bl;
++
++    b.high ^= negate;
++    if (!x87_normal(a) || !x87_normal(b)) {
++        if (x87_zero(b) && x87_normal(a)) {
++            return x87_round(a.high >> 15, a.high & 0x7fff, a.low, 0, how,
++                             ret, inexact);
++        }
++        if (x87_zero(a) && x87_normal(b)) {
++            return x87_round(b.high >> 15, b.high & 0x7fff, b.low, 0, how,
++                             ret, inexact);
++        }
++        return false;
++    }
++    d = (a.high & 0x7fff) - (b.high & 0x7fff);
++    if (d < 0 || (d == 0 && a.low < b.low)) {
++        floatx80 t = a;
++        a = b;
++        b = t;
++        d = -d;
++    }
++    sign = a.high >> 15;
++    exp = a.high & 0x7fff;
++    hi = a.low;
++    if (d == 0) {
++        bh = b.low;
++        bl = 0;
++    } else if (d < 64) {
++        bh = b.low >> d;
++        bl = b.low << (64 - d);
++    } else {
++        bh = 0;
++        bl = d == 64 ? b.low : d == 65 ? b.low >> 1 | (b.low & 1) : 1;
++    }
++    if (!((a.high ^ b.high) & 0x8000)) {
++        hi += bh;
++        lo = bl;
++        if (hi < bh) {
++            lo = hi << 63 | lo >> 1 | (lo & 1);
++            hi = hi >> 1 | X87_TOP;
++            exp++;
++        }
++    } else {
++        lo = -bl;
++        hi = hi - bh - (bl != 0);
++        if (!(hi & X87_TOP)) {
++            int s;
++
++            if (hi == 0) {
++                if (lo == 0) {
++                    ret->low = 0;
++                    ret->high = 0;
++                    return true;
++                }
++                hi = lo;
++                lo = 0;
++                exp -= 64;
++            }
++            s = clz64(hi);
++            if (s) {
++                hi = hi << s | lo >> (64 - s);
++                lo <<= s;
++                exp -= s;
++            }
++        }
++    }
++    return x87_round(sign, exp, hi, lo, how, ret, inexact);
++}
++
++/* For these two, @how is only the direction. */
++static inline bool x87_to_f64(floatx80 a, unsigned how, uint64_t *ret,
++                              bool *inexact)
++{
++    int exp;
++
++    if (!x87_normal(a)) {
++        *ret = (uint64_t)(a.high >> 15) << 63;
++        return x87_zero(a);
++    }
++    exp = (a.high & 0x7fff) - 0x3fff + 0x3ff;
++    if (exp < 1 || exp > 0x7fd ||
++        !x87_round(a.high >> 15, a.high & 0x7fff, a.low, 0,
++                   X87_DOUBLE | (how & X87_CHOP), &a, inexact)) {
++        return false;
++    }
++    exp = (a.high & 0x7fff) - 0x3fff + 0x3ff;
++    *ret = (uint64_t)(a.high >> 15) << 63 | (uint64_t)exp << 52 |
++           (a.low & ~X87_TOP) >> 11;
++    return true;
++}
++
++static inline bool x87_to_f32(floatx80 a, unsigned how, uint32_t *ret,
++                              bool *inexact)
++{
++    int exp;
++
++    if (!x87_normal(a)) {
++        *ret = (uint32_t)(a.high >> 15) << 31;
++        return x87_zero(a);
++    }
++    exp = (a.high & 0x7fff) - 0x3fff + 0x7f;
++    if (exp < 1 || exp > 0xfd ||
++        !x87_round(a.high >> 15, a.high & 0x7fff, a.low, 0,
++                   X87_SINGLE | (how & X87_CHOP), &a, inexact)) {
++        return false;
++    }
++    exp = (a.high & 0x7fff) - 0x3fff + 0x7f;
++    *ret = (uint32_t)(a.high >> 15) << 31 | (uint32_t)exp << 23 |
++           (uint32_t)((a.low & ~X87_TOP) >> 40);
++    return true;
++}
++
++static inline bool x87_from_f64(uint64_t v, floatx80 *ret)
++{
++    unsigned exp = (v >> 52) & 0x7ff, sign = v >> 63;
++
++    if (exp - 1 >= 0x7fe) {
++        ret->low = 0;
++        ret->high = sign << 15;
++        return !(v << 1);
++    }
++    ret->low = X87_TOP | v << 11;
++    ret->high = sign << 15 | (exp - 0x3ff + 0x3fff);
++    return true;
++}
++
++static inline bool x87_from_f32(uint32_t v, floatx80 *ret)
++{
++    unsigned exp = (v >> 23) & 0xff, sign = v >> 31;
++
++    if (exp - 1 >= 0xfe) {
++        ret->low = 0;
++        ret->high = sign << 15;
++        return !(v << 1);
++    }
++    ret->low = (uint64_t)(v << 8 | 0x80000000u) << 32;
++    ret->high = sign << 15 | (exp - 0x7f + 0x3fff);
++    return true;
++}
++
++/* -1, 0 or 1, as FloatRelation */
++static inline bool x87_compare(floatx80 a, floatx80 b, int *ret)
++{
++    bool za = x87_zero(a), zb = x87_zero(b);
++    int neg = a.high >> 15;
++
++    if ((!za && !x87_normal(a)) || (!zb && !x87_normal(b))) {
++        return false;
++    }
++    if (za && zb) {
++        *ret = 0;
++    } else if (!za && !zb && !((a.high ^ b.high) & 0x8000)) {
++        int r = a.high != b.high ? (a.high > b.high ? 1 : -1) :
++                a.low != b.low ? (a.low > b.low ? 1 : -1) : 0;
++        *ret = neg ? -r : r;
++    } else if (za) {
++        *ret = b.high >> 15 ? 1 : -1;
++    } else {
++        *ret = neg ? -1 : 1;
++    }
++    return true;
++}
++
++/* To an integer, to nearest or towards zero. */
++static inline bool x87_to_int(floatx80 a, bool chop, int64_t *ret,
++                              bool *inexact)
++{
++    int shift = 0x3fff + 63 - (a.high & 0x7fff);
++    uint64_t v = 0, rest;
++
++    if (!x87_normal(a)) {
++        *ret = 0;
++        return x87_zero(a);
++    }
++    if (shift < 1) {
++        return false;
++    }
++    if (shift < 64) {
++        v = a.low >> shift;
++        rest = a.low << (64 - shift);
++    } else {
++        rest = shift == 64 ? a.low : 1;
++    }
++    *inexact |= rest != 0;
++    if (!chop && (rest >> 63) && ((rest << 1) || (v & 1))) {
++        v++;
++        if (v & X87_TOP) {
++            return false;
++        }
++    }
++    *ret = a.high & 0x8000 ? -v : v;
++    return true;
++}
++
++/*
++ * To the host's double, if it's exact.  Within these exponents no root
++ * can leave double's (or, for X87_SINGLE, single's) normal range.
++ */
++static inline bool x87_to_host(floatx80 a, unsigned drop, double *ret)
++{
++    int exp = (a.high & 0x7fff) - 0x3fff;
++    int most = drop == X87_SINGLE ? 60 : 500;
++    union {
++        uint64_t i;
++        double d;
++    } u;
++
++    if (drop == X87_EXTENDED || !x87_normal(a) ||
++        (a.low & ((1ull << drop) - 1)) || exp > most || exp < -most) {
++        return false;
++    }
++    u.i = (uint64_t)(a.high >> 15) << 63 | (uint64_t)(exp + 0x3ff) << 52 |
++          (a.low & ~X87_TOP) >> 11;
++    *ret = u.d;
++    return true;
++}
++
++static inline floatx80 x87_from_host(double d, unsigned drop)
++{
++    floatx80 ret;
++    union {
++        uint64_t i;
++        double d;
++    } u;
++
++    /* Twice rounded, but double has the bits to spare for that. */
++    u.d = drop == X87_SINGLE ? (double)(float)d : d;
++    x87_from_f64(u.i, &ret);
++    return ret;
++}
++
++/*
++ * One 32-bit digit of a long division: *rem:next / b, where *rem < b and b
++ * has its top bit set; inv is about 2^32 / b.  The guess can be a little
++ * out either way.
++ */
++static inline uint32_t x87_digit(uint64_t *rem, uint32_t next, uint64_t b,
++                                 double inv)
++{
++    double guess = (double)*rem * inv;
++    uint32_t q = guess >= 4294967295.0 ? 0xffffffffu : (uint32_t)guess;
++    /* 96 bits: (*rem << 32 | next) - q * b */
++    uint64_t low = (uint64_t)q * (uint32_t)b;
++    uint64_t high = (uint64_t)q * (uint32_t)(b >> 32) + (low >> 32);
++    uint64_t p = high << 32 | (uint32_t)low;
++    uint64_t n = *rem << 32 | next;
++    int32_t top = (uint32_t)(*rem >> 32) - (uint32_t)(high >> 32) - (n < p);
++    uint64_t r = n - p;
++
++    while (top < 0) {
++        q--;
++        r += b;
++        top += r < b;
++    }
++    while (top > 0 || r >= b) {
++        q++;
++        top -= r < b;
++        r -= b;
++    }
++    *rem = r;
++    return q;
++}
++
++static inline bool x87_div(floatx80 a, floatx80 b, unsigned how,
++                           floatx80 *ret, bool *inexact)
++{
++    unsigned sign = (a.high ^ b.high) >> 15;
++    int exp = (a.high & 0x7fff) - (b.high & 0x7fff) + 0x3fff;
++    uint64_t rem, q, rest;
++    uint32_t next = 0;
++    double inv;
++
++    if (!x87_normal(b)) {
++        return false;
++    }
++    if (!x87_normal(a)) {
++        ret->low = 0;
++        ret->high = sign << 15;
++        return x87_zero(a);
++    }
++    rem = a.low;
++    if (rem >= b.low) {
++        next = (uint32_t)rem << 31;
++        rem >>= 1;
++    } else {
++        exp--;
++    }
++    inv = 4294967296.0 / (double)b.low;
++    q = (uint64_t)x87_digit(&rem, next, b.low, inv) << 32;
++    q |= x87_digit(&rem, 0, b.low, inv);
++    /* Below that, only: nothing, under half, half or over half. */
++    if (rem == 0) {
++        rest = 0;
++    } else if (rem == b.low - rem) {
++        rest = X87_TOP;
++    } else {
++        rest = rem > b.low - rem ? X87_TOP | 1 : 1;
++    }
++    return x87_round(sign, exp, q, rest, how, ret, inexact);
++}
++
++/*
++ * If it was inexact isn't known: only for when that doesn't matter.
++ * And only to nearest.
++ */
++static inline bool x87_sqrt(floatx80 a, unsigned drop, floatx80 *ret)
++{
++    double x;
++
++    if ((a.high & 0x8000) || (drop & X87_CHOP) || !x87_to_host(a, drop, &x)) {
++        return false;
++    }
++    *ret = x87_from_host(__builtin_sqrt(x), drop);
++    return true;
++}
++
++#endif
+-- 
+2.43.0
+

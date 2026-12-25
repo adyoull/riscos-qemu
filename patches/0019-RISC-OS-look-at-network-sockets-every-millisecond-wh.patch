@@ -1,0 +1,95 @@
+From 42ef091ea7cdd767abb555868e7f540b7a1e8baa Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 20:38:38 +0000
+Subject: [PATCH 19/34] RISC OS: look at network sockets every millisecond
+ while they're busy
+
+For user networking (libslirp). The main loop otherwise looks at anything
+but event notifiers and timers every 10 ms.
+---
+ include/qemu/timer.h |  5 +++++
+ net/slirp.c          |  7 +++++++
+ util/qemu-timer.c    | 14 ++++++++++++--
+ 3 files changed, 24 insertions(+), 2 deletions(-)
+
+diff --git a/include/qemu/timer.h b/include/qemu/timer.h
+index 07c4d22..58e08d8 100644
+--- a/include/qemu/timer.h
++++ b/include/qemu/timer.h
+@@ -769,6 +769,11 @@ int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout);
+ #if defined(__riscos__) || defined(TEST_RISCOS_IO)
+ /* Wake a thread that sleeps in qemu_poll_ns to look again. */
+ void qemu_poll_kick(void);
++/*
++ * Network sockets are being polled, and data went through them just now if
++ * @active: for a while, look for more every millisecond.
++ */
++void qemu_poll_sockets(bool active);
+ #endif
+ 
+ /**
+diff --git a/net/slirp.c b/net/slirp.c
+index 120eef6..37c11f8 100644
+--- a/net/slirp.c
++++ b/net/slirp.c
+@@ -335,6 +335,10 @@ static int net_slirp_add_poll(slirp_os_socket fd, int events, void *opaque)
+     };
+     int idx = pollfds->len;
+     g_array_append_val(pollfds, pfd);
++#if defined(__riscos__) || defined(TEST_RISCOS_IO)
++    /* A connection being made, or with something to send. */
++    qemu_poll_sockets(events & SLIRP_POLL_OUT);
++#endif
+     return idx;
+ }
+ 
+@@ -365,6 +369,9 @@ static int net_slirp_get_revents(int idx, void *opaque)
+ {
+     GArray *pollfds = opaque;
+ 
++#if defined(__riscos__) || defined(TEST_RISCOS_IO)
++    qemu_poll_sockets(g_array_index(pollfds, GPollFD, idx).revents != 0);
++#endif
+     return slirp_gio_to_poll(g_array_index(pollfds, GPollFD, idx).revents);
+ }
+ 
+diff --git a/util/qemu-timer.c b/util/qemu-timer.c
+index 67af38d..522fbe9 100644
+--- a/util/qemu-timer.c
++++ b/util/qemu-timer.c
+@@ -328,12 +328,21 @@ int qemu_timeout_ns_to_ms(int64_t ns)
+  * UnixLib's poll waits by giving up the task's turn again and again, which
+  * is coarse (a guest's clock ticks come late) and costs SWIs.  So look, then
+  * sleep on a condition until the next timer; event notifiers signal it.
+- * Anything else that becomes ready is seen within 10 ms.
++ * Anything else that becomes ready is seen within 10 ms, or 1 ms while
++ * there's traffic on the network's sockets.
+  */
+ static pthread_mutex_t kick_lock = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_cond_t kick_cond;
+ static pthread_once_t kick_once = PTHREAD_ONCE_INIT;
+ static unsigned kick_count;
++static int64_t sockets_until;     /* the main loop only */
++
++void qemu_poll_sockets(bool active)
++{
++    if (active) {
++        sockets_until = get_clock() + 100 * SCALE_MS;
++    }
++}
+ 
+ static void kick_init(void)
+ {
+@@ -372,7 +381,8 @@ static int riscos_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
+         if (r != 0 || now >= end) {
+             return r;
+         }
+-        now = MIN(end, now + 10 * SCALE_MS);
++        now = MIN(end, now + (now < sockets_until ?
++                              SCALE_MS : 10 * SCALE_MS));
+         pthread_mutex_lock(&kick_lock);
+         while (kick_count == seen && get_clock() < now) {
+             struct timespec ts = { now / NANOSECONDS_PER_SECOND,
+-- 
+2.43.0
+

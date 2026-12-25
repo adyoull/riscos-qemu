@@ -1,0 +1,2 @@
+Set QEMU$Dir <Obey$Dir>
+IconSprites <QEMU$Dir>.!Sprites

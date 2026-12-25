@@ -1,0 +1,81 @@
+From 8b36d5c0e2e73b0b3d8b74edec6d038b4b1e664f Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 12:10:14 +0000
+Subject: [PATCH 25/34] cirrus: copy a line at a time
+
+Games copy whole screens this way; a byte at a time was 14% of Age of
+Empires' time.
+---
+ hw/display/cirrus_vga.c     | 34 ++++++++++++++++++++++++++++++++++
+ hw/display/cirrus_vga_rop.h |  7 +++++++
+ 2 files changed, 41 insertions(+)
+
+diff --git a/hw/display/cirrus_vga.c b/hw/display/cirrus_vga.c
+index ef08694..2a62c49 100644
+--- a/hw/display/cirrus_vga.c
++++ b/hw/display/cirrus_vga.c
+@@ -324,9 +324,43 @@ static inline uint32_t cirrus_src32(CirrusVGAState *s, uint32_t srcaddr)
+ #define ROP_FN(d, s) ~(d)
+ #include "cirrus_vga_rop.h"
+ 
++/*
++ * A plain copy of one line, all at once. False if it has to go byte by
++ * byte: it wraps, or it runs on from its own output.
++ */
++static bool cirrus_copy_line(CirrusVGAState *s, uint32_t dst, uint32_t src,
++                             uint32_t len)
++{
++    uint32_t mask = s->cirrus_addr_mask;
++    uint8_t *d, *from;
++
++    dst &= mask;
++    if (len > mask || dst + len > mask + 1) {
++        return false;
++    }
++    d = &s->vga.vram_ptr[dst];
++    if (s->cirrus_srccounter) {
++        src &= CIRRUS_BLTBUFSIZE - 1;
++        if (src + len > CIRRUS_BLTBUFSIZE) {
++            return false;
++        }
++        from = &s->cirrus_bltbuf[src];
++    } else {
++        src &= mask;
++        if (src + len > mask + 1 || (dst > src && dst - src < len)) {
++            return false;
++        }
++        from = &s->vga.vram_ptr[src];
++    }
++    memmove(d, from, len);
++    return true;
++}
++
+ #define ROP_NAME src
+ #define ROP_FN(d, s) s
++#define ROP_COPY
+ #include "cirrus_vga_rop.h"
++#undef ROP_COPY
+ 
+ #define ROP_NAME 1
+ #define ROP_FN(d, s) ~0
+diff --git a/hw/display/cirrus_vga_rop.h b/hw/display/cirrus_vga_rop.h
+index 0841b9e..c1b11c2 100644
+--- a/hw/display/cirrus_vga_rop.h
++++ b/hw/display/cirrus_vga_rop.h
+@@ -91,6 +91,13 @@ glue(cirrus_bitblt_rop_fwd_, ROP_NAME)(CirrusVGAState *s,
+     }
+ 
+     for (y = 0; y < bltheight; y++) {
++#ifdef ROP_COPY
++        if (cirrus_copy_line(s, dstaddr, srcaddr, bltwidth)) {
++            dstaddr += bltwidth + dstpitch;
++            srcaddr += bltwidth + srcpitch;
++            continue;
++        }
++#endif
+         for (x = 0; x < bltwidth; x++) {
+             ROP_OP(s, dstaddr, cirrus_src(s, srcaddr));
+             dstaddr++;
+-- 
+2.43.0
+

@@ -1,0 +1,149 @@
+From d135aaa180111a6a0e93d9d8d9860ff6d54fc426 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 16:06:15 +0000
+Subject: [PATCH 30/34] i8254: owed ticks mustn't overflow the guest's stack
+
+Windows 95 takes the next tick inside its handler for the last. After a pause
+of 80 ms or so, a thousand ticks a second handed over one after another
+overflowed its stack, and the PC reset. The guest's stack pointer at each tick
+now tells how many it hasn't finished with.
+---
+ hw/i386/x86-cpu.c                 |  2 ++
+ hw/intc/i8259.c                   |  1 +
+ hw/timer/i8254.c                  | 39 +++++++++++++++++++++++++++++--
+ include/hw/isa/i8259_internal.h   |  2 ++
+ include/hw/timer/i8254_internal.h |  2 ++
+ 5 files changed, 44 insertions(+), 2 deletions(-)
+
+diff --git a/hw/i386/x86-cpu.c b/hw/i386/x86-cpu.c
+index 1a86a85..6fccbaf 100644
+--- a/hw/i386/x86-cpu.c
++++ b/hw/i386/x86-cpu.c
+@@ -28,6 +28,7 @@
+ #include "hw/i386/x86.h"
+ #include "target/i386/cpu.h"
+ #include "hw/intc/i8259.h"
++#include "hw/isa/i8259_internal.h"
+ #include "hw/irq.h"
+ #include "system/kvm.h"
+ 
+@@ -82,6 +83,7 @@ int cpu_get_pic_interrupt(CPUX86State *env)
+         }
+     }
+ 
++    pic_cpu_sp = env->hflags & HF_CPL_MASK ? 0 : env->regs[R_ESP];
+     intno = pic_read_irq(isa_pic);
+     return intno;
+ }
+diff --git a/hw/intc/i8259.c b/hw/intc/i8259.c
+index 2f3d93d..e13c65c 100644
+--- a/hw/intc/i8259.c
++++ b/hw/intc/i8259.c
+@@ -156,6 +156,7 @@ static void pic_set_irq(void *opaque, int irq, int level)
+ /* acknowledge interrupt 'irq' */
+ void (*pic_irq0_taken)(void *opaque);
+ void *pic_irq0_taken_opaque;
++uint32_t pic_cpu_sp;
+ 
+ static void pic_intack(PICCommonState *s, int irq)
+ {
+diff --git a/hw/timer/i8254.c b/hw/timer/i8254.c
+index f29ff06..73f412c 100644
+--- a/hw/timer/i8254.c
++++ b/hw/timer/i8254.c
+@@ -290,6 +290,38 @@ static void pit_irq_timer_update(PITChannelState *s, int64_t current_time)
+  */
+ #define PIT_OWED_MAX(s) (PIT_FREQ / 4 / (s)->count + 1)     /* 1/4 second */
+ 
++/*
++ * Windows 95 lets the next tick in before it has finished with the last, so
++ * ticks that go in one after another pile up on its stack: 80 or so overflow
++ * it, and the PC resets. The stack pointer at each tick tells how many are
++ * unfinished. Up to PIT_DEEP the next goes straight in; up to PIT_DEEPER one
++ * goes in when the timer runs; and after that one every 10 ms, should it be
++ * something else that looks the same.
++ */
++#define PIT_DEEP    4
++#define PIT_DEEPER  16
++
++static void pit_depth(PITChannelState *s, uint32_t sp)
++{
++    unsigned n = s->depth;
++
++    if (!sp) {                  /* it was in the program */
++        s->depth = 0;
++        return;
++    }
++    while (n && sp >= s->sp[n - 1]) {
++        n--;
++    }
++    if (n && s->sp[n - 1] - sp > 1024) {
++        n = 0;                  /* another stack */
++    }
++    if (n == ARRAY_SIZE(s->sp)) {
++        n--;
++    }
++    s->sp[n] = sp;
++    s->depth = n + 1;
++}
++
+ static void pit_raise(PITChannelState *s)
+ {
+     s->raised = pic_irq0_taken != NULL;
+@@ -303,7 +335,8 @@ static void pit_irq_taken(void *opaque)
+     PITChannelState *s = opaque;
+ 
+     s->raised = false;
+-    if (s->owed) {
++    pit_depth(s, pic_cpu_sp);
++    if (s->owed && s->depth < PIT_DEEP) {
+         s->owed--;
+         pit_raise(s);
+     }
+@@ -343,7 +376,8 @@ static void pit_irq_timer(void *opaque)
+         s->raised = false;
+         s->owed = 0;
+     }
+-    if (!s->raised) {
++    if (!s->raised && (s->depth < PIT_DEEPER ||
++                       now - s->raised_at >= 10 * SCALE_MS)) {
+         pit_raise(s);
+         ticks--;
+     }
+@@ -360,6 +394,7 @@ static void pit_reset(DeviceState *dev)
+     s = &pit->channels[0];
+     s->raised = false;
+     s->owed = 0;
++    s->depth = 0;
+     if (!s->irq_disabled) {
+         timer_mod(s->irq_timer, s->next_transition_time);
+     }
+diff --git a/include/hw/isa/i8259_internal.h b/include/hw/isa/i8259_internal.h
+index 513a8fd..d8fb9ba 100644
+--- a/include/hw/isa/i8259_internal.h
++++ b/include/hw/isa/i8259_internal.h
+@@ -73,6 +73,8 @@ struct PICCommonState {
+ /* Called when the CPU takes IRQ 0: the timer may have more for it. */
+ extern void (*pic_irq0_taken)(void *opaque);
+ extern void *pic_irq0_taken_opaque;
++/* The CPU's stack pointer then; 0 if it was in a program, not the system */
++extern uint32_t pic_cpu_sp;
+ 
+ void pic_reset_common(PICCommonState *s);
+ ISADevice *i8259_init_chip(const char *name, ISABus *bus, bool master);
+diff --git a/include/hw/timer/i8254_internal.h b/include/hw/timer/i8254_internal.h
+index 6025857..0cad7df 100644
+--- a/include/hw/timer/i8254_internal.h
++++ b/include/hw/timer/i8254_internal.h
+@@ -50,6 +50,8 @@ typedef struct PITChannelState {
+     uint32_t irq_disabled;
+     bool raised;                /* a tick has gone to the PIC, not yet taken */
+     unsigned owed;              /* ticks after that one */
++    unsigned depth;             /* ticks the guest hasn't finished with */
++    uint32_t sp[20];            /* its stack pointer at each of those */
+     int64_t raised_at;
+ } PITChannelState;
+ 
+-- 
+2.43.0
+

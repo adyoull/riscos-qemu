@@ -1,0 +1,693 @@
+From 4271f2e5910ef3d6135de6df7543aae0bf963659 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 00:19:14 +0000
+Subject: [PATCH 34/34] RISC OS: beta 1: unpatched Windows 95, one core, the
+ settings
+
+"loop $" takes as long as on a Pentium, so Windows 95 starts without
+changes to its drivers.
+One core: requests are done there and then, and a thread that has given the
+main loop something to do lets it run. Windows 95 starts in 25 s, not 4 min.
+Cached reads need no other thread with several cores either.
+QEMU$... settings are kept by QEMU (util/settings.c): what UnixLib's getenv()
+returns is freed by the next call, so QEMU$MWC 0 did nothing.
+---
+ block/file-posix.c            | 34 ++++++++++++++++++--
+ hw/display/voodoo/voodoo-gl.c |  3 +-
+ hw/display/voodoo/voodoo.c    |  3 +-
+ include/qemu/settings.h       | 24 ++++++++++++++
+ include/qemu/timer.h          |  1 +
+ system/cpus.c                 |  6 ++++
+ system/datadir.c              |  3 +-
+ system/main.c                 | 11 ++++++-
+ target/i386/helper.h          |  3 ++
+ target/i386/tcg/emit.c.inc    | 11 ++++++-
+ target/i386/tcg/fpu_helper.c  |  3 +-
+ target/i386/tcg/misc_helper.c | 52 ++++++++++++++++++++++++++++++
+ target/i386/tcg/translate.c   |  5 +--
+ ui/riscos-args.c              |  7 +++--
+ ui/riscos-front/front.c       |  6 ++--
+ ui/riscos.c                   |  7 +++--
+ ui/timed-shots.c              |  3 +-
+ util/meson.build              |  2 +-
+ util/neon-loops.c             |  3 +-
+ util/qemu-thread-posix.c      |  5 +--
+ util/qemu-timer.c             | 11 +++++++
+ util/settings.c               | 59 +++++++++++++++++++++++++++++++++++
+ 22 files changed, 238 insertions(+), 24 deletions(-)
+ create mode 100644 include/qemu/settings.h
+ create mode 100644 util/settings.c
+
+diff --git a/block/file-posix.c b/block/file-posix.c
+index e264ab4..b373858 100644
+--- a/block/file-posix.c
++++ b/block/file-posix.c
+@@ -23,6 +23,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "qemu/settings.h"
+ #include "qemu/run-stats.h"
+ #include "qemu/timer.h"
+ #include "qapi/error.h"
+@@ -2004,7 +2005,7 @@ static void *roc_writer(void *opaque)
+ static bool roc_later(void)
+ {
+     if (roc_delay < 0) {
+-        const char *e = getenv("QEMU$DiscDelay");
++        const char *e = qemu_setting("DiscDelay");
+         static QemuThread thread;
+ 
+         roc_delay = (e ? atoi(e) : 1000) * (int64_t)SCALE_MS;
+@@ -2173,6 +2174,28 @@ static ssize_t roc_pwrite(int fd, const char *buf, size_t len, int64_t off)
+     pthread_mutex_unlock(&roc_lock);
+     return r;
+ }
++/*
++ * Whether to do a request here and now, not in another thread. It's for the
++ * ones that are only a copy; and all of them if there's one core, where
++ * going to another thread and back takes longer than the disc does.
++ */
++static bool roc_here(int fd, int type, uint64_t offset, uint64_t bytes)
++{
++    bool all;
++
++    if (qemu_one_core) {
++        return true;
++    }
++    if (!(type & QEMU_AIO_READ) || !bytes || bytes > ROC_BLOCK ||
++        !roc_ready || pthread_mutex_trylock(&roc_lock)) {
++        return false;
++    }
++    all = roc_find(fd, offset / ROC_BLOCK) >= 0 &&
++          roc_find(fd, (offset + bytes - 1) / ROC_BLOCK) >= 0;
++    pthread_mutex_unlock(&roc_lock);
++    return all;
++}
++
+ static int roc_close(int fd)
+ {
+     roc_forget(fd);
+@@ -3014,7 +3037,14 @@ raw_co_prw(BlockDriverState *bs, int64_t *offset_ptr, uint64_t bytes,
+     };
+ 
+     assert(qiov->size == bytes);
+-    ret = raw_thread_pool_submit(handle_aiocb_rw, &acb);
++#if defined(__riscos__) || defined(TEST_RISCOS_IO)
++    if (roc_here(s->fd, type, offset, bytes)) {
++        ret = handle_aiocb_rw(&acb);
++    } else
++#endif
++    {
++        ret = raw_thread_pool_submit(handle_aiocb_rw, &acb);
++    }
+     if (ret == 0 && (flags & BDRV_REQ_FUA)) {
+         /* TODO Use pwritev2() instead if it's available */
+         ret = bdrv_co_flush(bs);
+diff --git a/hw/display/voodoo/voodoo-gl.c b/hw/display/voodoo/voodoo-gl.c
+index d2b69d8..4bbfe34 100644
+--- a/hw/display/voodoo/voodoo-gl.c
++++ b/hw/display/voodoo/voodoo-gl.c
+@@ -17,6 +17,7 @@
+  * SPDX-License-Identifier: GPL-2.0-or-later
+  */
+ #include "qemu/osdep.h"
++#include "qemu/settings.h"
+ #include "qemu/thread.h"
+ #include "qemu/timer.h"
+ #include "qemu/error-report.h"
+@@ -1368,7 +1369,7 @@ static Shader *find_shader(const ShaderKey *k)
+     s->key = *k;
+     s->lru = ++g.lru;
+     src = fragment_source(k);
+-    if (getenv("QEMU$VoodooShaders")) {
++    if (qemu_setting("VoodooShaders")) {
+         fprintf(stderr, "---- cp %x fog %x alpha %x fbz %x tm %x %x\n%s", k->cp, k->fog, k->alpha,
+                 k->fbz, k->tm[0], k->tm[1], src);
+     }
+diff --git a/hw/display/voodoo/voodoo.c b/hw/display/voodoo/voodoo.c
+index 862e422..4d18c0f 100644
+--- a/hw/display/voodoo/voodoo.c
++++ b/hw/display/voodoo/voodoo.c
+@@ -11,6 +11,7 @@
+  * SPDX-License-Identifier: GPL-2.0-or-later
+  */
+ #include "qemu/osdep.h"
++#include "qemu/settings.h"
+ #include "qemu/module.h"
+ #include "qemu/units.h"
+ #include "qemu/timer.h"
+@@ -74,7 +75,7 @@ static void voodoo_say_times(VoodooState *s)
+     int64_t t = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+     char b[300];
+ 
+-    if (getenv("QEMU$VoodooTimes") && t > s->said) {
++    if (qemu_setting("VoodooTimes") && t > s->said) {
+         vgl_statistics(b, sizeof b, t - s->said);
+         info_report("voodoo: %s", b);
+     }
+diff --git a/include/qemu/settings.h b/include/qemu/settings.h
+new file mode 100644
+index 0000000..beca094
+--- /dev/null
++++ b/include/qemu/settings.h
+@@ -0,0 +1,24 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * The QEMU$... settings: system variables on RISC OS (the environment
++ * elsewhere), unless this run was given its own with qemu_set_setting(), as
++ * a computer from the Choices window is.
++ *
++ * Copyright (C) 2026 Andrew Youll
++ */
++#ifndef QEMU_SETTINGS_H
++#define QEMU_SETTINGS_H
++
++/* NAME without its QEMU$. NULL if it isn't set. */
++const char *qemu_setting(const char *name);
++/* Before any other thread is started. */
++void qemu_set_setting(const char *name, const char *value);
++
++/*
++ * All of QEMU's threads share one core (no MWC, or QEMU$MWC is 0), which
++ * goes from one to the next 100 times a second at best. So a thread that
++ * has given another something to do had better not keep the core.
++ */
++extern bool qemu_one_core;
++
++#endif
+diff --git a/include/qemu/timer.h b/include/qemu/timer.h
+index 58e08d8..aa4d962 100644
+--- a/include/qemu/timer.h
++++ b/include/qemu/timer.h
+@@ -769,6 +769,7 @@ int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout);
+ #if defined(__riscos__) || defined(TEST_RISCOS_IO)
+ /* Wake a thread that sleeps in qemu_poll_ns to look again. */
+ void qemu_poll_kick(void);
++void qemu_poll_let_go(void);
+ /*
+  * Network sockets are being polled, and data went through them just now if
+  * @active: for a while, look for more every millisecond.
+diff --git a/system/cpus.c b/system/cpus.c
+index 388a050..de4aab5 100644
+--- a/system/cpus.c
++++ b/system/cpus.c
+@@ -24,6 +24,7 @@
+ 
+ #include "qemu/osdep.h"
+ #include "qemu/run-stats.h"
++#include "qemu/settings.h"
+ #include "qemu/timer.h"
+ #include "monitor/monitor.h"
+ #include "qemu/coroutine-tls.h"
+@@ -588,6 +589,11 @@ void bql_unlock(void)
+     g_assert(bql_locked());
+     g_assert(!bql_unlock_blocked);
+     qemu_mutex_unlock(&bql);
++#if defined(__riscos__) || defined(TEST_RISCOS_IO)
++    if (qemu_one_core && current_cpu) {
++        qemu_poll_let_go();
++    }
++#endif
+ }
+ 
+ void qemu_cond_wait_bql(QemuCond *cond)
+diff --git a/system/datadir.c b/system/datadir.c
+index 5e77dee..f0b9045 100644
+--- a/system/datadir.c
++++ b/system/datadir.c
+@@ -23,6 +23,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "qemu/settings.h"
+ #include "qemu/datadir.h"
+ #include "qemu/cutils.h"
+ #include "trace.h"
+@@ -101,7 +102,7 @@ void qemu_add_default_firmwarepath(void)
+     }
+ 
+ #ifdef __riscos__
+-    if (getenv("QEMU$Dir")) {
++    if (qemu_setting("Dir")) {
+         qemu_add_data_dir(g_strdup("/<QEMU$Dir>/bios"));
+     }
+ #endif
+diff --git a/system/main.c b/system/main.c
+index 87d21c7..fb211ca 100644
+--- a/system/main.c
++++ b/system/main.c
+@@ -23,6 +23,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "qemu/settings.h"
+ #include "qemu-main.h"
+ #include "qemu/main-loop.h"
+ #include "system/replay.h"
+@@ -83,7 +84,7 @@ static int riscos_core0_main(void)
+ 
+ static bool riscos_want_main_thread(void)
+ {
+-    const char *all = getenv("QEMU$MWC"), *loop = getenv("QEMU$MWCMain");
++    const char *all = qemu_setting("MWC"), *loop = qemu_setting("MWCMain");
+ 
+     if ((all && *all == '0') || (loop && *loop == '0')) {
+         return false;
+@@ -131,6 +132,14 @@ int main(int argc, char **argv)
+ {
+ #ifdef CONFIG_RISCOS_UI
+     riscos_machine_args(&argc, &argv);
++#endif
++#if defined(__riscos__) || defined(TEST_RISCOS_IO)
++    {
++        const char *mwc = qemu_setting("MWC");
++
++        qemu_one_core = (mwc && *mwc == '0') ||
++                        sysconf(_SC_NPROCESSORS_ONLN) <= 1;
++    }
+ #endif
+     qemu_init(argc, argv);
+     timed_shots_init();
+diff --git a/target/i386/helper.h b/target/i386/helper.h
+index a22b3ea..39037bd 100644
+--- a/target/i386/helper.h
++++ b/target/i386/helper.h
+@@ -1,3 +1,6 @@
++#ifndef TARGET_X86_64
++DEF_HELPER_FLAGS_2(loop_here, TCG_CALL_NO_WG, void, env, i32)
++#endif
+ DEF_HELPER_FLAGS_1(x86_lookup_tb_ptr, TCG_CALL_NO_WG_SE, cptr, env)
+ #ifdef X87_FAST
+ DEF_HELPER_FLAGS_1(x86_lookup_fp, TCG_CALL_NO_WG, cptr, env)
+diff --git a/target/i386/tcg/emit.c.inc b/target/i386/tcg/emit.c.inc
+index 59beca2..28ad2de 100644
+--- a/target/i386/tcg/emit.c.inc
++++ b/target/i386/tcg/emit.c.inc
+@@ -2441,7 +2441,16 @@ static void gen_LOOP(DisasContext *s, X86DecodedInsn *decode)
+     TCGLabel *taken = gen_new_label();
+ 
+     gen_update_cc_op(s);
+-    gen_op_add_reg_im(s, s->aflag, R_ECX, -1);
++#ifndef TARGET_X86_64
++    if (s->pc + (target_long)decode->immediate == s->base.pc_next &&
++        s->aflag != MO_64) {
++        /* a delay: see helper_loop_here() */
++        gen_helper_loop_here(tcg_env, tcg_constant_i32(s->aflag == MO_16));
++    } else
++#endif
++    {
++        gen_op_add_reg_im(s, s->aflag, R_ECX, -1);
++    }
+     gen_op_jnz_ecx(s, taken);
+     gen_conditional_jump_labels(s, decode->immediate, NULL, taken);
+ }
+diff --git a/target/i386/tcg/fpu_helper.c b/target/i386/tcg/fpu_helper.c
+index 72e3902..a25316b 100644
+--- a/target/i386/tcg/fpu_helper.c
++++ b/target/i386/tcg/fpu_helper.c
+@@ -18,6 +18,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "qemu/settings.h"
+ #include <math.h>
+ #include "cpu.h"
+ #include "tcg-cpu.h"
+@@ -2940,7 +2941,7 @@ void helper_x87_op(CPUX86State *env, uint32_t desc)
+ /* QEMU$X87 0 turns it off, to compare. */
+ void x87_fast_init(void)
+ {
+-    const char *off = getenv("QEMU$X87");
++    const char *off = qemu_setting("X87");
+ 
+     QEMU_BUILD_BUG_ON(sizeof(X87Fast) != sizeof(TCGX87State));
+     QEMU_BUILD_BUG_ON(offsetof(X87Fast, live) != offsetof(TCGX87State, live));
+diff --git a/target/i386/tcg/misc_helper.c b/target/i386/tcg/misc_helper.c
+index 2b5f092..add29ef 100644
+--- a/target/i386/tcg/misc_helper.c
++++ b/target/i386/tcg/misc_helper.c
+@@ -18,7 +18,9 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "qemu/settings.h"
+ #include "qemu/log.h"
++#include "qemu/timer.h"
+ #include "cpu.h"
+ #include "exec/helper-proto.h"
+ #include "exec/cputlb.h"
+@@ -142,3 +144,53 @@ target_ulong HELPER(rdpid)(CPUX86State *env)
+     return 0;
+ #endif
+ }
++
++#ifndef TARGET_X86_64
++/*
++ * "loop $", which does nothing but count (E)CX down. Programs use it to
++ * wait, and to find out how fast the processor is: Windows 95 divides by the
++ * milliseconds that a million of them take, and stops with "Windows
++ * protection error" where that rounds to none, as on any processor much
++ * faster than those of its day. So each takes 20 ns, as on a Pentium of
++ * 250 to 300 MHz, for the first 30 ms of a delay. After that they're quick:
++ * discs that were changed for fast processors count ten times as far. A
++ * count of 0 stands for 2^32, and no program means that: those changes make
++ * one, where the answer is less than 1. That's over at once.
++ *
++ * This does some of the loops, up to 5 us' worth, and the caller jumps back
++ * for more, so that interrupts get in.
++ */
++void helper_loop_here(CPUX86State *env, uint32_t cx)
++{
++    static int64_t each = -1, due;
++    static uint32_t done;
++    uint32_t left = cx ? (uint16_t)env->regs[R_ECX] : env->regs[R_ECX];
++    uint32_t n = 256;
++    int64_t now;
++
++    if (each < 0) {
++        const char *e = qemu_setting("LoopTime");
++
++        each = e ? MIN(MAX(atoi(e), 0), 1000) : 20;
++    }
++    n = MIN(left, n);
++    if (each && n) {
++        now = get_clock();
++        if (now - due > 5 * SCALE_US || now < due) {
++            due = now;          /* the first for a while */
++            done = 0;
++        }
++        done += n;
++        due += done * each < 30 * SCALE_MS ? n * each : n * 2;
++        while (get_clock() < due) {
++            ;
++        }
++    }
++    left -= n;
++    if (cx) {
++        env->regs[R_ECX] = deposit32(env->regs[R_ECX], 0, 16, left);
++    } else {
++        env->regs[R_ECX] = left;
++    }
++}
++#endif
+diff --git a/target/i386/tcg/translate.c b/target/i386/tcg/translate.c
+index 5f6b649..0084fc7 100644
+--- a/target/i386/tcg/translate.c
++++ b/target/i386/tcg/translate.c
+@@ -17,6 +17,7 @@
+  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
+  */
+ #include "qemu/osdep.h"
++#include "qemu/settings.h"
+ 
+ #include "qemu/host-utils.h"
+ #include "cpu.h"
+@@ -3971,12 +3972,12 @@ void tcg_x86_init(void)
+     };
+ #endif
+     int i;
+-    const char *e = getenv("QEMU$FastJump");
++    const char *e = qemu_setting("FastJump");
+ 
+     if (e && !atoi(e)) {
+         fast_jump_on = false;
+     }
+-    e = getenv("QEMU$JumpCheck");
++    e = qemu_setting("JumpCheck");
+     fast_jump_check = e && atoi(e);
+ 
+ #ifdef X87_FAST
+diff --git a/ui/riscos-args.c b/ui/riscos-args.c
+index 5aa75c4..2fba985 100644
+--- a/ui/riscos-args.c
++++ b/ui/riscos-args.c
+@@ -7,6 +7,7 @@
+  */
+ #include "qemu/osdep.h"
+ #include "qemu/cutils.h"
++#include "qemu/settings.h"
+ #include "qemu/error-report.h"
+ #include "ui/riscos-main.h"
+ #include "riscos-front/machine.h"
+@@ -62,12 +63,12 @@ void riscos_machine_args(int *argc, char ***argv)
+         exit(1);
+     }
+     snprintf(t, sizeof(t), "%d", m.scale);
+-    setenv("QEMU$Scale", t, 1);
++    qemu_set_setting("Scale", t);
+     if (!m.mwc) {
+-        setenv("QEMU$MWC", "0", 1);
++        qemu_set_setting("MWC", "0");
+     }
+     if (!m.x87) {
+-        setenv("QEMU$X87", "0", 1);
++        qemu_set_setting("X87", "0");
+     }
+     all = g_new0(char *, *argc + n + 1);
+     for (int j = 0; j < *argc; j++) {
+diff --git a/ui/riscos-front/front.c b/ui/riscos-front/front.c
+index 107ae80..448894e 100644
+--- a/ui/riscos-front/front.c
++++ b/ui/riscos-front/front.c
+@@ -29,7 +29,7 @@ int __riscosify_control = __RISCOSIFY_NO_PROCESS; /* RISC OS names, as they are
+ #define DIR   "<Choices$Write>.QEMU"
+ #define LIST  DIR ".Machines"
+ #ifndef VERSION
+-#define VERSION "10.2.0"
++#define VERSION "10.2.0 beta 1 (25-Dec-2026)"
+ #endif
+ 
+ #define XTaskManager_EnumerateTasks 0x62681
+@@ -767,7 +767,7 @@ static int menu_add(Menu *m, int n, const char *text, int on, int sub)
+     return n + 1;
+ }
+ 
+-static const int memories[] = { 8, 16, 32, 64, 128, 256 };
++static const int memories[] = { 8, 16, 32, 64, 128, 256, 512 };
+ 
+ static void popup_menu(int i)
+ {
+@@ -807,7 +807,7 @@ static void popup_menu(int i)
+         break;
+     case I_MEM_B:
+         menu_new(&menu, "Memory");
+-        for (n = 0; n < 6; ) {
++        for (n = 0; n < 7; ) {
+             snprintf(text[n], 12, "%d MB", memories[n]);
+             n = menu_add(&menu, n, text[n], memories[n] == cur.memory, -1);
+         }
+diff --git a/ui/riscos.c b/ui/riscos.c
+index 271a11c..74a2fd9 100644
+--- a/ui/riscos.c
++++ b/ui/riscos.c
+@@ -21,6 +21,7 @@
+  * SPDX-License-Identifier: GPL-2.0-or-later
+  */
+ #include "qemu/osdep.h"
++#include "qemu/settings.h"
+ #include "qemu/main-loop.h"
+ #include "qemu/cutils.h"
+ #include "qemu/error-report.h"
+@@ -1019,7 +1020,7 @@ static void show_menu(int x, int y)
+     m_ntext = 0;
+     menu_init(&m_info, "About");
+     menu_add(&m_info, 0, "QEMU " QEMU_VERSION, false, true, NULL);
+-    menu_add(&m_info, 1, "RISC OS port, GPL v2", false, true, NULL);
++    menu_add(&m_info, 1, "RISC OS beta 1, GPL v2", false, true, NULL);
+     menu_add(&m_info, 2, mwc ? "Using MWC's worker cores" : "On one core",
+              false, true, NULL);
+     menu_init(&m_scale, "Scale");
+@@ -1449,7 +1450,7 @@ int riscos_ui_main(bool workers, bool (*ended)(int *status))
+  */
+ static void open_log(void)
+ {
+-    const char *log = getenv("QEMU$Log");
++    const char *log = qemu_setting("Log");
+     int i;
+ 
+     if (!log || !*log) {
+@@ -1503,7 +1504,7 @@ static void riscos_early_init(DisplayOptions *opts)
+ 
+ static void riscos_init(DisplayState *ds, DisplayOptions *opts)
+ {
+-    const char *s = getenv("QEMU$Scale");
++    const char *s = qemu_setting("Scale");
+     int ib[9] = { -1, 0, 0, 68, 68, 0x301A };
+ 
+     dcl.con = qemu_console_lookup_by_index(0);
+diff --git a/ui/timed-shots.c b/ui/timed-shots.c
+index 314c843..2952f29 100644
+--- a/ui/timed-shots.c
++++ b/ui/timed-shots.c
+@@ -6,6 +6,7 @@
+  * SPDX-License-Identifier: GPL-2.0-or-later
+  */
+ #include "qemu/osdep.h"
++#include "qemu/settings.h"
+ #include "qemu/timer.h"
+ #include "qemu/run-stats.h"
+ #include "ui/console.h"
+@@ -85,7 +86,7 @@ static void timed_shot(void *opaque)
+ 
+ void timed_shots_init(void)
+ {
+-    const char *e = getenv("QEMU$Shots");
++    const char *e = qemu_setting("Shots");
+ 
+     if (!e || sscanf(e, "%d %d %255s", &secs, &count, prefix) != 3 ||
+         secs < 1) {
+diff --git a/util/meson.build b/util/meson.build
+index a04e8c2..72c9e52 100644
+--- a/util/meson.build
++++ b/util/meson.build
+@@ -48,7 +48,7 @@ util_ss.add(files('qemu-option.c', 'qemu-progress.c'))
+ util_ss.add(files('keyval.c'))
+ util_ss.add(files('crc32c.c'))
+ util_ss.add(files('uuid.c'))
+-util_ss.add(files('getauxval.c', 'neon-loops.c'))
++util_ss.add(files('getauxval.c', 'neon-loops.c', 'settings.c'))
+ util_ss.add(files('rcu.c'))
+ if have_membarrier
+   util_ss.add(files('sys_membarrier.c'))
+diff --git a/util/neon-loops.c b/util/neon-loops.c
+index 3cc83f4..97b9f8b 100644
+--- a/util/neon-loops.c
++++ b/util/neon-loops.c
+@@ -5,6 +5,7 @@
+  * Copyright (C) 2026 Andrew Youll
+  */
+ #include "qemu/osdep.h"
++#include "qemu/settings.h"
+ #include "qemu/neon-loops.h"
+ 
+ #ifdef __arm__
+@@ -17,7 +18,7 @@ bool neon_loops(void)
+     static int on = -1;
+ 
+     if (on < 0) {
+-        const char *e = getenv("QEMU$NEON");
++        const char *e = qemu_setting("NEON");
+ 
+         on = (qemu_getauxval(AT_HWCAP) & HWCAP_ARM_NEON) && !(e && *e == '0');
+     }
+diff --git a/util/qemu-thread-posix.c b/util/qemu-thread-posix.c
+index 9b77d23..651df35 100644
+--- a/util/qemu-thread-posix.c
++++ b/util/qemu-thread-posix.c
+@@ -11,6 +11,7 @@
+  *
+  */
+ #include "qemu/osdep.h"
++#include "qemu/settings.h"
+ #include "qemu/thread.h"
+ #include "qemu/atomic.h"
+ #include "qemu/notify.h"
+@@ -422,8 +423,8 @@ void qemu_thread_create(QemuThread *thread, const char *name,
+      * MWC UnixLib ignores this and they share core 0 with the main loop.
+      */
+     {
+-        const char *mwc = getenv("QEMU$MWC");
+-        const char *io = getenv("QEMU$MWCIO");
++        const char *mwc = qemu_setting("MWC");
++        const char *io = qemu_setting("MWCIO");
+         /* disc threads (which also unpack qcow2) too, unless QEMU$MWCIO is 0:
+          * on core 0 they would only run in our task's turns */
+         pthread_attr_setmwc_np(&attr, !(mwc && *mwc == '0') &&
+diff --git a/util/qemu-timer.c b/util/qemu-timer.c
+index 522fbe9..e3a69a4 100644
+--- a/util/qemu-timer.c
++++ b/util/qemu-timer.c
+@@ -336,6 +336,7 @@ static pthread_cond_t kick_cond;
+ static pthread_once_t kick_once = PTHREAD_ONCE_INIT;
+ static unsigned kick_count;
+ static int64_t sockets_until;     /* the main loop only */
++static bool kicked;               /* since the last qemu_poll_let_go() */
+ 
+ void qemu_poll_sockets(bool active)
+ {
+@@ -361,6 +362,16 @@ void qemu_poll_kick(void)
+     kick_count++;
+     pthread_cond_broadcast(&kick_cond);
+     pthread_mutex_unlock(&kick_lock);
++    qatomic_set(&kicked, true);
++}
++
++/* One core: if the main loop has been given something to do, let it. */
++void qemu_poll_let_go(void)
++{
++    if (qatomic_read(&kicked)) {
++        qatomic_set(&kicked, false);
++        sched_yield();
++    }
+ }
+ 
+ static int riscos_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
+diff --git a/util/settings.c b/util/settings.c
+new file mode 100644
+index 0000000..1703ad1
+--- /dev/null
++++ b/util/settings.c
+@@ -0,0 +1,59 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * The QEMU$... settings: see qemu/settings.h.
++ *
++ * Not getenv() and setenv() by themselves: for a name with a $, UnixLib's
++ * setenv() sets the system variable, for every program and for good, and
++ * what getenv() returns only lasts until the thread's next getenv().
++ *
++ * Copyright (C) 2026 Andrew Youll
++ */
++#include "qemu/osdep.h"
++#include "qemu/settings.h"
++
++bool qemu_one_core;
++
++static struct {
++    char name[16], value[16];
++} own[8];
++
++/* What the system variables said when they were first asked for. */
++static GHashTable *seen;
++static GMutex lock;
++
++const char *qemu_setting(const char *name)
++{
++    const char *value;
++    gpointer was;
++    char full[40];
++
++    for (int i = 0; i < ARRAY_SIZE(own); i++) {
++        if (!strcmp(own[i].name, name)) {
++            return own[i].value;
++        }
++    }
++    g_mutex_lock(&lock);
++    if (!seen) {
++        seen = g_hash_table_new(g_str_hash, g_str_equal);
++    }
++    if (g_hash_table_lookup_extended(seen, name, NULL, &was)) {
++        value = was;
++    } else {
++        snprintf(full, sizeof(full), "QEMU$%s", name);
++        value = g_strdup(getenv(full));
++        g_hash_table_insert(seen, g_strdup(name), (gpointer)value);
++    }
++    g_mutex_unlock(&lock);
++    return value;
++}
++
++void qemu_set_setting(const char *name, const char *value)
++{
++    for (int i = 0; i < ARRAY_SIZE(own); i++) {
++        if (!own[i].name[0] || !strcmp(own[i].name, name)) {
++            snprintf(own[i].name, sizeof(own[i].name), "%s", name);
++            snprintf(own[i].value, sizeof(own[i].value), "%s", value);
++            return;
++        }
++    }
++}
+-- 
+2.43.0
+

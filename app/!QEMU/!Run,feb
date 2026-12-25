@@ -1,0 +1,27 @@
+| !Run for !QEMU - QEMU 10.2, a PC emulator, for RISC OS.
+| With no options it opens its Choices window, to set up and start PCs.
+|   !QEMU @Name       starts the one whose settings are in the file
+|                     <Choices$Write>.QEMU.Machines.Name
+|   !QEMU -m 64 ...   takes QEMU's own options, as on other systems
+| A "mixed" program: UnixLib is linked in, and EGL and OpenGL come from
+| !MesaLibs, loaded by !SharedLibs. !RISC3D (optional) puts the drawing on
+| the GPU. MWC (optional) puts the emulated computer on other cores.
+
+Set QEMU$Dir <Obey$Dir>
+IconSprites <QEMU$Dir>.!Sprites
+
+RMEnsure UtilityModule 5.00 Error QEMU needs RISC OS 5.
+
+| --- C library ------------------------------------------------------
+RMEnsure SharedUnixLibrary 1.16 IfThere System:Modules.SharedULib Then RMLoad System:Modules.SharedULib
+RMEnsure SharedUnixLibrary 1.16 Error QEMU needs SharedUnixLibrary 1.16 or later. Install it with PackMan.
+RMEnsure ARMEABISupport 0 IfThere System:Modules.ARMEABISupport Then RMLoad System:Modules.ARMEABISupport
+RMEnsure ARMEABISupport 0 Error QEMU needs the ARMEABISupport module. Install it with PackMan.
+| Threads (all of QEMU's, without MWC) switch with PThreadTicker
+RMEnsure PThreadTicker 0.03 IfThere <QEMU$Dir>.PThrTicker Then RMLoad <QEMU$Dir>.PThrTicker
+
+IfThere <Choices$Write>.QEMU Then Else CDir <Choices$Write>.QEMU
+Set QEMU$Front 0
+If "%0"="" Then Set QEMU$Front 1
+If "%0"="--choices" Then Set QEMU$Front 1
+If "<QEMU$Front>"="1" Then Obey <QEMU$Dir>.Resources.RunFront %1 Else Obey <QEMU$Dir>.Resources.RunPC %*0

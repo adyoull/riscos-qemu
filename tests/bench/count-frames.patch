@@ -1,0 +1,61 @@
+diff --git a/hw/display/cirrus_vga.c b/hw/display/cirrus_vga.c
+index 2a62c49..21a22e5 100644
+--- a/hw/display/cirrus_vga.c
++++ b/hw/display/cirrus_vga.c
+@@ -966,6 +966,8 @@ static int cirrus_bitblt_videotovideo(CirrusVGAState * s)
+     return ret;
+ }
+ 
++unsigned bench_copies, bench_locks, bench_reads;
++
+ static void cirrus_bitblt_start(CirrusVGAState * s)
+ {
+     uint8_t blt_rop;
+@@ -987,6 +989,9 @@ static void cirrus_bitblt_start(CirrusVGAState * s)
+     s->cirrus_blt_mode = s->vga.gr[0x30];
+     s->cirrus_blt_modeext = s->vga.gr[0x33];
+     blt_rop = s->vga.gr[0x32];
++    if (s->cirrus_blt_width * s->cirrus_blt_height >= 230400) {
++        bench_copies++;
++    }
+ 
+     s->cirrus_blt_dstaddr &= s->cirrus_addr_mask;
+     s->cirrus_blt_srcaddr &= s->cirrus_addr_mask;
+@@ -1119,6 +1124,10 @@ static void cirrus_write_bitblt(CirrusVGAState * s, unsigned reg_value)
+ 
+     old_value = s->vga.gr[0x31];
+     s->vga.gr[0x31] = reg_value;
++    if ((reg_value & CIRRUS_BLT_AUTOSTART) && !(old_value & CIRRUS_BLT_AUTOSTART)) {
++        bench_locks += 0x10000;
++    }
++    bench_locks++;
+ 
+     if (((old_value & CIRRUS_BLT_RESET) != 0) &&
+         ((reg_value & CIRRUS_BLT_RESET) == 0)) {
+@@ -1861,6 +1870,7 @@ static uint8_t cirrus_mmio_blt_read(CirrusVGAState * s, unsigned address)
+         break;
+     case CIRRUS_MMIO_BLTSTATUS:
+         value = cirrus_vga_read_gr(s, 0x31);
++        bench_reads++;
+         break;
+     default:
+         qemu_log_mask(LOG_GUEST_ERROR,
+diff --git a/ui/riscos.c b/ui/riscos.c
+index 762e029..c72114d 100644
+--- a/ui/riscos.c
++++ b/ui/riscos.c
+@@ -1230,6 +1230,14 @@ int riscos_ui_main(bool workers, bool (*ended)(int *status))
+                 ro_log("%u frames shown in %u cs, %.2f ms each on core 0\n",
+                        n, time_cs() - t_log, us / 1000.0 / n);
+             }
++            {
++                extern unsigned bench_copies, bench_reads;
++                static unsigned c0, l0;
++                ro_log("game: %u copies, %u status reads\n", bench_copies - c0,
++                       bench_reads - l0);
++                c0 = bench_copies;
++                l0 = bench_reads;
++            }
+             t_log = time_cs();
+         }
+     }

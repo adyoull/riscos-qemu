@@ -1,0 +1,1112 @@
+From 863252e71bc16cc9fc267c9c0ca2bff941cd53c5 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 12:10:14 +0000
+Subject: [PATCH 26/34] i386, tcg/arm: less work between and around blocks
+
+- Find the next block in generated code: the translator knows everything
+  about it but the program counter (exec/fast-jump.h).
+- can_do_io is worked out when a device is accessed, not in every block.
+- 32-bit guests: blocks for one address, so chained ones needn't keep EIP.
+- tcg/arm: load a TLB entry with one LDRD; keep the usual mask in r11.
+- Loading a segment and far returns go on without the main loop.
+- Quicker RAM address of a page of code.
+---
+ accel/tcg/cpu-exec.c             |   5 ++
+ accel/tcg/cputlb.c               |  38 +++++++++---
+ accel/tcg/internal-common.h      |   1 +
+ accel/tcg/tb-maint.c             |  96 ++++++++++++++++++++++++++++
+ accel/tcg/tcg-all.c              |   5 ++
+ accel/tcg/translate-all.c        |  14 +++++
+ accel/tcg/translator.c           |   7 +++
+ cpu-common.c                     |   2 +
+ cpu-target.c                     |   2 +
+ include/exec/fast-jump.h         |  48 ++++++++++++++
+ include/exec/tlb-common.h        |  13 ++++
+ include/exec/translation-block.h |   5 ++
+ include/hw/core/cpu.h            |   1 +
+ include/tcg/tcg-op-common.h      |   6 ++
+ target/i386/cpu.c                |   8 ++-
+ target/i386/helper.h             |   3 +
+ target/i386/tcg/emit.c.inc       |   3 +-
+ target/i386/tcg/meson.build      |   1 +
+ target/i386/tcg/tb-lookup.c      | 100 ++++++++++++++++++++++++++++++
+ target/i386/tcg/translate.c      | 103 ++++++++++++++++++++++++++++++-
+ target/i386/tcg/x87-vfp.c.inc    |   2 +-
+ tcg/arm/tcg-target.c.inc         |  65 +++++++++++--------
+ tcg/tcg-op.c                     |   6 ++
+ 23 files changed, 496 insertions(+), 38 deletions(-)
+ create mode 100644 include/exec/fast-jump.h
+ create mode 100644 target/i386/tcg/tb-lookup.c
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 7c20d9d..0004c61 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -43,6 +43,7 @@
+ #include "tcg-accel-ops.h"
+ #include "tb-jmp-cache.h"
+ #include "tb-hash.h"
++#include "exec/fast-jump.h"
+ #include "tb-context.h"
+ #include "tb-internal.h"
+ #include "internal-common.h"
+@@ -1068,6 +1069,8 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
+     }
+ 
+     cpu->tb_jmp_cache = g_new0(CPUJumpCache, 1);
++    cpu->fast_jmp = qemu_memalign(64, TB_JMP_CACHE_SIZE * sizeof(CPUFastJump));
++    memset(cpu->fast_jmp, 0, TB_JMP_CACHE_SIZE * sizeof(CPUFastJump));
+     tlb_init(cpu);
+ #ifndef CONFIG_USER_ONLY
+     tcg_iommu_init_notifier_list(cpu);
+@@ -1086,4 +1089,6 @@ void tcg_exec_unrealizefn(CPUState *cpu)
+ 
+     tlb_destroy(cpu);
+     g_free_rcu(cpu->tb_jmp_cache, rcu);
++    qemu_vfree(cpu->fast_jmp);
++    cpu->fast_jmp = NULL;
+ }
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index f61a529..ecbebd5 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -44,6 +44,7 @@
+ #include "tb-internal.h"
+ #include "trace.h"
+ #include "tb-hash.h"
++#include "exec/fast-jump.h"
+ #include "tb-internal.h"
+ #include "tlb-bounds.h"
+ #include "internal-common.h"
+@@ -107,13 +108,13 @@ static inline uint64_t tlb_read_idx(const CPUTLBEntry *entry,
+ {
+     /* Do not rearrange the CPUTLBEntry structure members. */
+     QEMU_BUILD_BUG_ON(offsetof(CPUTLBEntry, addr_read) !=
+-                      MMU_DATA_LOAD * sizeof(uintptr_t));
++                      TLB_ADDR_IDX(MMU_DATA_LOAD) * sizeof(uintptr_t));
+     QEMU_BUILD_BUG_ON(offsetof(CPUTLBEntry, addr_write) !=
+-                      MMU_DATA_STORE * sizeof(uintptr_t));
++                      TLB_ADDR_IDX(MMU_DATA_STORE) * sizeof(uintptr_t));
+     QEMU_BUILD_BUG_ON(offsetof(CPUTLBEntry, addr_code) !=
+-                      MMU_INST_FETCH * sizeof(uintptr_t));
++                      TLB_ADDR_IDX(MMU_INST_FETCH) * sizeof(uintptr_t));
+ 
+-    const uintptr_t *ptr = &entry->addr_idx[access_type];
++    const uintptr_t *ptr = &entry->addr_idx[TLB_ADDR_IDX(access_type)];
+     /* ofs might correspond to .addr_write, so use qatomic_read */
+     return qatomic_read(ptr);
+ }
+@@ -158,6 +159,7 @@ static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
+     i0 = tb_jmp_cache_hash_page(page_addr);
+     for (i = 0; i < TB_JMP_PAGE_SIZE; i++) {
+         qatomic_set(&jc->array[i0 + i].tb, NULL);
++        qatomic_set(&cpu->fast_jmp[i0 + i].id, 0);
+     }
+ }
+ 
+@@ -1008,7 +1010,7 @@ static inline void tlb_set_compare(CPUTLBEntryFull *full, CPUTLBEntry *ent,
+         address = -1;
+         flags = 0;
+     }
+-    ent->addr_idx[access_type] = address;
++    ent->addr_idx[TLB_ADDR_IDX(access_type)] = address;
+     full->slow_flags[access_type] = flags;
+ }
+ 
+@@ -1278,7 +1280,7 @@ io_prepare(hwaddr *out_offset, CPUState *cpu, hwaddr xlat,
+     section = iotlb_to_section(cpu, xlat, attrs);
+     mr_offset = (xlat & TARGET_PAGE_MASK) + addr;
+     cpu->mem_io_pc = retaddr;
+-    if (!cpu->neg.can_do_io) {
++    if (!cpu->neg.can_do_io || !tb_insn_is_last(retaddr)) {
+         cpu_io_recompile(cpu, retaddr);
+     }
+ 
+@@ -1545,9 +1547,31 @@ void *tlb_vaddr_to_host(CPUArchState *env, vaddr addr,
+ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, vaddr addr,
+                                         void **hostp)
+ {
++    CPUState *cpu = env_cpu(env);
++    int mmu_idx = cpu_mmu_index(cpu, true);
++    CPUTLBEntry *entry = tlb_entry(cpu, mmu_idx, addr);
+     CPUTLBEntryFull *full;
+     void *p;
+ 
++    /*
++     * Plain RAM that's in the TLB: xlat_section has its ram_addr_t, which
++     * saves a search for the block. The low bits are a device's section.
++     */
++    if (!hostp &&
++        tlb_read_idx(entry, MMU_INST_FETCH) == (addr & TARGET_PAGE_MASK)) {
++        full = &cpu->neg.tlb.d[mmu_idx].fulltlb[tlb_index(cpu, mmu_idx, addr)];
++        if (full->lg_page_size >= TARGET_PAGE_BITS &&
++            !(full->xlat_section & ~TARGET_PAGE_MASK)) {
++#ifdef FAST_JUMP_TEST
++            assert(probe_access_internal(cpu, addr, 1, MMU_INST_FETCH, mmu_idx,
++                                         false, &p, &full, 0, false) == 0 && p);
++            assert((tb_page_addr_t)(addr + full->xlat_section)
++                   == qemu_ram_addr_from_host_nofail(p));
++#endif
++            return addr + full->xlat_section;
++        }
++    }
++
+     (void)probe_access_internal(env_cpu(env), addr, 1, MMU_INST_FETCH,
+                                 cpu_mmu_index(env_cpu(env), true), false,
+                                 &p, &full, 0, false);
+@@ -2336,7 +2360,7 @@ static inline void *mmu_lookup_ram(CPUState *cpu, vaddr addr, MemOpIdx oi,
+     if (cmp != (addr & TARGET_PAGE_MASK) ||
+         (addr & ~TARGET_PAGE_MASK) + size > TARGET_PAGE_SIZE ||
+         (op & (MO_BSWAP | MO_AMASK)) ||
+-        tcg_cflags_has(cpu, CF_PARALLEL)) {
++        (cpu->tcg_cflags & CF_PARALLEL)) {
+         return NULL;
+     }
+     return (void *)((uintptr_t)addr + entry->addend);
+diff --git a/accel/tcg/internal-common.h b/accel/tcg/internal-common.h
+index 6adfeef..2ee92e7 100644
+--- a/accel/tcg/internal-common.h
++++ b/accel/tcg/internal-common.h
+@@ -52,6 +52,7 @@ void page_init(void);
+ void tb_htable_init(void);
+ void tb_reset_jump(TranslationBlock *tb, int n);
+ TranslationBlock *tb_link_page(TranslationBlock *tb);
++bool tb_insn_is_last(uintptr_t host_pc);
+ void cpu_restore_state_from_tb(CPUState *cpu, TranslationBlock *tb,
+                                uintptr_t host_pc);
+ 
+diff --git a/accel/tcg/tb-maint.c b/accel/tcg/tb-maint.c
+index e46f0f8..925de51 100644
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -32,6 +32,7 @@
+ #include "tcg/tcg.h"
+ #include "tb-hash.h"
+ #include "tb-context.h"
++#include "exec/fast-jump.h"
+ #include "tb-internal.h"
+ #include "internal-common.h"
+ #ifdef CONFIG_USER_ONLY
+@@ -968,10 +969,105 @@ static inline void tb_jmp_unlink(TranslationBlock *dest)
+     qemu_spin_unlock(&dest->jmp_lock);
+ }
+ 
++/*
++ * Fast jumps: see exec/fast-jump.h
++ */
++QEMU_BUILD_BUG_ON(FAST_JUMP_SIZE != TB_JMP_CACHE_SIZE);
++
++#define FAST_JUMP_IDS 1024
++
++static struct {
++    uint64_t cs_base;
++    uint32_t flags;
++    uint32_t cflags;
++} fast_jump_ids[FAST_JUMP_IDS];
++static QemuSpin fast_jump_lock;
++
++uint32_t fast_jump_id(uint32_t flags, uint64_t cs_base, uint32_t cflags)
++{
++    uint32_t h = flags ^ flags >> 11 ^ cs_base ^ cs_base >> 10
++                 ^ cs_base >> 32 ^ cflags * 5;
++    uint32_t id = 0;
++
++    cflags = ~cflags;                   /* so that it's never 0 */
++    qemu_spin_lock(&fast_jump_lock);
++    for (int i = 0; i < 16; i++, h++) {
++        uint32_t n = h % (FAST_JUMP_IDS - 1) + 1;
++
++        if (!fast_jump_ids[n].cflags) {
++            fast_jump_ids[n].cs_base = cs_base;
++            fast_jump_ids[n].flags = flags;
++            fast_jump_ids[n].cflags = cflags;
++        }
++        if (fast_jump_ids[n].cs_base == cs_base &&
++            fast_jump_ids[n].flags == flags &&
++            fast_jump_ids[n].cflags == cflags) {
++            id = n;
++            break;
++        }
++    }
++    qemu_spin_unlock(&fast_jump_lock);
++    return id;
++}
++
++void fast_jump_fill(CPUState *cpu, TranslationBlock *tb, uint32_t pc,
++                    uint32_t hash)
++{
++    CPUFastJump *e = &cpu->fast_jmp[hash];
++    uint16_t at = tb->fast_h;
++
++    if (!tb->fast_id) {
++        return;
++    }
++    if (at != hash + 1) {
++        qatomic_set(&tb->fast_h, at ? FAST_JUMP_MANY : hash + 1);
++    }
++    e->pc = pc;
++    e->code = tb->tc.ptr;
++    qatomic_set(&e->id, tb->fast_id);
++    /* Pairs with do_tb_phys_invalidate: it sets CF_INVALID, then looks. */
++    smp_mb();
++    if (tb_cflags(tb) & CF_INVALID) {
++        qatomic_set(&e->id, 0);
++    }
++}
++
++static void fast_jump_inval_tb(TranslationBlock *tb)
++{
++    uint16_t at;
++    CPUState *cpu;
++
++    smp_mb();
++    at = qatomic_read(&tb->fast_h);
++    if (!at) {
++        return;
++    }
++    CPU_FOREACH(cpu) {
++        CPUFastJump *t = cpu->fast_jmp;
++
++        if (!t) {
++            continue;
++        }
++        if (at != FAST_JUMP_MANY) {
++            if (t[at - 1].code == tb->tc.ptr) {
++                qatomic_set(&t[at - 1].id, 0);
++            }
++            continue;
++        }
++        for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
++            if (t[i].code == tb->tc.ptr) {
++                qatomic_set(&t[i].id, 0);
++            }
++        }
++    }
++}
++
+ static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
+ {
+     CPUState *cpu;
+ 
++    fast_jump_inval_tb(tb);
++
+     if (tb_cflags(tb) & CF_PCREL) {
+         /*
+          * A TB may be at any virtual address, so finding it means a walk
+diff --git a/accel/tcg/tcg-all.c b/accel/tcg/tcg-all.c
+index 18ea0c5..721ca5b 100644
+--- a/accel/tcg/tcg-all.c
++++ b/accel/tcg/tcg-all.c
+@@ -27,6 +27,7 @@
+ #include "system/tcg.h"
+ #include "exec/replay-core.h"
+ #include "exec/icount.h"
++#include "exec/fast-jump.h"
+ #include "tcg/startup.h"
+ #include "qapi/error.h"
+ #include "qemu/error-report.h"
+@@ -240,6 +241,10 @@ static void tcg_set_one_insn_per_tb(Object *obj, bool value, Error **errp)
+     s->one_insn_per_tb = value;
+     /* Set the global also: this changes the behaviour */
+     qatomic_set(&one_insn_per_tb, value);
++    CPUState *cpu;
++    CPU_FOREACH(cpu) {
++        fast_jump_clear(cpu);
++    }
+ }
+ 
+ static int tcg_gdbstub_supported_sstep_flags(AccelState *as)
+diff --git a/accel/tcg/translate-all.c b/accel/tcg/translate-all.c
+index fba4e9d..21857fd 100644
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -33,6 +33,7 @@
+ #include "tb-jmp-cache.h"
+ #include "tb-hash.h"
+ #include "tb-context.h"
++#include "exec/fast-jump.h"
+ #include "tb-internal.h"
+ #include "internal-common.h"
+ #include "tcg/perf.h"
+@@ -171,6 +172,16 @@ static int cpu_unwind_data_from_tb(TranslationBlock *tb, uintptr_t host_pc,
+  * The cpu state corresponding to 'host_pc' is restored in
+  * preparation for exiting the TB.
+  */
++/* True too if this isn't in a TB. */
++bool tb_insn_is_last(uintptr_t host_pc)
++{
++    TranslationBlock *tb = host_pc ? tcg_tb_lookup(host_pc) : NULL;
++    uint64_t data[INSN_START_WORDS];
++
++    return !tb || tb->icount == 1 || (tb_cflags(tb) & CF_USE_ICOUNT)
++           || cpu_unwind_data_from_tb(tb, host_pc, data) == 1;
++}
++
+ void cpu_restore_state_from_tb(CPUState *cpu, TranslationBlock *tb,
+                                uintptr_t host_pc)
+ {
+@@ -309,6 +320,8 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
+     tb->cs_base = s.cs_base;
+     tb->flags = s.flags;
+     tb->cflags = s.cflags;
++    tb->fast_id = fast_jump_id(s.flags, s.cs_base, s.cflags);
++    tb->fast_h = 0;
+     tb_set_page_addr0(tb, phys_pc);
+     tb_set_page_addr1(tb, -1);
+     if (phys_pc != -1) {
+@@ -637,4 +650,5 @@ void tcg_flush_jmp_cache(CPUState *cpu)
+     for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
+         qatomic_set(&jc->array[i].tb, NULL);
+     }
++    fast_jump_clear(cpu);
+ }
+diff --git a/accel/tcg/translator.c b/accel/tcg/translator.c
+index 034f2f3..7c68b0e 100644
+--- a/accel/tcg/translator.c
++++ b/accel/tcg/translator.c
+@@ -24,6 +24,13 @@
+ static void set_can_do_io(DisasContextBase *db, bool val)
+ {
+     QEMU_BUILD_BUG_ON(sizeof_field(CPUState, neg.can_do_io) != 1);
++    /*
++     * That's two stores in every block, for something few blocks do: with
++     * no icount, io_prepare() finds out from the return address instead.
++     */
++    if (!(tb_cflags(db->tb) & CF_USE_ICOUNT)) {
++        return;
++    }
+     tcg_gen_st8_i32(tcg_constant_i32(val), tcg_env,
+                     offsetof(CPUState, neg.can_do_io) - sizeof(CPUState));
+ }
+diff --git a/cpu-common.c b/cpu-common.c
+index 988d057..f121c72 100644
+--- a/cpu-common.c
++++ b/cpu-common.c
+@@ -20,6 +20,7 @@
+ #include "qemu/osdep.h"
+ #include "qemu/main-loop.h"
+ #include "exec/cpu-common.h"
++#include "exec/fast-jump.h"
+ #include "hw/core/cpu.h"
+ #include "qemu/lockable.h"
+ #include "trace/trace-root.h"
+@@ -413,6 +414,7 @@ int cpu_breakpoint_insert(CPUState *cpu, vaddr pc, int flags,
+     if (breakpoint) {
+         *breakpoint = bp;
+     }
++    fast_jump_clear(cpu);
+ 
+     trace_breakpoint_insert(cpu->cpu_index, pc, flags);
+     return 0;
+diff --git a/cpu-target.c b/cpu-target.c
+index f030e2c..0959fcc 100644
+--- a/cpu-target.c
++++ b/cpu-target.c
+@@ -24,6 +24,7 @@
+ #include "exec/replay-core.h"
+ #include "exec/log.h"
+ #include "hw/core/cpu.h"
++#include "exec/fast-jump.h"
+ #include "trace/trace-root.h"
+ 
+ /* enable or disable single step mode. EXCP_DEBUG is returned by the
+@@ -32,6 +33,7 @@ void cpu_single_step(CPUState *cpu, int enabled)
+ {
+     if (cpu->singlestep_enabled != enabled) {
+         cpu->singlestep_enabled = enabled;
++        fast_jump_clear(cpu);
+ 
+ #if !defined(CONFIG_USER_ONLY)
+         const AccelOpsClass *ops = cpus_get_accel();
+diff --git a/include/exec/fast-jump.h b/include/exec/fast-jump.h
+new file mode 100644
+index 0000000..480369c
+--- /dev/null
++++ b/include/exec/fast-jump.h
+@@ -0,0 +1,48 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * Finding the next translation block without leaving generated code.
++ *
++ * tb_lookup() compares the program counter, flags, cs_base and cflags. When
++ * a block jumps, its translator usually knows all but the program counter,
++ * so each set of the other three gets a number (fast_jump_id), and the block
++ * compares two words: the program counter and that number.
++ *
++ * The table is indexed as the jump cache is (tb_jmp_cache_hash_func), so
++ * that one page's entries can be cleared by themselves. Only the CPU it
++ * belongs to fills it (fast_jump_fill, from a target's own lookup helper);
++ * any thread may clear an entry's id. No entry is made while anything is on
++ * that has to see every block: breakpoints, single step, logging of blocks.
++ */
++#ifndef EXEC_FAST_JUMP_H
++#define EXEC_FAST_JUMP_H
++
++#include "hw/core/cpu.h"
++
++#define FAST_JUMP_SHIFT 4
++
++typedef struct CPUFastJump {
++    uint32_t pc;
++    uint32_t id;                        /* 0: nothing here */
++    const void *code;
++} QEMU_ALIGNED(1 << FAST_JUMP_SHIFT) CPUFastJump;
++
++/* The number for these; 0 when there are too many. */
++uint32_t fast_jump_id(uint32_t flags, uint64_t cs_base, uint32_t cflags);
++
++/* @tb is what @cpu's jump cache has at @hash for @pc. */
++void fast_jump_fill(CPUState *cpu, TranslationBlock *tb, uint32_t pc,
++                    uint32_t hash);
++
++#define FAST_JUMP_SIZE 4096             /* TB_JMP_CACHE_SIZE */
++
++/* Forget everything: something wants to see each block from now on. */
++static inline void fast_jump_clear(CPUState *cpu)
++{
++    if (cpu->fast_jmp) {
++        for (int i = 0; i < FAST_JUMP_SIZE; i++) {
++            qatomic_set(&cpu->fast_jmp[i].id, 0);
++        }
++    }
++}
++
++#endif
+diff --git a/include/exec/tlb-common.h b/include/exec/tlb-common.h
+index 03b5a8f..e1213a4 100644
+--- a/include/exec/tlb-common.h
++++ b/include/exec/tlb-common.h
+@@ -25,13 +25,19 @@
+ typedef union CPUTLBEntry {
+     struct {
+         uintptr_t addr_read;
++#ifdef __arm__
++        /* Beside both addr_read and addr_write, so that one LDRD loads it. */
++        uintptr_t addend;
++#endif
+         uintptr_t addr_write;
+         uintptr_t addr_code;
++#ifndef __arm__
+         /*
+          * Addend to virtual address to get host address.  IO accesses
+          * use the corresponding iotlb value.
+          */
+         uintptr_t addend;
++#endif
+     };
+     /*
+      * Padding to get a power of two size, as well as index
+@@ -40,6 +46,13 @@ typedef union CPUTLBEntry {
+     uintptr_t addr_idx[(1 << CPU_TLB_ENTRY_BITS) / sizeof(uintptr_t)];
+ } CPUTLBEntry;
+ 
++/* Where in addr_idx an MMUAccessType's address is. */
++#ifdef __arm__
++#define TLB_ADDR_IDX(type) ((type) + ((type) != 0))
++#else
++#define TLB_ADDR_IDX(type) (type)
++#endif
++
+ QEMU_BUILD_BUG_ON(sizeof(CPUTLBEntry) != (1 << CPU_TLB_ENTRY_BITS));
+ 
+ /*
+diff --git a/include/exec/translation-block.h b/include/exec/translation-block.h
+index cdce399..180012c 100644
+--- a/include/exec/translation-block.h
++++ b/include/exec/translation-block.h
+@@ -90,6 +90,11 @@ struct TranslationBlock {
+ 
+     /* size of target code for this block (1 <= size <= TARGET_PAGE_SIZE) */
+     uint16_t size;
++    /* fast-jump.h: the id of this TB's state, and where it is in the tables:
++       0 nowhere, h + 1, or FAST_JUMP_MANY */
++#define FAST_JUMP_MANY 0xffff
++    uint16_t fast_id;
++    uint16_t fast_h;
+     uint16_t icount;
+ 
+     struct tb_tc tc;
+diff --git a/include/hw/core/cpu.h b/include/hw/core/cpu.h
+index 9615051..7ddcf26 100644
+--- a/include/hw/core/cpu.h
++++ b/include/hw/core/cpu.h
+@@ -521,6 +521,7 @@ struct CPUState {
+     MemoryRegion *memory;
+ 
+     struct CPUJumpCache *tb_jmp_cache;
++    struct CPUFastJump *fast_jmp;       /* see exec/fast-jump.h */
+ 
+     GArray *gdb_regs;
+     int gdb_num_regs;
+diff --git a/include/tcg/tcg-op-common.h b/include/tcg/tcg-op-common.h
+index f752ef4..53f5290 100644
+--- a/include/tcg/tcg-op-common.h
++++ b/include/tcg/tcg-op-common.h
+@@ -75,6 +75,12 @@ void tcg_gen_goto_tb(unsigned idx);
+  */
+ void tcg_gen_lookup_and_goto_ptr(void);
+ 
++/**
++ * tcg_gen_goto_ptr() - jump to the address a target's own lookup gave
++ * @ptr: a block's code, or the epilogue
++ */
++void tcg_gen_goto_ptr(TCGv_ptr ptr);
++
+ void tcg_gen_plugin_cb(unsigned from);
+ void tcg_gen_plugin_mem_cb(TCGv_i64 addr, unsigned meminfo);
+ 
+diff --git a/target/i386/cpu.c b/target/i386/cpu.c
+index 0b50b5d..e0d03f3 100644
+--- a/target/i386/cpu.c
++++ b/target/i386/cpu.c
+@@ -9279,8 +9279,14 @@ static void x86_cpu_realizefn(DeviceState *dev, Error **errp)
+     unsigned requested_lbr_fmt;
+ 
+ #if defined(CONFIG_TCG) && !defined(CONFIG_USER_ONLY)
+-    /* Use pc-relative instructions in system-mode */
++    /*
++     * Use pc-relative instructions in system-mode, so that code at several
++     * addresses is translated once. That's rare in 32-bit guests, and costs
++     * a new EIP at every jump, where fixed blocks chained together need none.
++     */
++#ifdef TARGET_X86_64
+     tcg_cflags_set(cs, CF_PCREL);
++#endif
+ #endif
+ 
+     /*
+diff --git a/target/i386/helper.h b/target/i386/helper.h
+index 673bd2e..5a56336 100644
+--- a/target/i386/helper.h
++++ b/target/i386/helper.h
+@@ -1,3 +1,6 @@
++DEF_HELPER_FLAGS_1(x86_lookup_tb_ptr, TCG_CALL_NO_WG_SE, cptr, env)
++DEF_HELPER_2(x86_check_jump, void, env, ptr)
++
+ DEF_HELPER_FLAGS_4(cc_compute_all, TCG_CALL_NO_RWG_SE, tl, tl, tl, tl, int)
+ DEF_HELPER_FLAGS_4(cc_compute_c, TCG_CALL_NO_RWG_SE, tl, tl, tl, tl, int)
+ DEF_HELPER_FLAGS_3(cc_compute_nz, TCG_CALL_NO_RWG_SE, tl, tl, tl, int)
+diff --git a/target/i386/tcg/emit.c.inc b/target/i386/tcg/emit.c.inc
+index 7d11c23..3f5260d 100644
+--- a/target/i386/tcg/emit.c.inc
++++ b/target/i386/tcg/emit.c.inc
+@@ -3630,7 +3630,8 @@ static void gen_RETF(DisasContext *s, X86DecodedInsn *decode)
+         gen_helper_lret_protected(tcg_env, tcg_constant_i32(s->dflag - 1),
+                                   tcg_constant_i32(adjust));
+     }
+-    s->base.is_jmp = DISAS_EOB_ONLY;
++    s->fast_jump = false;               /* CS has changed */
++    s->base.is_jmp = DISAS_JUMP;
+ }
+ 
+ /*
+diff --git a/target/i386/tcg/meson.build b/target/i386/tcg/meson.build
+index c57e661..2aeac63 100644
+--- a/target/i386/tcg/meson.build
++++ b/target/i386/tcg/meson.build
+@@ -9,6 +9,7 @@ i386_ss.add(when: 'CONFIG_TCG', if_true: files(
+   'misc_helper.c',
+   'mpx_helper.c',
+   'seg_helper.c',
++  'tb-lookup.c',
+   'tcg-cpu.c',
+   'translate.c'), if_false: files('tcg-stub.c'))
+ 
+diff --git a/target/i386/tcg/tb-lookup.c b/target/i386/tcg/tb-lookup.c
+new file mode 100644
+index 0000000..e60f4a2
+--- /dev/null
++++ b/target/i386/tcg/tb-lookup.c
+@@ -0,0 +1,100 @@
++/*
++ * i386: the usual case of finding the next translation block.
++ *
++ * Indirect jumps, returns and jumps to another page all come here, millions
++ * of times a second, so this is lookup_tb_ptr with everything that is known
++ * for this target written out, and its uncommon parts left to it. It works
++ * out what x86_get_tb_cpu_state() and curr_cflags() do: keep them in step.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "cpu.h"
++#include "exec/helper-proto.h"
++#include "exec/translation-block.h"
++#include "exec/target_page.h"
++#include "exec/fast-jump.h"
++#include "accel/tcg/cpu-ops.h"
++#include "../../../accel/tcg/tb-hash.h"
++#include "tcg/tcg.h"
++
++extern bool one_insn_per_tb;
++
++const void *HELPER(x86_lookup_tb_ptr)(CPUX86State *env)
++{
++#ifndef TARGET_X86_64
++    CPUState *cpu = env_cpu(env);
++    TranslationBlock *tb;
++    CPUJumpCache *jc = cpu->tb_jmp_cache;
++    uint32_t cs_base = env->segs[R_CS].base;
++    uint32_t pc = cs_base + env->eip;
++    uint32_t tmp = pc ^ (pc >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS));
++    uint32_t hash = ((tmp >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS))
++                     & TB_JMP_PAGE_MASK) | (tmp & TB_JMP_ADDR_MASK);
++    uint32_t x87 = 0;
++
++    tb = qatomic_read(&jc->array[hash].tb);
++    if (unlikely(!tb) || unlikely((uint32_t)jc->array[hash].pc != pc)) {
++        goto slow;
++    }
++
++#ifdef X87_FAST
++    x87 = env->x87_fast.mode;
++    if (x87 & X87M_FAST) {
++        x87 |= env->fpstt << X87M_TOP_SHIFT;
++    }
++#endif
++    if (unlikely((uint32_t)tb->cs_base != cs_base
++                 || (uint32_t)(tb->cs_base >> 32) != x87
++                 || tb->flags != (env->hflags
++                                  | (env->eflags & (IOPL_MASK | TF_MASK
++                                                    | RF_MASK | VM_MASK
++                                                    | AC_MASK)))
++                 || tb_cflags(tb) != cpu->tcg_cflags)) {
++        goto slow;
++    }
++    /* All of these are for debugging. */
++    if (unlikely(cpu->singlestep_enabled
++                 || !QTAILQ_EMPTY(&cpu->breakpoints)
++                 || qatomic_read(&one_insn_per_tb)
++                 || qemu_loglevel_mask(CPU_LOG_TB_CPU | CPU_LOG_EXEC
++                                       | CPU_LOG_TB_NOCHAIN))) {
++        goto slow;
++    }
++    cpu->neg.can_do_io = true;
++    fast_jump_fill(cpu, tb, pc, hash);
++    return tb->tc.ptr;
++
++ slow:
++#endif
++    return HELPER(lookup_tb_ptr)(env);
++}
++
++/* QEMU$JumpCheck: what the generated code found against the long way. */
++void HELPER(x86_check_jump)(CPUX86State *env, void *code)
++{
++    static unsigned n, bad;
++    const void *want;
++
++    if (qatomic_read(&env_cpu(env)->interrupt_request)) {
++        return;                         /* state may be about to change */
++    }
++    want = HELPER(lookup_tb_ptr)(env);
++    n++;
++    if (want != code && bad++ < 20) {
++        TranslationBlock *a = tcg_tb_lookup((uintptr_t)code + 1);
++
++        fprintf(stderr, "fast jump %u wrong: eip %x want %p got %p\n",
++                n, (unsigned)env->eip, want, code);
++        if (a) {
++            fprintf(stderr, " got flags %x cs_base %llx cflags %x;"
++                    " now hflags %x eflags %x\n", a->flags,
++                    (long long)a->cs_base, a->cflags, env->hflags,
++                    (unsigned)env->eflags);
++        }
++    }
++    if (!(n & 0xffffff)) {
++        fprintf(stderr, "fast jumps: %u checked, %u wrong\n", n, bad);
++    }
++}
+diff --git a/target/i386/tcg/translate.c b/target/i386/tcg/translate.c
+index 7989859..2dde0e8 100644
+--- a/target/i386/tcg/translate.c
++++ b/target/i386/tcg/translate.c
+@@ -34,6 +34,7 @@
+ #include "decode-new.h"
+ 
+ #include "exec/log.h"
++#include "exec/fast-jump.h"
+ 
+ #define HELPER_H "helper.h"
+ #include "exec/helper-info.c.inc"
+@@ -87,6 +88,9 @@ static TCGv_i64 cpu_bndu[4];
+ #define X87_OFS(field) offsetof(CPUX86State, x87_fast.field)
+ #endif
+ 
++/* QEMU$FastJump 0 turns fast jumps off; QEMU$JumpCheck 1 checks each. */
++static bool fast_jump_on = true, fast_jump_check;
++
+ typedef struct DisasContext {
+     DisasContextBase base;
+ 
+@@ -133,6 +137,9 @@ typedef struct DisasContext {
+     int cpuid_7_1_eax_features;
+     int cpuid_xsave_features;
+ 
++    bool fast_jump;         /* see gen_lookup_and_goto_ptr */
++    bool seg_loaded;        /* the last instruction loaded a segment */
++
+ #ifdef X87_FAST
+     uint32_t x87;           /* X87M_*, from the TB's flags */
+     int x87_top;            /* all from here for X87M_FAST only */
+@@ -386,6 +393,77 @@ static void assume_cc_op(DisasContext *s, CCOp op)
+     set_cc_op_1(s, op, false);
+ }
+ 
++/*
++ * As tcg_gen_lookup_and_goto_ptr, with this target's quicker lookup.
++ * SAME: nothing that a TB's flags hold has changed since the start of this
++ * one, as far as the front end knows; see exec/fast-jump.h.
++ */
++static void gen_lookup_and_goto_ptr(DisasContext *s, bool same)
++{
++    TCGv_ptr ptr;
++
++    if (tb_cflags(s->base.tb) & CF_NO_GOTO_PTR) {
++        tcg_gen_exit_tb(NULL, 0);
++        return;
++    }
++#ifndef TARGET_X86_64
++    if (same && s->fast_jump && !(s->flags & (HF_INHIBIT_IRQ_MASK | HF_TF_MASK
++                                             | HF_RF_MASK | HF_MPX_EN_MASK))) {
++        uint64_t cs_base = (uint32_t)s->cs_base;
++        uint32_t id;
++
++#ifdef X87_FAST
++        if (s->x87_unsure || s->x87_round == X87_ROUND_UNKNOWN) {
++            goto slow;
++        }
++        cs_base |= (uint64_t)s->x87 << 32;
++        if (s->x87 & X87M_FAST) {
++            cs_base |= (uint64_t)s->x87_top << (32 + X87M_TOP_SHIFT);
++        }
++#endif
++        id = fast_jump_id(s->flags, cs_base, tb_cflags(s->base.tb));
++        if (id) {
++            TCGLabel *miss = gen_new_label();
++            TCGv_i32 pc = cpu_eip, h = tcg_temp_new_i32();
++            TCGv_i32 t = tcg_temp_new_i32();
++            TCGv_ptr p = tcg_temp_new_ptr(), e = tcg_temp_new_ptr();
++
++            if (s->cs_base) {
++                pc = tcg_temp_new_i32();
++                tcg_gen_addi_i32(pc, cpu_eip, s->cs_base);
++            }
++            /* tb_jmp_cache_hash_func(), times the size of an entry */
++            tcg_gen_shri_i32(h, pc, 6);
++            tcg_gen_xor_i32(h, h, pc);
++            tcg_gen_shri_i32(t, h, 6 - FAST_JUMP_SHIFT);
++            tcg_gen_deposit_i32(t, t, h, FAST_JUMP_SHIFT, 6);
++            tcg_gen_andi_i32(t, t, 0xfff << FAST_JUMP_SHIFT);
++            tcg_gen_ld_ptr(p, tcg_env,
++                           (intptr_t)offsetof(ArchCPU, parent_obj.fast_jmp)
++                           - (intptr_t)offsetof(ArchCPU, env));
++            tcg_gen_ext_i32_ptr(e, t);
++            tcg_gen_add_ptr(e, e, p);
++            tcg_gen_ld_i32(t, e, offsetof(CPUFastJump, pc));
++            tcg_gen_brcond_i32(TCG_COND_NE, t, pc, miss);
++            tcg_gen_ld_i32(t, e, offsetof(CPUFastJump, id));
++            tcg_gen_brcondi_i32(TCG_COND_NE, t, id, miss);
++            tcg_gen_ld_ptr(p, e, offsetof(CPUFastJump, code));
++            if (fast_jump_check) {
++                gen_helper_x86_check_jump(tcg_env, p);
++            }
++            tcg_gen_goto_ptr(p);
++            gen_set_label(miss);
++        }
++    }
++#ifdef X87_FAST
++ slow:
++#endif
++#endif
++    ptr = tcg_temp_new_ptr();
++    gen_helper_x86_lookup_tb_ptr(ptr, tcg_env);
++    tcg_gen_goto_ptr(ptr);
++}
++
+ static void gen_update_cc_op(DisasContext *s)
+ {
+     if (s->cc_op_dirty) {
+@@ -2068,6 +2146,7 @@ static void gen_movl_seg(DisasContext *s, X86Seg seg_reg, TCGv src, bool inhibit
+          */
+         if (seg_reg == R_SS || (CODE32(s) && seg_reg < R_FS)) {
+             s->base.is_jmp = DISAS_EOB_NEXT;
++            s->seg_loaded = true;
+         }
+     } else {
+         gen_op_movl_seg_real(s, seg_reg, src);
+@@ -2105,6 +2184,7 @@ static void gen_far_call(DisasContext *s)
+                               tcg_constant_i32(s->dflag - 1),
+                               eip_next_i32(s));
+     }
++    s->fast_jump = false;               /* CS has changed */
+     s->base.is_jmp = DISAS_JUMP;
+ }
+ 
+@@ -2119,6 +2199,7 @@ static void gen_far_jmp(DisasContext *s)
+         gen_op_movl_seg_real(s, R_CS, s->T1);
+         gen_op_jmp_v(s, s->T0);
+     }
++    s->fast_jump = false;               /* CS has changed */
+     s->base.is_jmp = DISAS_JUMP;
+ }
+ 
+@@ -2343,7 +2424,7 @@ gen_eob(DisasContext *s, int mode)
+     } else if (mode == DISAS_JUMP &&
+                /* give irqs a chance to happen */
+                !inhibit_reset) {
+-        tcg_gen_lookup_and_goto_ptr();
++        gen_lookup_and_goto_ptr(s, true);
+     } else {
+         tcg_gen_exit_tb(NULL, 0);
+     }
+@@ -2407,7 +2488,7 @@ static void gen_jmp_rel(DisasContext *s, MemOp ot, int diff, int tb_num)
+             if (!(tb_cflags(s->base.tb) & CF_PCREL)) {
+                 tcg_gen_movi_tl(cpu_eip, new_eip);
+             }
+-            tcg_gen_lookup_and_goto_ptr();
++            gen_lookup_and_goto_ptr(s, false);
+             gen_set_label(same);
+         }
+ #endif
+@@ -3847,6 +3928,13 @@ void tcg_x86_init(void)
+     };
+ #endif
+     int i;
++    const char *e = getenv("QEMU$FastJump");
++
++    if (e && !atoi(e)) {
++        fast_jump_on = false;
++    }
++    e = getenv("QEMU$JumpCheck");
++    fast_jump_check = e && atoi(e);
+ 
+ #ifdef X87_FAST
+     x87_fast_init();
+@@ -3909,6 +3997,8 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
+     dc->x87_unsure = dc->x87_live = dc->x87_ip_due = false;
+ #endif
+     dc->pc_save = dc->base.pc_next;
++    dc->seg_loaded = false;
++    dc->fast_jump = cflags == cpu->tcg_cflags && fast_jump_on;
+     dc->flags = flags;
+ #ifndef CONFIG_USER_ONLY
+     dc->cpl = cpl;
+@@ -4062,6 +4152,15 @@ static void i386_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
+     case DISAS_EOB_INHIBIT_IRQ:
+         assert(dc->base.pc_next == dc->pc);
+         gen_update_eip_cur(dc);
++        if (dc->seg_loaded && dc->base.is_jmp == DISAS_EOB_NEXT) {
++            /*
++             * Only the flags may differ now: nothing that the main loop has
++             * to look at, so go straight on.
++             */
++            dc->fast_jump = false;
++            gen_eob(dc, DISAS_JUMP);
++            break;
++        }
+         /* fall through */
+     case DISAS_EOB_ONLY:
+     case DISAS_EOB_RECHECK_TF:
+diff --git a/target/i386/tcg/x87-vfp.c.inc b/target/i386/tcg/x87-vfp.c.inc
+index 72c7b5d..284fc46 100644
+--- a/target/i386/tcg/x87-vfp.c.inc
++++ b/target/i386/tcg/x87-vfp.c.inc
+@@ -97,7 +97,7 @@ static void gen_x87_leave_unless(DisasContext *s, TCGv_i32 v, uint32_t want,
+     } else {
+         gen_update_eip_cur(s);
+     }
+-    tcg_gen_lookup_and_goto_ptr();
++    gen_lookup_and_goto_ptr(s, false);
+     gen_set_label(stay);
+     s->pc_save = pc_save;
+ }
+diff --git a/tcg/arm/tcg-target.c.inc b/tcg/arm/tcg-target.c.inc
+index 87ded53..80d2566 100644
+--- a/tcg/arm/tcg-target.c.inc
++++ b/tcg/arm/tcg-target.c.inc
+@@ -102,6 +102,8 @@ static TCGReg tcg_target_call_oarg_reg(TCGCallReturnKind kind, int slot)
+ #define TCG_REG_TMP  TCG_REG_R12
+ #define TCG_VEC_TMP  TCG_REG_Q15
+ #define TCG_REG_GUEST_BASE  TCG_REG_R11
++/* System mode: ~(TARGET_PAGE_MASK | 3), for the usual access's TLB check */
++#define TCG_REG_PAGE_WORDS  TCG_REG_R11
+ 
+ typedef enum {
+     COND_EQ = 0x0,
+@@ -1369,13 +1371,15 @@ static const TCGLdstHelperParam ldst_helper_param = {
+ /*
+  * The start of a slow path: if the page was in the TLB after all, and only
+  * the alignment stopped the fast path, do the access here by bytes.
+- * From prepare_host_addr: R1 is the TLB addend, R2 the comparator and TMP
++ * From prepare_host_addr: BASE is the TLB addend, CMP the comparator and TMP
+  * the address without its offset in the page, except the bits of alignment.
+  */
+ static void tcg_out_unaligned(TCGContext *s, TCGLabelQemuLdst *lb, MemOp opc)
+ {
+     unsigned size = opc & MO_SIZE;
+     TCGReg addr = lb->addr_reg, data = lb->datalo_reg;
++    TCGReg base = lb->is_ld ? TCG_REG_R3 : TCG_REG_R2;
++    TCGReg cmp = lb->is_ld ? TCG_REG_R2 : TCG_REG_R3;
+     tcg_insn_unit *miss;
+ 
+     if (!tcg_use_softmmu || !use_armv7_instructions ||
+@@ -1392,7 +1396,7 @@ static void tcg_out_unaligned(TCGContext *s, TCGLabelQemuLdst *lb, MemOp opc)
+ 
+     /* Only the low bits differ? (The TLB's flags are above them.) */
+     tcg_out_dat_reg(s, COND_AL, ARITH_EOR, TCG_REG_TMP, TCG_REG_TMP,
+-                    TCG_REG_R2, 0);
++                    cmp, 0);
+     tcg_out_dat_imm(s, COND_AL, ARITH_CMP, 0, TCG_REG_TMP, 1 << size);
+     /* And all in one page? */
+     tcg_out_dat_reg(s, COND_CC, ARITH_MOV, TCG_REG_R0, 0, addr,
+@@ -1405,17 +1409,17 @@ static void tcg_out_unaligned(TCGContext *s, TCGLabelQemuLdst *lb, MemOp opc)
+ 
+     if (lb->is_ld) {
+         tcg_out_memop_r(s, COND_AL, INSN_LDRB_REG, TCG_REG_R0,
+-                        TCG_REG_R1, addr, 1, 1, 1);
+-        tcg_out_ld8_12(s, COND_AL, TCG_REG_R2, TCG_REG_R1, 1);
++                        base, addr, 1, 1, 1);
++        tcg_out_ld8_12(s, COND_AL, TCG_REG_R2, base, 1);
+         if (size == MO_32) {
+             tcg_out_dat_reg(s, COND_AL, ARITH_ORR, TCG_REG_R0, TCG_REG_R0,
+                             TCG_REG_R2, SHIFT_IMM_LSL(8));
+-            tcg_out_ld8_12(s, COND_AL, TCG_REG_R2, TCG_REG_R1, 2);
+-            tcg_out_ld8_12(s, COND_AL, TCG_REG_R1, TCG_REG_R1, 3);
++            tcg_out_ld8_12(s, COND_AL, TCG_REG_R2, base, 2);
++            tcg_out_ld8_12(s, COND_AL, base, base, 3);
+             tcg_out_dat_reg(s, COND_AL, ARITH_ORR, TCG_REG_R0, TCG_REG_R0,
+                             TCG_REG_R2, SHIFT_IMM_LSL(16));
+             tcg_out_dat_reg(s, COND_AL, ARITH_ORR, data, TCG_REG_R0,
+-                            TCG_REG_R1, SHIFT_IMM_LSL(24));
++                            base, SHIFT_IMM_LSL(24));
+         } else {
+             tcg_out_dat_reg(s, COND_AL, ARITH_ORR, data, TCG_REG_R0,
+                             TCG_REG_R2, SHIFT_IMM_LSL(8));
+@@ -1425,11 +1429,11 @@ static void tcg_out_unaligned(TCGContext *s, TCGLabelQemuLdst *lb, MemOp opc)
+         }
+     } else {
+         tcg_out_memop_r(s, COND_AL, INSN_STRB_REG, data,
+-                        TCG_REG_R1, addr, 1, 1, 1);
++                        base, addr, 1, 1, 1);
+         for (unsigned i = 1; i < 1u << size; i++) {
+             tcg_out_dat_reg(s, COND_AL, ARITH_MOV, TCG_REG_R0, 0, data,
+                             SHIFT_IMM_LSR(8 * i));
+-            tcg_out_st8_12(s, COND_AL, TCG_REG_R0, TCG_REG_R1, i);
++            tcg_out_st8_12(s, COND_AL, TCG_REG_R0, base, i);
+         }
+     }
+     tcg_out_goto(s, COND_AL, lb->raddr);
+@@ -1488,7 +1492,7 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
+         *h = (HostAddress){
+             .cond = COND_AL,
+             .base = addr,
+-            .index = TCG_REG_R1,
++            .index = is_ld ? TCG_REG_R3 : TCG_REG_R2,
+             .index_scratch = true,
+         };
+     } else {
+@@ -1514,8 +1518,7 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
+ 
+     if (tcg_use_softmmu) {
+         int mem_index = get_mmuidx(oi);
+-        int cmp_off = is_ld ? offsetof(CPUTLBEntry, addr_read)
+-                            : offsetof(CPUTLBEntry, addr_write);
++        TCGReg cmp = is_ld ? TCG_REG_R2 : TCG_REG_R3;
+         int fast_off = tlb_mask_table_ofs(s, mem_index);
+         unsigned s_mask = (1 << (opc & MO_SIZE)) - 1;
+         TCGReg t_addr;
+@@ -1535,21 +1538,20 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
+                         SHIFT_IMM_LSR(TARGET_PAGE_BITS - CPU_TLB_ENTRY_BITS));
+ 
+         /*
+-         * Add the tlb_table pointer, creating the CPUTLBEntry address in R1.
+-         * Load the tlb comparator into R2 and the fast path addend into R1.
++         * Load the tlb comparator and the fast path addend together, into
++         * R2 and R3 for a load, or R3 and R2 for a store.
+          */
+-        if (cmp_off == 0) {
+-            tcg_out_ld32_rwb(s, COND_AL, TCG_REG_R2, TCG_REG_R1, TCG_REG_R0);
++        QEMU_BUILD_BUG_ON(offsetof(CPUTLBEntry, addr_read) != 0);
++        QEMU_BUILD_BUG_ON(offsetof(CPUTLBEntry, addend) != 4);
++        QEMU_BUILD_BUG_ON(offsetof(CPUTLBEntry, addr_write) != 8);
++        if (is_ld) {
++            tcg_out_ldrd_r(s, COND_AL, TCG_REG_R2, TCG_REG_R1, TCG_REG_R0);
+         } else {
+             tcg_out_dat_reg(s, COND_AL, ARITH_ADD,
+                             TCG_REG_R1, TCG_REG_R1, TCG_REG_R0, 0);
+-            tcg_out_ld32_12(s, COND_AL, TCG_REG_R2, TCG_REG_R1, cmp_off);
++            tcg_out_ldrd_8(s, COND_AL, TCG_REG_R2, TCG_REG_R1, 4);
+         }
+ 
+-        /* Load the tlb addend.  */
+-        tcg_out_ld32_12(s, COND_AL, TCG_REG_R1, TCG_REG_R1,
+-                        offsetof(CPUTLBEntry, addend));
+-
+         /*
+          * Check alignment, check comparators.
+          * Do this in 2-4 insns.  Use MOVW for v7, if possible,
+@@ -1569,11 +1571,16 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
+                             addr, s_mask - a_mask);
+         }
+         if (use_armv7_instructions && TARGET_PAGE_BITS <= 16) {
+-            tcg_out_movi32(s, COND_AL, TCG_REG_TMP, ~(TARGET_PAGE_MASK | a_mask));
++            TCGReg mask = TCG_REG_TMP;
++
++            if (a_mask == 3) {
++                mask = TCG_REG_PAGE_WORDS;
++            } else {
++                tcg_out_movi32(s, COND_AL, mask, ~(TARGET_PAGE_MASK | a_mask));
++            }
+             tcg_out_dat_reg(s, COND_AL, ARITH_BIC, TCG_REG_TMP,
+-                            t_addr, TCG_REG_TMP, 0);
+-            tcg_out_dat_reg(s, COND_AL, ARITH_CMP, 0,
+-                            TCG_REG_R2, TCG_REG_TMP, 0);
++                            t_addr, mask, 0);
++            tcg_out_dat_reg(s, COND_AL, ARITH_CMP, 0, cmp, TCG_REG_TMP, 0);
+         } else {
+             if (a_mask) {
+                 tcg_debug_assert(a_mask <= 0xff);
+@@ -1582,7 +1589,7 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
+             tcg_out_dat_reg(s, COND_AL, ARITH_MOV, TCG_REG_TMP, 0, t_addr,
+                             SHIFT_IMM_LSR(TARGET_PAGE_BITS));
+             tcg_out_dat_reg(s, (a_mask ? COND_EQ : COND_AL), ARITH_CMP,
+-                            0, TCG_REG_R2, TCG_REG_TMP,
++                            0, cmp, TCG_REG_TMP,
+                             SHIFT_IMM_LSL(TARGET_PAGE_BITS));
+         }
+     } else if (a_mask) {
+@@ -3567,6 +3574,12 @@ static void tcg_target_qemu_prologue(TCGContext *s)
+         tcg_regset_set_reg(s->reserved_regs, TCG_REG_GUEST_BASE);
+     }
+ 
++    if (tcg_use_softmmu) {
++        tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_PAGE_WORDS,
++                     ~(TARGET_PAGE_MASK | 3));
++        tcg_regset_set_reg(s->reserved_regs, TCG_REG_PAGE_WORDS);
++    }
++
+     tcg_out_x87_fpscr(s);
+     tcg_out_b_reg(s, COND_AL, tcg_target_call_iarg_regs[1]);
+ 
+diff --git a/tcg/tcg-op.c b/tcg/tcg-op.c
+index ab7b409..c1e9b02 100644
+--- a/tcg/tcg-op.c
++++ b/tcg/tcg-op.c
+@@ -3245,6 +3245,12 @@ void tcg_gen_goto_tb(unsigned idx)
+     tcg_gen_op1i(INDEX_op_goto_tb, 0, idx);
+ }
+ 
++void tcg_gen_goto_ptr(TCGv_ptr ptr)
++{
++    plugin_gen_disable_mem_helpers();
++    tcg_gen_op1i(INDEX_op_goto_ptr, TCG_TYPE_PTR, tcgv_ptr_arg(ptr));
++}
++
+ void tcg_gen_lookup_and_goto_ptr(void)
+ {
+     TCGv_ptr ptr;
+-- 
+2.43.0
+

@@ -1,0 +1,388 @@
+From 4b754ca0cd90d63918cfaa685356d36a6253ae59 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:44:42 +0000
+Subject: [PATCH 17/34] RISC OS: keep small disc writes back for up to a second
+
+Windows 95 makes 4,600 while it starts, of a sector or so, and waits for
+each one. QEMU$DiscDelay (milliseconds) changes it; 0 is off.
+---
+ block/file-posix.c       | 261 ++++++++++++++++++++++++++++++++-------
+ util/qemu-thread-posix.c |   3 +-
+ 2 files changed, 220 insertions(+), 44 deletions(-)
+
+diff --git a/block/file-posix.c b/block/file-posix.c
+index 05eded6..88a448a 100644
+--- a/block/file-posix.c
++++ b/block/file-posix.c
+@@ -1737,6 +1737,13 @@ static int handle_aiocb_ioctl(void *opaque)
+ }
+ #endif /* linux */
+ 
++#if defined(__riscos__) || defined(TEST_RISCOS_IO)
++static int roc_fdatasync(int fd);
++#define file_fdatasync(fd) roc_fdatasync(fd)
++#else
++#define file_fdatasync(fd) qemu_fdatasync(fd)
++#endif
++
+ static int handle_aiocb_flush(void *opaque)
+ {
+     RawPosixAIOData *aiocb = opaque;
+@@ -1747,7 +1754,7 @@ static int handle_aiocb_flush(void *opaque)
+         return -s->page_cache_inconsistent;
+     }
+ 
+-    ret = qemu_fdatasync(aiocb->aio_fildes);
++    ret = file_fdatasync(aiocb->aio_fildes);
+     if (ret == -1) {
+         trace_file_flush_fdatasync_failed(errno);
+ 
+@@ -1772,7 +1779,7 @@ static int handle_aiocb_flush(void *opaque)
+     return 0;
+ }
+ 
+-#ifdef CONFIG_PREADV
++#if defined(CONFIG_PREADV) && !defined(TEST_RISCOS_IO)
+ 
+ static bool preadv_present = true;
+ 
+@@ -1840,7 +1847,12 @@ static ssize_t handle_aiocb_rw_vector(RawPosixAIOData *aiocb)
+  * SWI on core 0 (about 1.5 ms from an SD card), while guests often read a
+  * sector or two at a time.  So: whole 64 KB blocks, least recently used out.
+  * Only full blocks are kept (never the end of a file that may grow).
+- * Writes go straight to the file and update the blocks they touch.
++ *
++ * Small writes inside the file stay in the block for up to a second, as
++ * other systems' caches would keep them for longer: Windows 95 makes several
++ * thousand of a sector or so each time it starts, and waits for each.
++ * A flush by the guest or the block layer, truncating or closing the file,
++ * and the end of the program write them all. QEMU$DiscDelay 0 turns this off.
+  */
+ #define ROC_BLOCK 65536
+ #define ROC_COUNT 256           /* 16 MB */
+@@ -1849,16 +1861,133 @@ static struct {
+     int64_t block;
+     uint32_t used;
+     char *data;
++    unsigned lo, hi;            /* not written yet, if hi > 0 */
++    int64_t since;              /* ... and since when */
+ } roc[ROC_COUNT];
+ static pthread_mutex_t roc_lock = PTHREAD_MUTEX_INITIALIZER;
+ static uint32_t roc_clock;
+ static bool roc_ready;
++static int roc_error;           /* from a late write, for the next flush */
++static int roc_dirty;           /* blocks with something not written */
++static pthread_cond_t roc_cond = PTHREAD_COND_INITIALIZER;
++static int64_t roc_delay = -1;  /* ns */
++/* The end of a file, found not to fill its block: don't keep trying. */
++static int roc_short_fd = -1;
++static int64_t roc_short_block;
++
++/* Write what's waiting in block i. Call with the lock. */
++static void roc_clean(int i)
++{
++    unsigned done = roc[i].lo;
++    int64_t since = get_clock();
++
++    if (!roc[i].hi) {
++        return;
++    }
++    while (done < roc[i].hi) {
++        ssize_t r = pwrite(roc[i].fd, roc[i].data + done, roc[i].hi - done,
++                           roc[i].block * ROC_BLOCK + done);
++        if (r < 0 && errno == EINTR) {
++            continue;
++        }
++        if (r <= 0) {
++            roc_error = r ? errno : ENOSPC;
++            warn_report("a disc image couldn't be written: %s",
++                        strerror(roc_error));
++            break;
++        }
++        done += r;
++    }
++    roc[i].lo = roc[i].hi = 0;
++    roc_dirty--;
++    run_stats.disc_writes++;
++    run_stats.disc_ns += get_clock() - since;
++}
++
++static void roc_clean_file(int fd)
++{
++    int i;
++
++    for (i = 0; roc_dirty && i < ROC_COUNT; i++) {
++        if (roc[i].hi && (fd < 0 || roc[i].fd == fd)) {
++            roc_clean(i);
++        }
++    }
++}
++
++static int roc_fdatasync(int fd)
++{
++    int err;
++
++    pthread_mutex_lock(&roc_lock);
++    roc_clean_file(fd);
++    err = roc_error;
++    roc_error = 0;
++    pthread_mutex_unlock(&roc_lock);
++    if (err) {
++        errno = err;
++        return -1;
++    }
++    return qemu_fdatasync(fd);
++}
++
++static void roc_at_exit(void)
++{
++    if (roc_dirty && pthread_mutex_trylock(&roc_lock) == 0) {
++        roc_clean_file(-1);
++        pthread_mutex_unlock(&roc_lock);
++    }
++}
++
++static void *roc_writer(void *opaque)
++{
++    for (;;) {
++        int i;
++
++        pthread_mutex_lock(&roc_lock);
++        while (!roc_dirty) {
++            pthread_cond_wait(&roc_cond, &roc_lock);
++        }
++        pthread_mutex_unlock(&roc_lock);
++        g_usleep(roc_delay / 4000);
++        for (i = 0; i < ROC_COUNT; i++) {
++            /* one at a time, so that others get in between */
++            pthread_mutex_lock(&roc_lock);
++            if (roc[i].hi && get_clock() - roc[i].since >= roc_delay) {
++                roc_clean(i);
++            }
++            pthread_mutex_unlock(&roc_lock);
++        }
++    }
++    return NULL;
++}
++
++/* Whether to keep small writes back. Call with the lock. */
++static bool roc_later(void)
++{
++    if (roc_delay < 0) {
++        const char *e = getenv("QEMU$DiscDelay");
++        static QemuThread thread;
++
++        roc_delay = (e ? atoi(e) : 1000) * (int64_t)SCALE_MS;
++        if (roc_delay > 0) {
++            atexit(roc_at_exit);
++            qemu_thread_create(&thread, "disc writer", roc_writer, NULL,
++                               QEMU_THREAD_DETACHED);
++        }
++    }
++    return roc_delay > 0;
++}
+ 
+ static void roc_forget(int fd)
+ {
+     int i;
+ 
+     pthread_mutex_lock(&roc_lock);
++    roc_clean_file(fd);
++    if (roc_short_fd == fd) {
++        roc_short_fd = -1;
++    }
+     for (i = 0; roc_ready && i < ROC_COUNT; i++) {
+         if (roc[i].fd == fd) {
+             roc[i].fd = -1;
+@@ -1880,17 +2009,13 @@ static int roc_find(int fd, int64_t block)
+     return -1;
+ }
+ 
+-/* One piece: up to the end of the 64 KB block that OFF is in. */
+-static ssize_t roc_pread(int fd, char *buf, size_t len, int64_t off)
++/* The block's place, read in if need be; -1 if the file doesn't fill it. */
++static int roc_load(int fd, int64_t block)
+ {
+-    int64_t block = off / ROC_BLOCK;
+-    size_t in = off % ROC_BLOCK;
+     ssize_t got = 0;
+     int64_t since;
+     int i, j;
+ 
+-    len = MIN(len, ROC_BLOCK - in);
+-    pthread_mutex_lock(&roc_lock);
+     if (!roc_ready) {
+         for (i = 0; i < ROC_COUNT; i++) {
+             roc[i].fd = -1;
+@@ -1898,63 +2023,110 @@ static ssize_t roc_pread(int fd, char *buf, size_t len, int64_t off)
+         roc_ready = true;
+     }
+     i = roc_find(fd, block);
+-    if (i < 0) {
+-        for (i = 0, j = 1; j < ROC_COUNT; j++) {
+-            if (roc[j].used < roc[i].used) {
+-                i = j;
+-            }
+-        }
+-        roc[i].fd = -1;
+-        roc[i].used = 0;
+-        if (!roc[i].data) {
+-            roc[i].data = g_malloc(ROC_BLOCK);
++    if (i >= 0) {
++        roc[i].used = ++roc_clock;
++        return i;
++    }
++    for (i = 0, j = 1; j < ROC_COUNT; j++) {
++        if (roc[j].used < roc[i].used) {
++            i = j;
+         }
+-        since = get_clock();
+-        while (got < ROC_BLOCK) {
+-            ssize_t r = pread(fd, roc[i].data + got, ROC_BLOCK - got,
+-                              block * ROC_BLOCK + got);
+-            if (r < 0 && errno == EINTR) {
+-                continue;
+-            }
+-            if (r <= 0) {
+-                break;
+-            }
+-            got += r;
++    }
++    roc_clean(i);
++    roc[i].fd = -1;
++    roc[i].used = 0;
++    if (!roc[i].data) {
++        roc[i].data = g_malloc(ROC_BLOCK);
++    }
++    since = get_clock();
++    while (got < ROC_BLOCK) {
++        ssize_t r = pread(fd, roc[i].data + got, ROC_BLOCK - got,
++                          block * ROC_BLOCK + got);
++        if (r < 0 && errno == EINTR) {
++            continue;
+         }
+-        run_stats.disc_reads++;
+-        run_stats.disc_ns += get_clock() - since;
+-        if (got < ROC_BLOCK) {      /* the end of the file, or an error */
+-            pthread_mutex_unlock(&roc_lock);
+-            return pread(fd, buf, len, off);
++        if (r <= 0) {
++            break;
+         }
+-        roc[i].fd = fd;
+-        roc[i].block = block;
++        got += r;
+     }
++    run_stats.disc_reads++;
++    run_stats.disc_ns += get_clock() - since;
++    if (got < ROC_BLOCK) {      /* the end of the file, or an error */
++        roc_short_fd = fd;
++        roc_short_block = block;
++        return -1;
++    }
++    roc[i].fd = fd;
++    roc[i].block = block;
+     roc[i].used = ++roc_clock;
+-    memcpy(buf, roc[i].data + in, len);
++    return i;
++}
++
++/* One piece: up to the end of the 64 KB block that OFF is in. */
++static ssize_t roc_pread(int fd, char *buf, size_t len, int64_t off)
++{
++    size_t in = off % ROC_BLOCK;
++    int i;
++
++    len = MIN(len, ROC_BLOCK - in);
++    pthread_mutex_lock(&roc_lock);
++    i = roc_load(fd, off / ROC_BLOCK);
++    if (i >= 0) {
++        memcpy(buf, roc[i].data + in, len);
++    }
+     pthread_mutex_unlock(&roc_lock);
+-    return len;
++    return i >= 0 ? len : pread(fd, buf, len, off);
+ }
+ 
++/* One piece, as above, if it's small enough to keep; else all of it. */
+ static ssize_t roc_pwrite(int fd, const char *buf, size_t len, int64_t off)
+ {
++    int64_t block = off / ROC_BLOCK, since;
++    size_t in = off % ROC_BLOCK;
+     ssize_t r, done;
+-    int64_t since = get_clock();
++    int i;
+ 
+     pthread_mutex_lock(&roc_lock);
++    if (len < ROC_BLOCK && roc_later() &&
++        !(roc_short_fd == fd && roc_short_block == block)) {
++        i = roc_load(fd, block);
++        if (i >= 0) {
++            len = MIN(len, ROC_BLOCK - in);
++            memcpy(roc[i].data + in, buf, len);
++            if (roc[i].hi) {
++                roc[i].lo = MIN(roc[i].lo, in);
++                roc[i].hi = MAX(roc[i].hi, in + len);
++            } else {
++                roc[i].lo = in;
++                roc[i].hi = in + len;
++                roc[i].since = get_clock();
++                if (!roc_dirty++) {
++                    pthread_cond_signal(&roc_cond);
++                }
++            }
++            pthread_mutex_unlock(&roc_lock);
++            return len;
++        }
++    }
++    since = get_clock();
+     r = pwrite(fd, buf, len, off);
+     run_stats.disc_writes++;
+     run_stats.disc_ns += get_clock() - since;
+     for (done = 0; roc_ready && done < r; ) {
+-        int64_t block = (off + done) / ROC_BLOCK;
+-        size_t in = (off + done) % ROC_BLOCK;
+         size_t n = MIN(r - done, ROC_BLOCK - in);
+-        int i = roc_find(fd, block);
+ 
++        i = roc_find(fd, block);
+         if (i >= 0) {
+             memcpy(roc[i].data + in, buf + done, n);
+         }
++        if (in + n == ROC_BLOCK && roc_short_fd == fd &&
++            roc_short_block <= block) {
++            roc_short_fd = -1;          /* the file has grown past it */
++        }
+         done += n;
++        in = 0;
++        block++;
+     }
+     pthread_mutex_unlock(&roc_lock);
+     return r;
+@@ -2124,6 +2296,9 @@ static int translate_err(int err)
+ #ifdef CONFIG_FALLOCATE
+ static int do_fallocate(int fd, int mode, off_t offset, off_t len)
+ {
++#if defined(__riscos__) || defined(TEST_RISCOS_IO)
++    roc_forget(fd);     /* it changes the file behind the cache's back */
++#endif
+     do {
+         if (fallocate(fd, mode, offset, len) == 0) {
+             return 0;
+diff --git a/util/qemu-thread-posix.c b/util/qemu-thread-posix.c
+index bd868e0..69401c7 100644
+--- a/util/qemu-thread-posix.c
++++ b/util/qemu-thread-posix.c
+@@ -430,7 +430,8 @@ void qemu_thread_create(QemuThread *thread, const char *name,
+                                       (g_str_has_prefix(name, "CPU ") ||
+                                        strcmp(name, "qemu_main") == 0 ||
+                                        (!(io && *io == '0') &&
+-                                        strcmp(name, "worker") == 0)));
++                                        (strcmp(name, "worker") == 0 ||
++                                         strcmp(name, "disc writer") == 0))));
+     }
+ #endif
+ 
+-- 
+2.43.0
+

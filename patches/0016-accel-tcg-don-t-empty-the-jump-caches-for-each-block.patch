@@ -1,0 +1,34 @@
+From b629ac6d74ae44897e0cea9e6f674cc4e1089754 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:44:42 +0000
+Subject: [PATCH 16/34] accel/tcg: don't empty the jump caches for each block
+ removed
+
+---
+ accel/tcg/tb-maint.c | 10 ++++++----
+ 1 file changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/accel/tcg/tb-maint.c b/accel/tcg/tb-maint.c
+index d51ccdb..e46f0f8 100644
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -973,10 +973,12 @@ static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
+     CPUState *cpu;
+ 
+     if (tb_cflags(tb) & CF_PCREL) {
+-        /* A TB may be at any virtual address */
+-        CPU_FOREACH(cpu) {
+-            tcg_flush_jmp_cache(cpu);
+-        }
++        /*
++         * A TB may be at any virtual address, so finding it means a walk
++         * of each whole cache, for every TB removed.  There's no need: it
++         * has CF_INVALID by now, which tb_lookup never matches, and its
++         * memory isn't used again before tb_flush, which empties the caches.
++         */
+     } else {
+         uint32_t h = tb_jmp_cache_hash_func(tb->pc);
+ 
+-- 
+2.43.0
+

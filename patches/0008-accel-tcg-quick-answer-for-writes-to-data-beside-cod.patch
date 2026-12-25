@@ -1,0 +1,225 @@
+From 609b963b3cb9f450e04a14af9306596306908636 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:44:07 +0000
+Subject: [PATCH 08/34] accel/tcg: quick answer for writes to data beside code
+
+Each write to a page holding translated code locked every page its blocks
+touch (building a tree of them) and walked the whole list.  Booting Windows
+95 spent over 40% of its host instructions there.  Keep a bitmap of where a
+page's code is, in 512ths, and stop at once when a write misses it; lock
+only the other pages of blocks that will be removed.
+---
+ accel/tcg/tb-maint.c | 137 ++++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 123 insertions(+), 14 deletions(-)
+
+diff --git a/accel/tcg/tb-maint.c b/accel/tcg/tb-maint.c
+index cd7c323..78172dd 100644
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -186,10 +186,19 @@ static int v_l2_levels;
+ 
+ static void *l1_map[V_L1_MAX_SIZE];
+ 
++#define PAGE_CODE_BITS   9
++#define PAGE_CODE_WORDS  ((1 << PAGE_CODE_BITS) / 32)
++
+ struct PageDesc {
+     QemuSpin lock;
+     /* list of TBs intersecting this ram page */
+     uintptr_t first_tb;
++    /*
++     * Where the page has code: one bit for each 1/512th of it (8 bytes of a
++     * 4K page).  Set for every TB on the list; bits left by TBs since
++     * removed are cleared when a write near them finds nothing.
++     */
++    uint32_t code[PAGE_CODE_WORDS];
+ };
+ 
+ void page_table_config_init(void)
+@@ -320,6 +329,59 @@ typedef int PageForEachNext;
+ #define PAGE_FOR_EACH_TB(start, last, pagedesc, tb, n) \
+     TB_FOR_EACH_TAGGED((pagedesc)->first_tb, tb, n, page_next)
+ 
++/* The part of @tb in the page it's on the list of as number @n. */
++static inline void tb_page_range(const TranslationBlock *tb, int n,
++                                 tb_page_addr_t *start, tb_page_addr_t *last)
++{
++    /* NOTE: this is subtle as a TB may span two physical pages */
++    *start = tb_page_addr0(tb);
++    *last = *start + tb->size - 1;
++    if (n == 0) {
++        *last = MIN(*last, *start | ~TARGET_PAGE_MASK);
++    } else {
++        *start = tb_page_addr1(tb);
++        *last = *start + (*last & ~TARGET_PAGE_MASK);
++    }
++}
++
++static inline bool tb_page_overlaps(const TranslationBlock *tb, int n,
++                                    tb_page_addr_t start, tb_page_addr_t last)
++{
++    tb_page_addr_t tb_start, tb_last;
++
++    tb_page_range(tb, n, &tb_start, &tb_last);
++    return !(tb_last < start || tb_start > last);
++}
++
++static void page_code_set(PageDesc *p, const TranslationBlock *tb, int n)
++{
++    unsigned shift = TARGET_PAGE_BITS - PAGE_CODE_BITS;
++    tb_page_addr_t start, last;
++
++    tb_page_range(tb, n, &start, &last);
++    start = (start & ~TARGET_PAGE_MASK) >> shift;
++    last = (last & ~TARGET_PAGE_MASK) >> shift;
++    for (; start <= last; start++) {
++        p->code[start / 32] |= 1u << (start % 32);
++    }
++}
++
++/* May any TB have code at [start, last], in this one page? */
++static bool page_code_test(const PageDesc *p, tb_page_addr_t start,
++                           tb_page_addr_t last)
++{
++    unsigned shift = TARGET_PAGE_BITS - PAGE_CODE_BITS;
++
++    start = (start & ~TARGET_PAGE_MASK) >> shift;
++    last = (last & ~TARGET_PAGE_MASK) >> shift;
++    for (; start <= last; start++) {
++        if (p->code[start / 32] & (1u << (start % 32))) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ #ifdef CONFIG_DEBUG_TCG
+ 
+ static __thread GHashTable *ht_pages_locked_debug;
+@@ -611,6 +673,7 @@ static struct page_collection *page_collection_lock(tb_page_addr_t start,
+     struct page_collection *set = g_malloc(sizeof(*set));
+     tb_page_addr_t index;
+     PageDesc *pd;
++    tb_page_addr_t start_addr = start, last_addr = last;
+ 
+     start >>= TARGET_PAGE_BITS;
+     last >>= TARGET_PAGE_BITS;
+@@ -638,6 +701,13 @@ static struct page_collection *page_collection_lock(tb_page_addr_t start,
+         }
+         assert_page_locked(pd);
+         PAGE_FOR_EACH_TB(unused, unused, pd, tb, n) {
++            /* Only the TBs to be removed need their other page locked. */
++            if (!tb_page_overlaps(tb, n,
++                                  MAX(start_addr, index << TARGET_PAGE_BITS),
++                                  MIN(last_addr, (index << TARGET_PAGE_BITS) |
++                                                 ~TARGET_PAGE_MASK))) {
++                continue;
++            }
+             if (page_trylock_add(set, tb_page_addr0(tb)) ||
+                 (tb_page_addr1(tb) != -1 &&
+                  page_trylock_add(set, tb_page_addr1(tb)))) {
+@@ -670,7 +740,10 @@ static void tb_remove_all_1(int level, void **lp)
+ 
+         for (i = 0; i < V_L2_SIZE; ++i) {
+             page_lock(&pd[i]);
+-            pd[i].first_tb = (uintptr_t)NULL;
++            if (pd[i].first_tb) {
++                pd[i].first_tb = (uintptr_t)NULL;
++                memset(pd[i].code, 0, sizeof(pd[i].code));
++            }
+             page_unlock(&pd[i]);
+         }
+     } else {
+@@ -703,6 +776,10 @@ static void tb_page_add(PageDesc *p, TranslationBlock *tb, unsigned int n)
+ 
+     tb->page_next[n] = p->first_tb;
+     page_already_protected = p->first_tb != 0;
++    if (!page_already_protected) {
++        memset(p->code, 0, sizeof(p->code));
++    }
++    page_code_set(p, tb, n);
+     p->first_tb = (uintptr_t)tb | n;
+ 
+     /*
+@@ -1132,18 +1209,7 @@ tb_invalidate_phys_page_range__locked(CPUState *cpu,
+      * XXX: see if in some cases it could be faster to invalidate all the code
+      */
+     PAGE_FOR_EACH_TB(start, last, p, tb, n) {
+-        tb_page_addr_t tb_start, tb_last;
+-
+-        /* NOTE: this is subtle as a TB may span two physical pages */
+-        tb_start = tb_page_addr0(tb);
+-        tb_last = tb_start + tb->size - 1;
+-        if (n == 0) {
+-            tb_last = MIN(tb_last, tb_start | ~TARGET_PAGE_MASK);
+-        } else {
+-            tb_start = tb_page_addr1(tb);
+-            tb_last = tb_start + (tb_last & ~TARGET_PAGE_MASK);
+-        }
+-        if (!(tb_last < start || tb_start > last)) {
++        if (tb_page_overlaps(tb, n, start, last)) {
+             if (unlikely(current_tb == tb) &&
+                 (tb_cflags(current_tb) & CF_COUNT_MASK) != 1) {
+                 /*
+@@ -1206,6 +1272,40 @@ void tb_invalidate_phys_range(CPUState *cpu, tb_page_addr_t start,
+     page_collection_unlock(pages);
+ }
+ 
++/*
++ * Does a TB in this page overlap [start, last]?  Also true if there are no
++ * TBs at all, for the caller to unprotect the page.
++ */
++static bool page_has_code_at(PageDesc *p, tb_page_addr_t start,
++                             tb_page_addr_t last)
++{
++    TranslationBlock *tb;
++    PageForEachNext n;
++    bool ret = true;
++
++    page_lock(p);
++    if (p->first_tb) {
++        ret = page_code_test(p, start, last);
++        if (ret) {
++            ret = false;
++            PAGE_FOR_EACH_TB(start, last, p, tb, n) {
++                if (tb_page_overlaps(tb, n, start, last)) {
++                    ret = true;
++                    break;
++                }
++            }
++            if (!ret) {
++                memset(p->code, 0, sizeof(p->code));
++                PAGE_FOR_EACH_TB(start, last, p, tb, n) {
++                    page_code_set(p, tb, n);
++                }
++            }
++        }
++    }
++    page_unlock(p);
++    return ret;
++}
++
+ /*
+  * len must be <= 8 and start must be a multiple of len.
+  * Called via softmmu_template.h when code areas are written to with
+@@ -1218,7 +1318,16 @@ void tb_invalidate_phys_range_fast(CPUState *cpu, ram_addr_t start,
+ 
+     if (p) {
+         ram_addr_t last = start + len - 1;
+-        struct page_collection *pages = page_collection_lock(start, last);
++        struct page_collection *pages;
++
++        /*
++         * Data beside code is common (stacks, variables, all of DOS), and
++         * the general way costs thousands of instructions a write.
++         */
++        if (!page_has_code_at(p, start, last)) {
++            return;
++        }
++        pages = page_collection_lock(start, last);
+ 
+         tb_invalidate_phys_page_range__locked(cpu, pages, p,
+                                               start, last, ra);
+-- 
+2.43.0
+

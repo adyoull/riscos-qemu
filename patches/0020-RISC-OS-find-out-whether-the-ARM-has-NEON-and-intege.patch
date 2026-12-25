@@ -1,0 +1,60 @@
+From f953eb52bf188017f5b7dd6b916e93ca0ef4433d Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:15:36 +0000
+Subject: [PATCH 20/34] RISC OS: find out whether the ARM has NEON and integer
+ division
+
+tcg/arm asks getauxval, which UnixLib doesn't have, and so used neither.
+---
+ util/getauxval.c | 35 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 35 insertions(+)
+
+diff --git a/util/getauxval.c b/util/getauxval.c
+index 0735cd8..be0a1da 100644
+--- a/util/getauxval.c
++++ b/util/getauxval.c
+@@ -112,6 +112,41 @@ unsigned long qemu_getauxval(unsigned long type)
+     return aux;
+ }
+ 
++#elif defined(__riscos__) && defined(__arm__)
++#include "elf.h"
++#include <kernel.h>
++#include <swis.h>
++
++/* What the ARM can do, for tcg/arm. */
++static unsigned long riscos_hwcap(void)
++{
++    _kernel_swi_regs r;
++    unsigned long cap = 0;
++
++    /* MVFR0: 32 double registers. MVFR1: all of Advanced SIMD. */
++    r.r[0] = 0;
++    if (!_kernel_swi(VFPSupport_Features, &r, &r) &&
++        (r.r[1] & 0xf) == 2 && (r.r[2] & 0xfff00) == 0x11100) {
++        cap |= HWCAP_ARM_NEON;
++    }
++    /* 54: SDIV and UDIV in ARM state */
++    r.r[0] = 34;
++    r.r[1] = 54;
++    if (!_kernel_swi(OS_PlatformFeatures, &r, &r) && r.r[0] == 1) {
++        cap |= HWCAP_ARM_IDIVA;
++    }
++    return cap;
++}
++
++unsigned long qemu_getauxval(unsigned long type)
++{
++    if (type == AT_HWCAP) {
++        return riscos_hwcap();
++    }
++    errno = ENOENT;
++    return 0;
++}
++
+ #else
+ 
+ unsigned long qemu_getauxval(unsigned long type)
+-- 
+2.43.0
+

@@ -1,0 +1,97 @@
+From afd6b3fad4ead21f7b11fad3ddef00b0fbf0558a Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:14:11 +0000
+Subject: [PATCH 04/34] RISC OS: main loop on an MWC worker core
+
+---
+ system/main.c            | 47 ++++++++++++++++++++++++++++++++++++++++
+ util/qemu-thread-posix.c |  1 +
+ 2 files changed, 48 insertions(+)
+
+diff --git a/system/main.c b/system/main.c
+index f440ff7..968aaeb 100644
+--- a/system/main.c
++++ b/system/main.c
+@@ -42,6 +42,39 @@
+ #include <CoreFoundation/CoreFoundation.h>
+ #endif
+ 
++extern int (*qemu_main)(void);
++#ifdef __riscos__
++/*
++ * With MWC the main loop (timers, devices, disc completions) runs on a worker
++ * core, so that the guest's clock doesn't depend on our task's turns.  Core 0
++ * waits here (UnixLib serves the workers' SWIs meanwhile) and does the exit.
++ */
++static pthread_mutex_t core0_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t core0_cond = PTHREAD_COND_INITIALIZER;
++static int core0_status = -1;
++
++static int riscos_core0_main(void)
++{
++    pthread_mutex_lock(&core0_lock);
++    while (core0_status < 0) {
++        pthread_cond_wait(&core0_cond, &core0_lock);
++    }
++    pthread_mutex_unlock(&core0_lock);
++    return core0_status;
++}
++
++static bool riscos_want_main_thread(void)
++{
++    const char *all = getenv("QEMU$MWC"), *loop = getenv("QEMU$MWCMain");
++
++    if ((all && *all == '0') || (loop && *loop == '0')) {
++        return false;
++    }
++    pthread_mwc_default_np(1);
++    return sysconf(_SC_NPROCESSORS_ONLN) > 1;
++}
++#endif
++
+ static void *qemu_default_main(void *opaque)
+ {
+     int status;
+@@ -53,6 +86,15 @@ static void *qemu_default_main(void *opaque)
+     bql_unlock();
+     replay_mutex_unlock();
+ 
++#ifdef __riscos__
++    if (qemu_main) {
++        pthread_mutex_lock(&core0_lock);
++        core0_status = status;
++        pthread_cond_signal(&core0_cond);
++        pthread_mutex_unlock(&core0_lock);
++        return NULL;
++    }
++#endif
+     exit(status);
+ }
+ 
+@@ -71,6 +113,11 @@ int main(int argc, char **argv)
+ {
+     qemu_init(argc, argv);
+     timed_shots_init();
++#ifdef __riscos__
++    if (!qemu_main && riscos_want_main_thread()) {
++        qemu_main = riscos_core0_main;
++    }
++#endif
+ 
+     /*
+      * qemu_init acquires the BQL and replay mutex lock. BQL is acquired when
+diff --git a/util/qemu-thread-posix.c b/util/qemu-thread-posix.c
+index 0aaf7bf..56e6c0e 100644
+--- a/util/qemu-thread-posix.c
++++ b/util/qemu-thread-posix.c
+@@ -427,6 +427,7 @@ void qemu_thread_create(QemuThread *thread, const char *name,
+         /* QEMU$MWCIO 1: disc threads (which also unpack qcow2) as well */
+         pthread_attr_setmwc_np(&attr, !(mwc && *mwc == '0') &&
+                                       (g_str_has_prefix(name, "CPU ") ||
++                                       strcmp(name, "qemu_main") == 0 ||
+                                        (io && *io == '1' &&
+                                         strcmp(name, "worker") == 0)));
+     }
+-- 
+2.43.0
+

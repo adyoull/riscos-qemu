@@ -1,0 +1,394 @@
+From 9969f691ceb013036ba078b2286a1a241a2b111a Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:17:03 +0000
+Subject: [PATCH 07/34] audio: RISC OS driver, through SharedSoundBuffer and
+ StreamManager
+
+-audiodev riscos,id=ID. Fixed blocks of 1024 frames, up to 120 ms queued
+(out.buffer-length). Without the modules the guest's sound goes nowhere, at
+the right speed. The log says how many blocks were played and how often the
+queue ran dry.
+---
+ audio/audio.c          |   6 +
+ audio/audio_template.h |   4 +
+ audio/meson.build      |   4 +
+ audio/riscosaudio.c    | 262 +++++++++++++++++++++++++++++++++++++++++
+ meson.build            |   1 +
+ qapi/audio.json        |   3 +
+ qemu-options.hx        |   4 +
+ 7 files changed, 284 insertions(+)
+ create mode 100644 audio/riscosaudio.c
+
+diff --git a/audio/audio.c b/audio/audio.c
+index 86e6744..0a57e54 100644
+--- a/audio/audio.c
++++ b/audio/audio.c
+@@ -58,6 +58,9 @@
+ */
+ const char *audio_prio_list[] = {
+     "spice",
++#ifdef CONFIG_AUDIO_RISCOS
++    "riscos",
++#endif
+     CONFIG_AUDIO_DRIVERS
+     "none",
+     NULL
+@@ -2020,6 +2023,9 @@ void audio_create_pdos(Audiodev *dev)
+ #endif
+ #ifdef CONFIG_SPICE
+         CASE(SPICE, spice, );
++#endif
++#ifdef CONFIG_AUDIO_RISCOS
++        CASE(RISCOS, riscos, );
+ #endif
+         CASE(WAV, wav, );
+ 
+diff --git a/audio/audio_template.h b/audio/audio_template.h
+index 7a8c431..cac753d 100644
+--- a/audio/audio_template.h
++++ b/audio/audio_template.h
+@@ -388,6 +388,10 @@ AudiodevPerDirectionOptions *glue(audio_get_pdo_, TYPE)(Audiodev *dev)
+ #ifdef CONFIG_SPICE
+     case AUDIODEV_DRIVER_SPICE:
+         return dev->u.spice.TYPE;
++#endif
++#ifdef CONFIG_AUDIO_RISCOS
++    case AUDIODEV_DRIVER_RISCOS:
++        return dev->u.riscos.TYPE;
+ #endif
+     case AUDIODEV_DRIVER_WAV:
+         return dev->u.wav.TYPE;
+diff --git a/audio/meson.build b/audio/meson.build
+index b2dca2c..1312fc1 100644
+--- a/audio/meson.build
++++ b/audio/meson.build
+@@ -5,6 +5,10 @@ system_ss.add(files(
+   'wavaudio.c',
+ ))
+ 
++if host_os == 'riscos'
++  system_ss.add(files('riscosaudio.c'))
++endif
++
+ # deprecated since v10.2, to be removed
+ system_ss.add(files('audio-hmp-cmds.c', 'wavcapture.c'))
+ 
+diff --git a/audio/riscosaudio.c b/audio/riscosaudio.c
+new file mode 100644
+index 0000000..c8d82ce
+--- /dev/null
++++ b/audio/riscosaudio.c
+@@ -0,0 +1,262 @@
++/*
++ * RISC OS audio: SharedSoundBuffer and StreamManager (John Duffell's
++ * modules), mixed with other programs' sound by SharedSound.
++ *
++ * Everything here runs with the big QEMU lock held, in the main loop or an
++ * emulated CPU's thread; on an MWC worker core the SWIs are forwarded.
++ * Without the modules the guest's sound goes nowhere, at the right speed.
++ *
++ * The use of the SWIs is as in the same author's !GearDox: fixed blocks,
++ * paused until two are queued, and BufferStats' added - played (which some
++ * versions count in blocks) for how much is still to play.
++ *
++ * Copyright (C) 2026 Andrew Youll
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "qemu/audio.h"
++#include "qemu/error-report.h"
++#include <kernel.h>
++#include <swis.h>
++
++#define AUDIO_CAP "riscos"
++#include "audio_int.h"
++
++#define SharedSoundBuffer_OpenStream         0x55FC0
++#define SharedSoundBuffer_CloseStream        0x55FC1
++#define SharedSoundBuffer_Volume             0x55FC4
++#define SharedSoundBuffer_SampleRate         0x55FC5
++#define SharedSoundBuffer_Pause              0x55FC9
++#define SharedSoundBuffer_ReturnStreamHandle 0x55FCE
++#define StreamManager_AddBlock               0x57282
++#define StreamManager_SetBuffer              0x57287
++#define StreamManager_BufferStats            0x57288
++
++#define BLOCK_FRAMES 1024                    /* 23 ms at 44.1 kHz */
++#define BLOCK_BYTES  (BLOCK_FRAMES * 4)
++
++typedef struct {
++    HWVoiceOut hw;
++    RateCtl rate;                            /* without the modules */
++    int handle, stream;                      /* 0: no modules */
++    bool playing;
++    unsigned added_bytes, added_blocks, refused;
++    unsigned limit;                          /* most to have queued, bytes */
++    unsigned underruns;
++    int peak;                                /* loudest sample so far */
++    int len;                                 /* bytes in block[] */
++    uint8_t block[BLOCK_BYTES] QEMU_ALIGNED(4);
++} RiscosVoiceOut;
++
++static bool swi_exists(const char *name)
++{
++    int n;
++
++    return !_swix(OS_SWINumberFromString, _IN(1) | _OUT(0), name, &n);
++}
++
++/* Bytes added and not yet played. */
++static unsigned queued(RiscosVoiceOut *v)
++{
++    unsigned added = 0, played = 0;
++
++    if (_swix(StreamManager_BufferStats, _IN(0) | _OUTR(0, 1), v->stream,
++              &added, &played)) {
++        return 0;
++    }
++    if (added == v->added_blocks && added != v->added_bytes) {
++        added *= BLOCK_BYTES;
++        played *= BLOCK_BYTES;
++    }
++    return added > played ? added - played : 0;
++}
++
++static void play(RiscosVoiceOut *v, bool on)
++{
++    _swix(SharedSoundBuffer_Pause, _INR(0, 1), v->handle, on ? 1 : 0);
++    v->playing = on;
++}
++
++static bool add_block(RiscosVoiceOut *v)
++{
++    const int16_t *s = (const int16_t *)v->block;
++    _kernel_oserror *e;
++
++    for (int i = 0; i < BLOCK_FRAMES * 2; i++) {
++        v->peak = MAX(v->peak, abs(s[i]));
++    }
++    e = _swix(StreamManager_AddBlock, _INR(0, 2), v->stream, v->block,
++              BLOCK_BYTES);
++
++    if (e) {
++        if (!v->refused++) {
++            warn_report("riscos audio: %s", e->errmess);
++        }
++        return false;
++    }
++    v->added_bytes += BLOCK_BYTES;
++    v->added_blocks++;
++    v->len = 0;
++    return true;
++}
++
++static size_t riscos_write(HWVoiceOut *hw, void *buf, size_t size)
++{
++    RiscosVoiceOut *v = (RiscosVoiceOut *)hw;
++    size_t done = 0;
++    unsigned q;
++
++    if (!v->handle) {
++        return audio_rate_get_bytes(&v->rate, &hw->info, size);
++    }
++    q = queued(v);
++    if (v->playing && q == 0) {
++        /* run dry: build up a little again before going on */
++        play(v, false);
++        v->underruns++;
++    }
++    while (done < size && q + BLOCK_BYTES <= v->limit) {
++        size_t n = MIN(size - done, BLOCK_BYTES - v->len);
++
++        memcpy(v->block + v->len, (uint8_t *)buf + done, n);
++        v->len += n;
++        done += n;
++        if (v->len == BLOCK_BYTES) {
++            if (!add_block(v)) {
++                break;
++            }
++            q += BLOCK_BYTES;
++        }
++    }
++    if (!v->playing && q >= 2 * BLOCK_BYTES) {
++        play(v, true);
++    }
++    return done;
++}
++
++static void riscos_enable_out(HWVoiceOut *hw, bool enable)
++{
++    RiscosVoiceOut *v = (RiscosVoiceOut *)hw;
++
++    if (!v->handle) {
++        if (enable) {
++            audio_rate_start(&v->rate);
++        }
++        return;
++    }
++    if (enable) {
++        if (queued(v) == 0) {
++            play(v, false);
++        }
++    } else {
++        /* the end of the sound: a part block goes out with silence after */
++        if (v->len) {
++            memset(v->block + v->len, 0, BLOCK_BYTES - v->len);
++            add_block(v);
++        }
++        if (!v->playing) {
++            play(v, true);
++        }
++    }
++}
++
++static int riscos_init_out(HWVoiceOut *hw, struct audsettings *as,
++                           void *drv_opaque)
++{
++    RiscosVoiceOut *v = (RiscosVoiceOut *)hw;
++    Audiodev *dev = drv_opaque;
++    struct audsettings obt = *as;
++    _kernel_oserror *e;
++    unsigned ms = 120;
++
++    obt.fmt = AUDIO_FORMAT_S16;
++    obt.nchannels = 2;
++    obt.endianness = 0;
++    audio_pcm_init_info(&hw->info, &obt);
++    hw->samples = BLOCK_FRAMES;
++    audio_rate_start(&v->rate);
++
++    if (!swi_exists("SharedSoundBuffer_OpenStream") ||
++        !swi_exists("StreamManager_AddBlock")) {
++        warn_report("riscos audio: SharedSoundBuffer and StreamManager aren't "
++                    "loaded: no sound");
++        return 0;
++    }
++    if (dev->u.riscos.out->has_buffer_length) {
++        ms = dev->u.riscos.out->buffer_length / 1000;
++    }
++    v->limit = MAX((unsigned)((uint64_t)obt.freq * 4 * ms / 1000),
++                   3 * BLOCK_BYTES);
++    e = _swix(SharedSoundBuffer_OpenStream, _INR(0, 2) | _OUT(0), 2, "QEMU",
++              BLOCK_BYTES, &v->handle);
++    if (!e) {
++        e = _swix(SharedSoundBuffer_ReturnStreamHandle, _IN(0) | _OUT(0),
++                  v->handle, &v->stream);
++        if (e) {
++            _swix(SharedSoundBuffer_CloseStream, _IN(0), v->handle);
++        }
++    }
++    if (e) {
++        warn_report("riscos audio: %s: no sound", e->errmess);
++        v->handle = 0;
++        return 0;
++    }
++    _swix(StreamManager_SetBuffer, _INR(0, 1), v->stream,
++          v->limit + 4 * BLOCK_BYTES);
++    _swix(SharedSoundBuffer_SampleRate, _INR(0, 1), v->handle,
++          obt.freq * 1024);
++    _swix(SharedSoundBuffer_Volume, _INR(0, 1), v->handle, 0xFFFFFFFF);
++    play(v, false);
++    info_report("riscos audio: %d Hz, up to %u ms queued", obt.freq,
++                v->limit / 4 * 1000 / obt.freq);
++    return 0;
++}
++
++static void riscos_fini_out(HWVoiceOut *hw)
++{
++    RiscosVoiceOut *v = (RiscosVoiceOut *)hw;
++
++    if (v->handle) {
++        info_report("riscos audio: %u blocks played, ran dry %u times, "
++                    "%u refused, loudest %d%%", v->added_blocks, v->underruns,
++                    v->refused, v->peak * 100 / 32768);
++        _swix(SharedSoundBuffer_CloseStream, _IN(0), v->handle);
++        v->handle = 0;
++    }
++}
++
++static void *riscos_audio_init(Audiodev *dev, Error **errp)
++{
++    return dev;
++}
++
++static void riscos_audio_fini(void *opaque)
++{
++}
++
++static struct audio_pcm_ops riscos_pcm_ops = {
++    .init_out        = riscos_init_out,
++    .fini_out        = riscos_fini_out,
++    .write           = riscos_write,
++    .buffer_get_free = audio_generic_buffer_get_free,
++    .run_buffer_out  = audio_generic_run_buffer_out,
++    .enable_out      = riscos_enable_out,
++};
++
++static struct audio_driver riscos_audio_driver = {
++    .name           = "riscos",
++    .init           = riscos_audio_init,
++    .fini           = riscos_audio_fini,
++    .pcm_ops        = &riscos_pcm_ops,
++    .max_voices_out = 1,
++    .max_voices_in  = 0,
++    .voice_size_out = sizeof(RiscosVoiceOut),
++    .voice_size_in  = 0,
++};
++
++static void register_audio_riscos(void)
++{
++    audio_driver_register(&riscos_audio_driver);
++}
++type_init(register_audio_riscos);
+diff --git a/meson.build b/meson.build
+index 8482392..c67a6c2 100644
+--- a/meson.build
++++ b/meson.build
+@@ -2490,6 +2490,7 @@ if glusterfs.found()
+   config_host_data.set('CONFIG_GLUSTERFS_IOCB_HAS_STAT', glusterfs_iocb_has_stat)
+ endif
+ config_host_data.set('CONFIG_RISCOS_UI', get_option('riscos_ui'))
++config_host_data.set('CONFIG_AUDIO_RISCOS', host_os == 'riscos')
+ config_host_data.set('CONFIG_GTK', gtk.found())
+ config_host_data.set('CONFIG_VTE', vte.found())
+ config_host_data.set('CONFIG_GTK_CLIPBOARD', have_gtk_clipboard)
+diff --git a/qapi/audio.json b/qapi/audio.json
+index 2df87b9..c567d39 100644
+--- a/qapi/audio.json
++++ b/qapi/audio.json
+@@ -484,6 +484,7 @@
+             { 'name': 'sdl', 'if': 'CONFIG_AUDIO_SDL' },
+             { 'name': 'sndio', 'if': 'CONFIG_AUDIO_SNDIO' },
+             { 'name': 'spice', 'if': 'CONFIG_SPICE' },
++            { 'name': 'riscos', 'if': 'CONFIG_AUDIO_RISCOS' },
+             'wav' ] }
+ 
+ ##
+@@ -530,6 +531,8 @@
+                    'if': 'CONFIG_AUDIO_SNDIO' },
+     'spice':     { 'type': 'AudiodevGenericOptions',
+                    'if': 'CONFIG_SPICE' },
++    'riscos':    { 'type': 'AudiodevGenericOptions',
++                   'if': 'CONFIG_AUDIO_RISCOS' },
+     'wav':       'AudiodevWavOptions' } }
+ 
+ ##
+diff --git a/qemu-options.hx b/qemu-options.hx
+index fca2b7b..d442efb 100644
+--- a/qemu-options.hx
++++ b/qemu-options.hx
+@@ -880,6 +880,10 @@ DEF("audiodev", HAS_ARG, QEMU_OPTION_audiodev,
+     "-audiodev sdl,id=id[,prop[=value][,...]]\n"
+     "                in|out.buffer-count= number of buffers\n"
+ #endif
++#ifdef CONFIG_AUDIO_RISCOS
++    "-audiodev riscos,id=id[,prop[=value][,...]]\n"
++    "                out.buffer-length= most sound to have queued, in microseconds\n"
++#endif
+ #ifdef CONFIG_AUDIO_SNDIO
+     "-audiodev sndio,id=id[,prop[=value][,...]]\n"
+ #endif
+-- 
+2.43.0
+

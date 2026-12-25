@@ -1,0 +1,184 @@
+From d2e6ccf5c18d62ec4eb665e5e5d39a2fc146f7e5 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 14:11:08 +0000
+Subject: [PATCH 29/34] i8254: don't lose ticks when the main loop or the CPU
+ is late
+
+With 1000 ticks a second, those that came together were one interrupt to
+the guest. Age of Empires' clock ran at 70% on a Raspberry Pi 4. Ticks are
+now counted, and the next goes in when the last has been taken.
+---
+ hw/intc/i8259.c                   |  6 +++
+ hw/timer/i8254.c                  | 69 ++++++++++++++++++++++++++++++-
+ include/hw/isa/i8259_internal.h   |  4 ++
+ include/hw/timer/i8254_internal.h |  3 ++
+ 4 files changed, 81 insertions(+), 1 deletion(-)
+
+diff --git a/hw/intc/i8259.c b/hw/intc/i8259.c
+index b6f96bf..2f3d93d 100644
+--- a/hw/intc/i8259.c
++++ b/hw/intc/i8259.c
+@@ -154,6 +154,9 @@ static void pic_set_irq(void *opaque, int irq, int level)
+ }
+ 
+ /* acknowledge interrupt 'irq' */
++void (*pic_irq0_taken)(void *opaque);
++void *pic_irq0_taken_opaque;
++
+ static void pic_intack(PICCommonState *s, int irq)
+ {
+     if (s->auto_eoi) {
+@@ -168,6 +171,9 @@ static void pic_intack(PICCommonState *s, int irq)
+         s->irr &= ~(1 << irq);
+     }
+     pic_update_irq(s);
++    if (irq == 0 && s->master && pic_irq0_taken) {
++        pic_irq0_taken(pic_irq0_taken_opaque);
++    }
+ }
+ 
+ int pic_read_irq(PICCommonState *s)
+diff --git a/hw/timer/i8254.c b/hw/timer/i8254.c
+index 7033ebf..f29ff06 100644
+--- a/hw/timer/i8254.c
++++ b/hw/timer/i8254.c
+@@ -28,6 +28,7 @@
+ #include "qemu/timer.h"
+ #include "hw/timer/i8254.h"
+ #include "hw/timer/i8254_internal.h"
++#include "hw/isa/i8259_internal.h"
+ #include "qom/object.h"
+ #include "trace.h"
+ 
+@@ -112,6 +113,7 @@ static inline void pit_load_count(PITChannelState *s, int val)
+         val = 0x10000;
+     s->count_load_time = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+     s->count = val;
++    s->owed = 0;                /* ticks of the old length */
+     pit_irq_timer_update(s, s->count_load_time);
+ }
+ 
+@@ -280,11 +282,72 @@ static void pit_irq_timer_update(PITChannelState *s, int64_t current_time)
+         timer_del(s->irq_timer);
+ }
+ 
++/*
++ * A fast clock (Windows' multimedia timer: 1000 ticks a second) loses ticks
++ * if each is only a pulse to the PIC: the main loop may be late by several,
++ * or the CPU may not have taken the last, and then they are one to the guest,
++ * whose clock runs slow. So a tick waits until the one before has been taken.
++ */
++#define PIT_OWED_MAX(s) (PIT_FREQ / 4 / (s)->count + 1)     /* 1/4 second */
++
++static void pit_raise(PITChannelState *s)
++{
++    s->raised = pic_irq0_taken != NULL;
++    s->raised_at = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    qemu_set_irq(s->irq, 0);
++    qemu_set_irq(s->irq, 1);
++}
++
++static void pit_irq_taken(void *opaque)
++{
++    PITChannelState *s = opaque;
++
++    s->raised = false;
++    if (s->owed) {
++        s->owed--;
++        pit_raise(s);
++    }
++}
++
+ static void pit_irq_timer(void *opaque)
+ {
+     PITChannelState *s = opaque;
++    int64_t now, t = s->next_transition_time;
++    unsigned ticks = 0;
+ 
+-    pit_irq_timer_update(s, s->next_transition_time);
++    if (s->mode != 2 && s->mode != 3) {
++        pit_irq_timer_update(s, t);
++        return;
++    }
++    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    if (t < now - NANOSECONDS_PER_SECOND / 4) {
++        t = now;                /* stopped, more like */
++    }
++    /* The transitions until now, up being a tick. */
++    while (t <= now) {
++        ticks += pit_get_out(s, t);
++        s->next_transition_time = pit_get_next_transition_time(s, t);
++        if (s->next_transition_time <= t) {
++            break;
++        }
++        t = s->next_transition_time;
++    }
++    timer_mod(s->irq_timer, s->next_transition_time);
++
++    if (!ticks) {
++        qemu_set_irq(s->irq, 0);
++        return;
++    }
++    /* Nobody takes it: the guest doesn't use the PIC, or not for this. */
++    if (s->raised && now - s->raised_at > NANOSECONDS_PER_SECOND / 2) {
++        s->raised = false;
++        s->owed = 0;
++    }
++    if (!s->raised) {
++        pit_raise(s);
++        ticks--;
++    }
++    s->owed = MIN(s->owed + ticks, PIT_OWED_MAX(s));
+ }
+ 
+ static void pit_reset(DeviceState *dev)
+@@ -295,6 +358,8 @@ static void pit_reset(DeviceState *dev)
+     pit_reset_common(pit);
+ 
+     s = &pit->channels[0];
++    s->raised = false;
++    s->owed = 0;
+     if (!s->irq_disabled) {
+         timer_mod(s->irq_timer, s->next_transition_time);
+     }
+@@ -346,6 +411,8 @@ static void pit_realizefn(DeviceState *dev, Error **errp)
+     s = &pit->channels[0];
+     /* the timer 0 is connected to an IRQ */
+     s->irq_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, pit_irq_timer, s);
++    pic_irq0_taken = pit_irq_taken;
++    pic_irq0_taken_opaque = s;
+     qdev_init_gpio_out(dev, &s->irq, 1);
+ 
+     memory_region_init_io(&pit->ioports, OBJECT(pit), &pit_ioport_ops,
+diff --git a/include/hw/isa/i8259_internal.h b/include/hw/isa/i8259_internal.h
+index f9dcc41..513a8fd 100644
+--- a/include/hw/isa/i8259_internal.h
++++ b/include/hw/isa/i8259_internal.h
+@@ -70,6 +70,10 @@ struct PICCommonState {
+     MemoryRegion elcr_io;
+ };
+ 
++/* Called when the CPU takes IRQ 0: the timer may have more for it. */
++extern void (*pic_irq0_taken)(void *opaque);
++extern void *pic_irq0_taken_opaque;
++
+ void pic_reset_common(PICCommonState *s);
+ ISADevice *i8259_init_chip(const char *name, ISABus *bus, bool master);
+ void pic_stat_update_irq(int irq, int level);
+diff --git a/include/hw/timer/i8254_internal.h b/include/hw/timer/i8254_internal.h
+index 1761deb..6025857 100644
+--- a/include/hw/timer/i8254_internal.h
++++ b/include/hw/timer/i8254_internal.h
+@@ -48,6 +48,9 @@ typedef struct PITChannelState {
+     QEMUTimer *irq_timer;
+     qemu_irq irq;
+     uint32_t irq_disabled;
++    bool raised;                /* a tick has gone to the PIC, not yet taken */
++    unsigned owed;              /* ticks after that one */
++    int64_t raised_at;
+ } PITChannelState;
+ 
+ struct PITCommonState {
+-- 
+2.43.0
+

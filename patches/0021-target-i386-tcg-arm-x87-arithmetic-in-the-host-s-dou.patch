@@ -1,0 +1,2625 @@
+From 69eb3e36b29d1d95b8f2def29e6aa02e11c5eace Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:15:36 +0000
+Subject: [PATCH 21/34] target/i386, tcg/arm: x87 arithmetic in the host's
+ double registers
+
+When the x87 is told to round to double or single precision, to nearest,
+and the inexact flag is up already, its registers are kept as doubles and
+worked on by VFP instructions in the generated code. Results out of a
+double's range, NaNs and values with 64 bits of fraction go to the exact
+code one operation at a time, so the answers are the same. The rounding
+mode and the top of the stack are in the TB's flags. QEMU$X87 0 turns it
+off.
+
+Integers loaded as operands of FIADD and the like are no longer rounded to
+the precision set; the x87 takes them whole.
+---
+ include/tcg/tcg-x87.h            |  73 ++++
+ include/tcg/tcg.h                |   1 +
+ target/i386/cpu-dump.c           |   1 +
+ target/i386/cpu.h                |  39 +++
+ target/i386/gdbstub.c            |   3 +
+ target/i386/helper.h             |   7 +-
+ target/i386/machine.c            |   5 +
+ target/i386/tcg/decode-new.c.inc |   8 +-
+ target/i386/tcg/emit.c.inc       |  16 +-
+ target/i386/tcg/fpu_helper.c     | 388 +++++++++++++++++++--
+ target/i386/tcg/tcg-cpu.c        |  12 +
+ target/i386/tcg/translate.c      | 134 +++++++
+ target/i386/tcg/x87-vfp.c.inc    | 575 +++++++++++++++++++++++++++++++
+ tcg/arm/tcg-target-con-set.h     |   6 +
+ tcg/arm/tcg-target-has.h         |   2 +
+ tcg/arm/tcg-target-opc.h.inc     |  16 +
+ tcg/arm/tcg-target.c.inc         |  71 +++-
+ tcg/arm/x87.c.inc                | 464 +++++++++++++++++++++++++
+ tcg/tcg-op-vec.c                 |  78 +++++
+ tcg/tcg.c                        |   7 +
+ 20 files changed, 1875 insertions(+), 31 deletions(-)
+ create mode 100644 include/tcg/tcg-x87.h
+ create mode 100644 target/i386/tcg/x87-vfp.c.inc
+ create mode 100644 tcg/arm/x87.c.inc
+
+diff --git a/include/tcg/tcg-x87.h b/include/tcg/tcg-x87.h
+new file mode 100644
+index 0000000..630a0b8
+--- /dev/null
++++ b/include/tcg/tcg-x87.h
+@@ -0,0 +1,73 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * x87 arithmetic in the host's double-precision registers.
++ *
++ * With the x87 told to round to 53 or 24 bits, to nearest, a double holds
++ * every result that lies in a double's range, and the host rounds it alike.
++ * Each x87 register then lives in x87_fast.val[] as a double: zero or a
++ * normal number. Anything else (infinity, a NaN, 64 bits of fraction, an
++ * exponent too large) stays in 80-bit form in fpregs[], and val[] has
++ * exponent 0x7ff to say so. The host's arithmetic carries such a value
++ * through to a NaN, so that looking at the result finds it.
++ *
++ * Every operation looks at what it got. If the quick way will not serve it
++ * calls slow(env, desc), which does that one operation exactly.
++ */
++#ifndef TCG_TCG_X87_H
++#define TCG_TCG_X87_H
++
++#include "tcg/tcg.h"
++
++enum {
++    /* arithmetic: val[d] = val[a] op val[b] */
++    X87F_ADD, X87F_SUB, X87F_MUL, X87F_DIV, X87F_SQRT,
++    /* val[d] from memory, given in res[] */
++    X87F_LD32, X87F_LD64,
++    /* to res[], from val[a] */
++    X87F_ST32, X87F_ST64, X87F_ST16I, X87F_ST32I, X87F_ST64I,
++    X87F_ST16T, X87F_ST32T, X87F_ST64T,         /* always chop */
++    X87F_CMP, X87F_UCMP, X87F_CMPI, X87F_UCMPI, /* to status word or EFLAGS */
++    /* moves, which only need help with 80-bit values */
++    X87F_MOV, X87F_XCH, X87F_CHS, X87F_ABS,
++};
++
++#define X87F_OP(d)      ((d) & 31)
++#define X87F_A(d)       (((d) >> 5) & 15)
++#define X87F_B(d)       (((d) >> 9) & 15)
++#define X87F_D(d)       (((d) >> 13) & 15)
++#define X87F_SINGLE     (1 << 17)       /* round to 24 bits */
++#define X87F_CHOP       (1 << 18)       /* FIST: rounding is to zero */
++#define X87F_DYNAMIC    (1 << 19)       /* FIST: look up the rounding */
++#define X87F_DESC(op, a, b, d) ((op) | (a) << 5 | (b) << 9 | (d) << 13)
++#define X87F_TEMP       8               /* the operand from memory */
++
++typedef struct TCGX87State {
++    uint64_t val[9];
++    uint32_t res[2];
++    uint32_t rounding;                  /* 0 nearest, 3 chop */
++    uint32_t mode;
++    uint32_t live;                      /* some val[] may hold a number */
++} TCGX87State;
++
++typedef struct TCGX87Info {
++    intptr_t state;                     /* offset of TCGX87State in env */
++    void (*slow)(void *env, uint32_t desc);
++} TCGX87Info;
++
++extern TCGX87Info tcg_x87_info;
++
++bool tcg_x87_usable(void);
++
++void tcg_gen_x87_alu(TCGv_vec r, TCGv_vec a, TCGv_vec b, unsigned desc);
++void tcg_gen_x87_ld32(TCGv_vec r, TCGv_i32 a, unsigned desc);
++void tcg_gen_x87_ld64(TCGv_vec r, TCGv_i32 lo, TCGv_i32 hi, unsigned desc);
++void tcg_gen_x87_ldi(TCGv_vec r, TCGv_i32 a);
++void tcg_gen_x87_st32(TCGv_i32 r, TCGv_vec a, unsigned desc);
++void tcg_gen_x87_st64(TCGv_i32 lo, TCGv_i32 hi, TCGv_vec a, unsigned desc);
++void tcg_gen_x87_sti(TCGv_i32 r, TCGv_vec a, unsigned desc);
++void tcg_gen_x87_sti64(TCGv_i32 lo, TCGv_i32 hi, TCGv_vec a, unsigned desc);
++void tcg_gen_x87_cmp(TCGv_i32 r, TCGv_vec a, TCGv_vec b, unsigned desc);
++void tcg_gen_x87_sign(TCGv_vec r, TCGv_vec a, bool abs);
++void tcg_gen_x87_chk(TCGv_vec a, TCGv_vec b, unsigned desc);
++
++#endif
+diff --git a/include/tcg/tcg.h b/include/tcg/tcg.h
+index dd7bc65..19b70e5 100644
+--- a/include/tcg/tcg.h
++++ b/include/tcg/tcg.h
+@@ -399,6 +399,7 @@ struct TCGContext {
+ 
+     /* These structures are private to tcg-target.c.inc.  */
+     QSIMPLEQ_HEAD(, TCGLabelQemuLdst) ldst_labels;
++    struct TCGLabelX87 *x87_labels;
+     struct TCGLabelPoolData *pool_labels;
+ 
+     TCGLabel *exitreq_label;
+diff --git a/target/i386/cpu-dump.c b/target/i386/cpu-dump.c
+index 67bf31e..8a9ff2a 100644
+--- a/target/i386/cpu-dump.c
++++ b/target/i386/cpu-dump.c
+@@ -490,6 +490,7 @@ void x86_cpu_dump_state(CPUState *cs, FILE *f, int flags)
+             fptag |= ((!env->fptags[i]) << i);
+         }
+         update_mxcsr_from_sse_status(env);
++        x87_settle(env);
+         qemu_fprintf(f, "FCW=%04x FSW=%04x [ST=%d] FTW=%02x MXCSR=%08x\n",
+                      env->fpuc,
+                      (env->fpus & ~0x3800) | (env->fpstt & 0x7) << 11,
+diff --git a/target/i386/cpu.h b/target/i386/cpu.h
+index cee1f69..fe21fa5 100644
+--- a/target/i386/cpu.h
++++ b/target/i386/cpu.h
+@@ -1843,6 +1843,30 @@ typedef struct CPUCaches {
+         CPUCacheInfo *l3_cache;
+ } CPUCaches;
+ 
++/*
++ * Where the x87 can be worked in the host's doubles (tcg/tcg-x87.h). Since
++ * fpregs[] may then be out of date, whoever looks there calls x87_settle().
++ */
++#if defined(CONFIG_TCG) && defined(__arm__) && !defined(TARGET_X86_64)
++#define X87_FAST 1
++/* The same as TCGX87State, which not everybody can include. */
++typedef struct X87Fast {
++    uint64_t val[9];
++    uint32_t res[2];
++    uint32_t rounding;
++    uint32_t mode;
++    uint32_t live;
++} X87Fast;
++/* mode: values may be in val[]; ... */
++#define X87M_FAST       1
++#define X87M_SINGLE     2
++#define X87M_ROUND(m)   (((m) >> 2) & 3)
++#define X87M_ROUND_MASK (3 << 2)
++/* or: will be fast once the inexact flag is up */
++#define X87M_SOON       16
++#define X87M_TOP_SHIFT  8       /* in a TB's flags only */
++#endif
++
+ typedef struct CPUArchState {
+     /* standard registers */
+     target_ulong regs[CPU_NB_REGS];
+@@ -1898,6 +1922,9 @@ typedef struct CPUArchState {
+     /* emulator internal variables */
+     float_status fp_status;
+     floatx80 ft0;
++#ifdef X87_FAST
++    X87Fast x87_fast;
++#endif
+ 
+     float_status mmx_status; /* for 3DNow! float ops */
+     float_status sse_status;
+@@ -2795,6 +2822,18 @@ int get_pg_mode(CPUX86State *env);
+ /* Set all non-runtime-variable float_status fields to x86 handling */
+ void cpu_init_fp_statuses(CPUX86State *env);
+ void update_fp_status(CPUX86State *env);
++#ifdef X87_FAST
++void x87_settle(CPUX86State *env);
++void x87_update_mode(CPUX86State *env);
++void x87_fast_init(void);
++#else
++static inline void x87_settle(CPUX86State *env)
++{
++}
++static inline void x87_update_mode(CPUX86State *env)
++{
++}
++#endif
+ void update_mxcsr_status(CPUX86State *env);
+ void update_mxcsr_from_sse_status(CPUX86State *env);
+ 
+diff --git a/target/i386/gdbstub.c b/target/i386/gdbstub.c
+index 04c49e8..bbc2452 100644
+--- a/target/i386/gdbstub.c
++++ b/target/i386/gdbstub.c
+@@ -142,6 +142,7 @@ int x86_cpu_gdb_read_register(CPUState *cs, GByteArray *mem_buf, int n)
+         int st_index = n - IDX_FP_REGS;
+         int r_index = (st_index + env->fpstt) % 8;
+         floatx80 *fp = &env->fpregs[r_index].d;
++        x87_settle(env);
+         int len = gdb_get_reg64(mem_buf, cpu_to_le64(fp->low));
+         len += gdb_get_reg16(mem_buf, cpu_to_le16(fp->high));
+         return len;
+@@ -300,6 +301,7 @@ int x86_cpu_gdb_write_register(CPUState *cs, uint8_t *mem_buf, int n)
+         }
+     } else if (n >= IDX_FP_REGS && n < IDX_FP_REGS + 8) {
+         floatx80 *fp = (floatx80 *) &env->fpregs[n - IDX_FP_REGS];
++        x87_settle(env);
+         fp->low = le64_to_cpu(* (uint64_t *) mem_buf);
+         fp->high = le16_to_cpu(* (uint16_t *) (mem_buf + 8));
+         return 10;
+@@ -347,6 +349,7 @@ int x86_cpu_gdb_write_register(CPUState *cs, uint8_t *mem_buf, int n)
+             tmp = ldl_p(mem_buf);
+             env->fpstt = (tmp >> 11) & 7;
+             env->fpus = tmp & ~0x3800;
++            x87_update_mode(env);
+             return 4;
+         case IDX_FP_REGS + 10: /* ftag */
+             return 4;
+diff --git a/target/i386/helper.h b/target/i386/helper.h
+index ccb523a..673bd2e 100644
+--- a/target/i386/helper.h
++++ b/target/i386/helper.h
+@@ -120,6 +120,11 @@ DEF_HELPER_1(fisttl_ST0, s32, env)
+ DEF_HELPER_1(fisttll_ST0, s64, env)
+ DEF_HELPER_2(fldt_ST0, void, env, tl)
+ DEF_HELPER_2(fstt_ST0, void, env, tl)
++#ifdef X87_FAST
++DEF_HELPER_FLAGS_2(x87_out, TCG_CALL_NO_RWG, void, env, i32)
++DEF_HELPER_FLAGS_2(x87_op, TCG_CALL_NO_RWG, void, env, i32)
++DEF_HELPER_FLAGS_1(x87_in, TCG_CALL_NO_RWG, void, env)
++#endif
+ DEF_HELPER_1(fpush, void, env)
+ DEF_HELPER_1(fpop, void, env)
+ DEF_HELPER_1(fdecstp, void, env)
+@@ -159,7 +164,7 @@ DEF_HELPER_1(fldz_ST0, void, env)
+ DEF_HELPER_1(fldz_FT0, void, env)
+ DEF_HELPER_1(fnstsw, i32, env)
+ DEF_HELPER_1(fnstcw, i32, env)
+-DEF_HELPER_2(fldcw, void, env, i32)
++DEF_HELPER_FLAGS_2(fldcw, TCG_CALL_NO_RWG, void, env, i32)
+ DEF_HELPER_1(fclex, void, env)
+ DEF_HELPER_1(fwait, void, env)
+ DEF_HELPER_1(fninit, void, env)
+diff --git a/target/i386/machine.c b/target/i386/machine.c
+index 45b7cea..5b94bd2 100644
+--- a/target/i386/machine.c
++++ b/target/i386/machine.c
+@@ -223,6 +223,7 @@ static int cpu_pre_save(void *opaque)
+     int i;
+     env->v_tpr = env->int_ctl & V_TPR_MASK;
+     /* FPU */
++    x87_settle(env);
+     env->fpus_vmstate = (env->fpus & ~0x3800) | (env->fpstt & 0x7) << 11;
+     env->fptag_vmstate = 0;
+     for(i = 0; i < 8; i++) {
+@@ -389,6 +390,10 @@ static int cpu_post_load(void *opaque, int version_id)
+     }
+     if (tcg_enabled()) {
+         target_ulong dr7;
++#ifdef X87_FAST
++        /* What it holds belongs to the state before this one. */
++        env->x87_fast.mode = 0;
++#endif
+         update_fp_status(env);
+         update_mxcsr_status(env);
+ 
+diff --git a/target/i386/tcg/decode-new.c.inc b/target/i386/tcg/decode-new.c.inc
+index 0f8c5d1..c9e9d5e 100644
+--- a/target/i386/tcg/decode-new.c.inc
++++ b/target/i386/tcg/decode-new.c.inc
+@@ -2845,9 +2845,15 @@ static void disas_insn(DisasContext *s, CPUState *cpu)
+         }
+     }
+ 
++#ifdef X87_FAST
++    if (decode.e.gen != gen_x87) {
++        gen_x87_other(s, b);
++    }
++#endif
++
+     if (decode.e.special == X86_SPECIAL_MMX &&
+         !(s->prefix & (PREFIX_REPZ | PREFIX_REPNZ | PREFIX_DATA))) {
+-        gen_helper_enter_mmx(tcg_env);
++        gen_enter_mmx(s);
+     }
+ 
+     if (decode.e.special != X86_SPECIAL_NoLoadEA &&
+diff --git a/target/i386/tcg/emit.c.inc b/target/i386/tcg/emit.c.inc
+index 1a7fab9..7b2db98 100644
+--- a/target/i386/tcg/emit.c.inc
++++ b/target/i386/tcg/emit.c.inc
+@@ -519,7 +519,7 @@ static void gen_3dnow(DisasContext *s, X86DecodedInsn *decode)
+         return;
+     }
+ 
+-    gen_helper_enter_mmx(tcg_env);
++    gen_enter_mmx(s);
+     if (fn == FN_3DNOW_MOVE) {
+        tcg_gen_ld_i64(s->tmp1_i64, tcg_env, decode->op[1].offset);
+        tcg_gen_st_i64(s->tmp1_i64, tcg_env, decode->op[0].offset);
+@@ -1914,7 +1914,7 @@ static void gen_CRC32(DisasContext *s, X86DecodedInsn *decode)
+ 
+ static void gen_CVTPI2Px(DisasContext *s, X86DecodedInsn *decode)
+ {
+-    gen_helper_enter_mmx(tcg_env);
++    gen_enter_mmx(s);
+     if (s->prefix & PREFIX_DATA) {
+         gen_helper_cvtpi2pd(tcg_env, OP_PTR0, OP_PTR2);
+     } else {
+@@ -1924,7 +1924,7 @@ static void gen_CVTPI2Px(DisasContext *s, X86DecodedInsn *decode)
+ 
+ static void gen_CVTPx2PI(DisasContext *s, X86DecodedInsn *decode)
+ {
+-    gen_helper_enter_mmx(tcg_env);
++    gen_enter_mmx(s);
+     if (s->prefix & PREFIX_DATA) {
+         gen_helper_cvtpd2pi(tcg_env, OP_PTR0, OP_PTR2);
+     } else {
+@@ -1934,7 +1934,7 @@ static void gen_CVTPx2PI(DisasContext *s, X86DecodedInsn *decode)
+ 
+ static void gen_CVTTPx2PI(DisasContext *s, X86DecodedInsn *decode)
+ {
+-    gen_helper_enter_mmx(tcg_env);
++    gen_enter_mmx(s);
+     if (s->prefix & PREFIX_DATA) {
+         gen_helper_cvttpd2pi(tcg_env, OP_PTR0, OP_PTR2);
+     } else {
+@@ -2029,6 +2029,9 @@ static void gen_FXRSTOR(DisasContext *s, X86DecodedInsn *decode)
+         gen_NM_exception(s);
+     } else {
+         gen_helper_fxrstor(tcg_env, s->A0);
++#ifdef X87_FAST
++        s->base.is_jmp = DISAS_EOB_NEXT;
++#endif
+     }
+ }
+ 
+@@ -2616,7 +2619,7 @@ static void gen_MOVQ(DisasContext *s, X86DecodedInsn *decode)
+ 
+ static void gen_MOVq_dq(DisasContext *s, X86DecodedInsn *decode)
+ {
+-    gen_helper_enter_mmx(tcg_env);
++    gen_enter_mmx(s);
+     /* Otherwise the same as any other movq.  */
+     return gen_MOVQ(s, decode);
+ }
+@@ -4798,6 +4801,9 @@ static void gen_XRSTOR(DisasContext *s, X86DecodedInsn *decode)
+ 
+     tcg_gen_concat_tl_i64(features, cpu_regs[R_EAX], cpu_regs[R_EDX]);
+     gen_helper_xrstor(tcg_env, s->A0, features);
++#ifdef X87_FAST
++    s->base.is_jmp = DISAS_EOB_NEXT;
++#endif
+     if (s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_MPX) {
+         /*
+          * XRSTOR is how MPX is enabled, which changes how
+diff --git a/target/i386/tcg/fpu_helper.c b/target/i386/tcg/fpu_helper.c
+index 74189c6..72e3902 100644
+--- a/target/i386/tcg/fpu_helper.c
++++ b/target/i386/tcg/fpu_helper.c
+@@ -28,6 +28,9 @@
+ #include "fpu/softfloat-macros.h"
+ #include "helper-tcg.h"
+ #include "x87-fast.h"
++#ifdef X87_FAST
++#include "tcg/tcg-x87.h"
++#endif
+ #include "access.h"
+ 
+ /* float macros */
+@@ -128,9 +131,102 @@ static inline floatx80 double_to_floatx80(CPUX86State *env, double a)
+     return float64_to_floatx80(u.f64, &env->fp_status);
+ }
+ 
++#ifdef X87_FAST
++static bool x87_fast_usable;
++
++#define X87_WIDE 0x7ff4000000000000ull
++
++static inline bool x87_is_wide(uint64_t v)
++{
++    return (uint32_t)(v >> 32) << 1 >= 0xffe00000u;
++}
++
++/* The value as a double, or X87_WIDE if it is not zero or a normal one. */
++static uint64_t x87_narrow(floatx80 a)
++{
++    uint64_t v;
++    bool inexact = false;
++
++    return x87_to_f64(a, X87_EXTENDED, &v, &inexact) && !inexact ? v : X87_WIDE;
++}
++
++/* Put values back in fpregs[] and keep none in val[]. */
++static void x87_settle_one(CPUX86State *env, int i)
++{
++    uint64_t v = env->x87_fast.val[i];
++
++    if (!x87_is_wide(v)) {
++        x87_from_f64(v, &env->fpregs[i].d);
++        env->x87_fast.val[i] = X87_WIDE;
++    }
++}
++
++void x87_settle(CPUX86State *env)
++{
++    if ((env->x87_fast.mode & X87M_FAST) && env->x87_fast.live) {
++        for (int i = 0; i < 8; i++) {
++            x87_settle_one(env, i);
++        }
++        env->x87_fast.live = 0;
++    }
++}
++
++/* After a new set of values in fpregs[]. */
++static void x87_reload(CPUX86State *env)
++{
++    if (env->x87_fast.mode & X87M_FAST) {
++        for (int i = 0; i < 8; i++) {
++            env->x87_fast.val[i] = x87_narrow(env->fpregs[i].d);
++        }
++        env->x87_fast.live = 1;
++    }
++}
++
++/*
++ * The host is not asked whether a result was exact, so this waits until
++ * the flag for that is up; programs hardly ever take it down.
++ *
++ * Code translated for a slower mode stays right when the mode becomes fast,
++ * since val[] starts out with no values. It is the other way round that
++ * matters: whatever may leave fast mode ends its block.
++ */
++void x87_update_mode(CPUX86State *env)
++{
++    unsigned precision = (env->fpuc >> 8) & 3, rounding = (env->fpuc >> 10) & 3;
++    uint32_t mode = 0;
++
++    /* An exception that is let through shows in the status word at once. */
++    if (x87_fast_usable && (precision == 0 || precision == 2) &&
++        !(env->fpus & ~env->fpuc & FPUC_EM)) {
++        mode = env->fpus & FPUS_PE
++               ? X87M_FAST | (precision ? 0 : X87M_SINGLE) | rounding << 2
++               : X87M_SOON;
++    }
++    if (!(mode & X87M_FAST)) {
++        x87_settle(env);
++    } else if (!(env->x87_fast.mode & X87M_FAST)) {
++        for (int i = 0; i < 8; i++) {
++            env->x87_fast.val[i] = X87_WIDE;
++        }
++        env->x87_fast.live = 0;
++    }
++    env->x87_fast.rounding = rounding;
++    env->x87_fast.mode = mode;
++}
++#else
++static inline void x87_reload(CPUX86State *env)
++{
++}
++#endif
++
+ static void fpu_set_exception(CPUX86State *env, int mask)
+ {
+     env->fpus |= mask;
++#ifdef X87_FAST
++    if (env->x87_fast.mode == X87M_SOON && (env->fpus & FPUS_PE)) {
++        x87_update_mode(env);
++    }
++#endif
+     if (env->fpus & (~env->fpuc & FPUC_EM)) {
+         env->fpus |= FPUS_SE | FPUS_B;
+     }
+@@ -326,6 +422,50 @@ static void fpu_raise_exception(CPUX86State *env, uintptr_t retaddr)
+ #endif
+ }
+ 
++/*
++ * Loads are exact whatever the precision control says, but softfloat rounds
++ * all that it makes into a floatx80 as if it had been worked out.
++ */
++static floatx80 x87_exact_int(int64_t v)
++{
++    uint64_t m = v < 0 ? -(uint64_t)v : v;
++    int shift;
++
++    if (!m) {
++        return floatx80_zero;
++    }
++    shift = clz64(m);
++    return make_floatx80((v < 0 ? 0x8000 : 0) | (0x3fff + 63 - shift),
++                         m << shift);
++}
++
++static FloatX80RoundPrec tmp_maximise_precision(float_status *st)
++{
++    FloatX80RoundPrec old = get_floatx80_rounding_precision(st);
++    set_floatx80_rounding_precision(floatx80_precision_x, st);
++    return old;
++}
++
++static floatx80 x87_exact_f32(CPUX86State *env, float32 v)
++{
++    FloatX80RoundPrec old = tmp_maximise_precision(&env->fp_status);
++    floatx80 ret;
++
++    ret = float32_to_floatx80(v, &env->fp_status);
++    set_floatx80_rounding_precision(old, &env->fp_status);
++    return ret;
++}
++
++static floatx80 x87_exact_f64(CPUX86State *env, float64 v)
++{
++    FloatX80RoundPrec old = tmp_maximise_precision(&env->fp_status);
++    floatx80 ret;
++
++    ret = float64_to_floatx80(v, &env->fp_status);
++    set_floatx80_rounding_precision(old, &env->fp_status);
++    return ret;
++}
++
+ void helper_flds_FT0(CPUX86State *env, uint32_t val)
+ {
+     int old_flags;
+@@ -340,7 +480,7 @@ void helper_flds_FT0(CPUX86State *env, uint32_t val)
+     }
+     old_flags = save_exception_flags(env);
+     u.i = val;
+-    FT0 = float32_to_floatx80(u.f, &env->fp_status);
++    FT0 = x87_exact_f32(env, u.f);
+     merge_exception_flags(env, old_flags);
+ }
+ 
+@@ -358,13 +498,13 @@ void helper_fldl_FT0(CPUX86State *env, uint64_t val)
+     }
+     old_flags = save_exception_flags(env);
+     u.i = val;
+-    FT0 = float64_to_floatx80(u.f, &env->fp_status);
++    FT0 = x87_exact_f64(env, u.f);
+     merge_exception_flags(env, old_flags);
+ }
+ 
+ void helper_fildl_FT0(CPUX86State *env, int32_t val)
+ {
+-    FT0 = int32_to_floatx80(val, &env->fp_status);
++    FT0 = x87_exact_int(val);
+ }
+ 
+ void helper_flds_ST0(CPUX86State *env, uint32_t val)
+@@ -385,7 +525,7 @@ void helper_flds_ST0(CPUX86State *env, uint32_t val)
+     old_flags = save_exception_flags(env);
+     new_fpstt = (env->fpstt - 1) & 7;
+     u.i = val;
+-    env->fpregs[new_fpstt].d = float32_to_floatx80(u.f, &env->fp_status);
++    env->fpregs[new_fpstt].d = x87_exact_f32(env, u.f);
+     env->fpstt = new_fpstt;
+     env->fptags[new_fpstt] = 0; /* validate stack entry */
+     merge_exception_flags(env, old_flags);
+@@ -409,43 +549,30 @@ void helper_fldl_ST0(CPUX86State *env, uint64_t val)
+     old_flags = save_exception_flags(env);
+     new_fpstt = (env->fpstt - 1) & 7;
+     u.i = val;
+-    env->fpregs[new_fpstt].d = float64_to_floatx80(u.f, &env->fp_status);
++    env->fpregs[new_fpstt].d = x87_exact_f64(env, u.f);
+     env->fpstt = new_fpstt;
+     env->fptags[new_fpstt] = 0; /* validate stack entry */
+     merge_exception_flags(env, old_flags);
+ }
+ 
+-static FloatX80RoundPrec tmp_maximise_precision(float_status *st)
+-{
+-    FloatX80RoundPrec old = get_floatx80_rounding_precision(st);
+-    set_floatx80_rounding_precision(floatx80_precision_x, st);
+-    return old;
+-}
+-
+ void helper_fildl_ST0(CPUX86State *env, int32_t val)
+ {
+     int new_fpstt;
+-    FloatX80RoundPrec old = tmp_maximise_precision(&env->fp_status);
+ 
+     new_fpstt = (env->fpstt - 1) & 7;
+-    env->fpregs[new_fpstt].d = int32_to_floatx80(val, &env->fp_status);
++    env->fpregs[new_fpstt].d = x87_exact_int(val);
+     env->fpstt = new_fpstt;
+     env->fptags[new_fpstt] = 0; /* validate stack entry */
+-
+-    set_floatx80_rounding_precision(old, &env->fp_status);
+ }
+ 
+ void helper_fildll_ST0(CPUX86State *env, int64_t val)
+ {
+     int new_fpstt;
+-    FloatX80RoundPrec old = tmp_maximise_precision(&env->fp_status);
+ 
+     new_fpstt = (env->fpstt - 1) & 7;
+-    env->fpregs[new_fpstt].d = int64_to_floatx80(val, &env->fp_status);
++    env->fpregs[new_fpstt].d = x87_exact_int(val);
+     env->fpstt = new_fpstt;
+     env->fptags[new_fpstt] = 0; /* validate stack entry */
+-
+-    set_floatx80_rounding_precision(old, &env->fp_status);
+ }
+ 
+ uint32_t helper_fsts_ST0(CPUX86State *env)
+@@ -956,16 +1083,32 @@ void update_fp_status(CPUX86State *env)
+         break;
+     }
+     set_floatx80_rounding_precision(rnd_prec, &env->fp_status);
++    x87_update_mode(env);
+ }
+ 
+ void helper_fldcw(CPUX86State *env, uint32_t val)
+ {
++#ifdef X87_FAST
++    if ((env->x87_fast.mode & X87M_FAST) &&
++        !((val ^ env->fpuc) & ~FPU_RC_MASK)) {
++        /* Another rounding, as for each conversion to an integer in C. */
++        unsigned rounding = (val >> FPU_RC_SHIFT) & 3;
++
++        env->fpuc = val;
++        set_x86_rounding_mode(rounding, &env->fp_status);
++        env->x87_fast.rounding = rounding;
++        env->x87_fast.mode = (env->x87_fast.mode & ~X87M_ROUND_MASK) |
++                             rounding << 2;
++        return;
++    }
++#endif
+     cpu_set_fpuc(env, val);
+ }
+ 
+ void helper_fclex(CPUX86State *env)
+ {
+     env->fpus &= 0x7f00;
++    x87_update_mode(env);
+ }
+ 
+ void helper_fwait(CPUX86State *env)
+@@ -1016,7 +1159,7 @@ void helper_fbld_ST0(CPUX86State *env, target_ulong ptr)
+         v = access_ldb(&ac, ptr + i);
+         val = (val * 100) + ((v >> 4) * 10) + (v & 0xf);
+     }
+-    tmp = int64_to_floatx80(val, &env->fp_status);
++    tmp = x87_exact_int(val);
+     if (access_ldb(&ac, ptr + 9) & 0x80) {
+         tmp = floatx80_chs(tmp);
+     }
+@@ -2012,7 +2155,7 @@ void helper_fxtract(CPUX86State *env)
+             expdif = EXPD(temp) - EXPBIAS;
+         }
+         /* DP exponent bias */
+-        ST0 = int32_to_floatx80(expdif, &env->fp_status);
++        ST0 = x87_exact_int(expdif);
+         fpush(env);
+         BIASEXPONENT(temp);
+         ST0 = temp.d;
+@@ -2411,7 +2554,7 @@ void helper_fyl2x(CPUX86State *env)
+         if (floatx80_is_zero(arg0_m1)) {
+             /* Exact power of 2; multiply by ST1.  */
+             env->fp_status.float_rounding_mode = save_mode;
+-            ST1 = floatx80_mul(int32_to_floatx80(int_exp, &env->fp_status),
++            ST1 = floatx80_mul(x87_exact_int(int_exp),
+                                ST1, &env->fp_status);
+         } else {
+             bool asign = extractFloatx80Sign(arg0_m1);
+@@ -2616,6 +2759,197 @@ void helper_fxam_ST0(CPUX86State *env)
+     }
+ }
+ 
++#ifdef X87_FAST
++/* Values about to be used by a helper that knows only fpregs[]. */
++void helper_x87_out(CPUX86State *env, uint32_t mask)
++{
++    for (int i = 0; mask; i++, mask >>= 1) {
++        if (mask & 1) {
++            x87_settle_one(env, (env->fpstt + i) & 7);
++        }
++    }
++}
++
++/* And what it left on top of the stack. */
++void helper_x87_in(CPUX86State *env)
++{
++    env->x87_fast.val[env->fpstt] = x87_narrow(ST0);
++    env->x87_fast.live = 1;
++}
++
++static floatx80 x87_get(CPUX86State *env, int i)
++{
++    floatx80 v;
++
++    if (!x87_is_wide(env->x87_fast.val[i])) {
++        x87_from_f64(env->x87_fast.val[i], &v);
++        return v;
++    }
++    if (i == X87F_TEMP) {
++        return env->ft0;
++    }
++    /* A double after all? From before this mode, or from a helper. */
++    env->x87_fast.val[i] = x87_narrow(env->fpregs[i].d);
++    env->x87_fast.live = 1;
++    return env->fpregs[i].d;
++}
++
++static void x87_put(CPUX86State *env, int i, floatx80 v)
++{
++    env->x87_fast.val[i] = x87_narrow(v);
++    env->x87_fast.live = 1;
++    if (i == X87F_TEMP) {
++        env->ft0 = v;
++    } else {
++        env->fpregs[i].d = v;
++    }
++}
++
++/* One operation that the host's arithmetic was not right for. */
++static void x87_slow(void *opaque, uint32_t desc)
++{
++    CPUX86State *env = opaque;
++    X87Fast *f = &env->x87_fast;
++    int a = X87F_A(desc), b = X87F_B(desc), d = X87F_D(desc);
++    int old_flags;
++    int64_t v;
++    uint32_t cc;
++    floatx80 t;
++
++    switch (X87F_OP(desc)) {
++    case X87F_ADD:
++        x87_put(env, d, do_fadd(env, x87_get(env, a), x87_get(env, b), 0));
++        break;
++    case X87F_SUB:
++        x87_put(env, d, do_fadd(env, x87_get(env, a), x87_get(env, b),
++                                0x8000));
++        break;
++    case X87F_MUL:
++        x87_put(env, d, do_fmul(env, x87_get(env, a), x87_get(env, b)));
++        break;
++    case X87F_DIV:
++        x87_put(env, d, helper_fdiv(env, x87_get(env, a), x87_get(env, b)));
++        break;
++    case X87F_SQRT:
++        ST0 = x87_get(env, a);
++        helper_fsqrt(env);
++        x87_put(env, d, ST0);
++        break;
++
++    case X87F_LD32:
++        if (x87_from_f32(f->res[0], &t)) {
++            x87_put(env, d, t);
++            break;
++        }
++        old_flags = save_exception_flags(env);
++        t = x87_exact_f32(env, make_float32(f->res[0]));
++        merge_exception_flags(env, old_flags);
++        x87_put(env, d, t);
++        break;
++    case X87F_LD64:
++        v = (uint64_t)f->res[1] << 32 | f->res[0];
++        if (x87_from_f64(v, &t)) {
++            x87_put(env, d, t);
++            break;
++        }
++        old_flags = save_exception_flags(env);
++        t = x87_exact_f64(env, make_float64(v));
++        merge_exception_flags(env, old_flags);
++        x87_put(env, d, t);
++        break;
++
++    case X87F_ST32:
++        ST0 = x87_get(env, a);
++        f->res[0] = helper_fsts_ST0(env);
++        break;
++    case X87F_ST64:
++        ST0 = x87_get(env, a);
++        v = helper_fstl_ST0(env);
++        goto store64;
++    case X87F_ST16I:
++        ST0 = x87_get(env, a);
++        f->res[0] = helper_fist_ST0(env);
++        break;
++    case X87F_ST32I:
++        ST0 = x87_get(env, a);
++        f->res[0] = helper_fistl_ST0(env);
++        break;
++    case X87F_ST64I:
++        ST0 = x87_get(env, a);
++        v = helper_fistll_ST0(env);
++        goto store64;
++    case X87F_ST16T:
++        ST0 = x87_get(env, a);
++        f->res[0] = helper_fistt_ST0(env);
++        break;
++    case X87F_ST32T:
++        ST0 = x87_get(env, a);
++        f->res[0] = helper_fisttl_ST0(env);
++        break;
++    case X87F_ST64T:
++        ST0 = x87_get(env, a);
++        v = helper_fisttll_ST0(env);
++    store64:
++        f->res[0] = v;
++        f->res[1] = v >> 32;
++        break;
++
++    case X87F_CMP:
++    case X87F_UCMP:
++    case X87F_CMPI:
++    case X87F_UCMPI:
++        cc = env->fpus & 0x4500;
++        ST0 = x87_get(env, a);
++        FT0 = x87_get(env, b);
++        if (X87F_OP(desc) == X87F_CMP || X87F_OP(desc) == X87F_CMPI) {
++            helper_fcom_ST0_FT0(env);
++        } else {
++            helper_fucom_ST0_FT0(env);
++        }
++        f->res[0] = env->fpus & 0x4500;
++        env->fpus = (env->fpus & ~0x4500) | cc;
++        if (X87F_OP(desc) >= X87F_CMPI) {
++            f->res[0] >>= 8;    /* C3, C2, C0 to ZF, PF, CF */
++        }
++        break;
++
++    case X87F_MOV:
++        env->fpregs[d].d = x87_get(env, a);
++        break;
++    case X87F_CHS:
++        env->fpregs[d].d = floatx80_chs(x87_get(env, a));
++        break;
++    case X87F_ABS:
++        env->fpregs[d].d = floatx80_abs(x87_get(env, a));
++        break;
++    case X87F_XCH:
++        t = x87_get(env, a);
++        env->fpregs[a].d = x87_get(env, b);
++        env->fpregs[b].d = t;
++        break;
++    default:
++        g_assert_not_reached();
++    }
++}
++
++void helper_x87_op(CPUX86State *env, uint32_t desc)
++{
++    x87_slow(env, desc);
++}
++
++/* QEMU$X87 0 turns it off, to compare. */
++void x87_fast_init(void)
++{
++    const char *off = getenv("QEMU$X87");
++
++    QEMU_BUILD_BUG_ON(sizeof(X87Fast) != sizeof(TCGX87State));
++    QEMU_BUILD_BUG_ON(offsetof(X87Fast, live) != offsetof(TCGX87State, live));
++    tcg_x87_info.state = offsetof(CPUX86State, x87_fast);
++    tcg_x87_info.slow = x87_slow;
++    x87_fast_usable = tcg_x87_usable() && !(off && *off == '0');
++}
++#endif
++
+ static void do_fstenv(X86Access *ac, target_ulong ptr, int data32)
+ {
+     CPUX86State *env = ac->env;
+@@ -2623,6 +2957,7 @@ static void do_fstenv(X86Access *ac, target_ulong ptr, int data32)
+     uint64_t mant;
+     CPU_LDoubleU tmp;
+ 
++    x87_settle(env);
+     fpus = (env->fpus & ~0x3800) | (env->fpstt & 0x7) << 11;
+     fptag = 0;
+     for (i = 7; i >= 0; i--) {
+@@ -2698,6 +3033,7 @@ static void do_fldenv(X86Access *ac, target_ulong ptr, int data32)
+     fptag = access_ldw(ac, ptr + (4 << data32));
+ 
+     cpu_set_fpus(env, fpus);
++    x87_update_mode(env);
+     for (i = 0; i < 8; i++) {
+         env->fptags[i] = ((fptag & 3) == 3);
+         fptag >>= 2;
+@@ -2749,6 +3085,7 @@ static void do_frstor(X86Access *ac, target_ulong ptr, int data32)
+         ST(i) = tmp;
+         ptr += 10;
+     }
++    x87_reload(env);
+ }
+ 
+ void helper_frstor(CPUX86State *env, target_ulong ptr, int data32)
+@@ -2768,6 +3105,7 @@ static void do_xsave_fpu(X86Access *ac, target_ulong ptr)
+     int fpus, fptag, i;
+     target_ulong addr;
+ 
++    x87_settle(env);
+     fpus = (env->fpus & ~0x3800) | (env->fpstt & 0x7) << 11;
+     fptag = 0;
+     for (i = 0; i < 8; i++) {
+@@ -2997,6 +3335,7 @@ static void do_xrstor_fpu(X86Access *ac, target_ulong ptr)
+     fptag = access_ldw(ac, ptr + XO(legacy.ftw));
+     cpu_set_fpuc(env, fpuc);
+     cpu_set_fpus(env, fpus);
++    x87_update_mode(env);
+ 
+     fptag ^= 0xff;
+     for (i = 0; i < 8; i++) {
+@@ -3010,6 +3349,7 @@ static void do_xrstor_fpu(X86Access *ac, target_ulong ptr)
+         ST(i) = tmp;
+         addr += 16;
+     }
++    x87_reload(env);
+ }
+ 
+ static void do_xrstor_mxcsr(X86Access *ac, target_ulong ptr)
+@@ -3180,6 +3520,7 @@ static void do_xrstor(X86Access *ac, target_ulong ptr,
+             do_xrstor_fpu(ac, ptr);
+         } else {
+             do_fninit(env);
++            x87_settle(env);
+             memset(env->fpregs, 0, sizeof(env->fpregs));
+         }
+     }
+@@ -3468,6 +3809,7 @@ void helper_ldmxcsr(CPUX86State *env, uint32_t val)
+ 
+ void helper_enter_mmx(CPUX86State *env)
+ {
++    x87_settle(env);
+     env->fpstt = 0;
+     *(uint32_t *)(env->fptags) = 0;
+     *(uint32_t *)(env->fptags + 4) = 0;
+diff --git a/target/i386/tcg/tcg-cpu.c b/target/i386/tcg/tcg-cpu.c
+index 6f5dc06..d76be46 100644
+--- a/target/i386/tcg/tcg-cpu.c
++++ b/target/i386/tcg/tcg-cpu.c
+@@ -64,6 +64,18 @@ static TCGTBCPUState x86_get_tb_cpu_state(CPUState *cs)
+         pc = (uint32_t)(cs_base + env->eip);
+     }
+ 
++#ifdef X87_FAST
++    {
++        /* CS bases have 32 bits, which leaves room. */
++        uint32_t x87 = env->x87_fast.mode;
++
++        if (x87 & X87M_FAST) {
++            x87 |= env->fpstt << X87M_TOP_SHIFT;
++        }
++        return (TCGTBCPUState){ .pc = pc, .flags = flags,
++                                .cs_base = cs_base | (uint64_t)x87 << 32 };
++    }
++#endif
+     return (TCGTBCPUState){ .pc = pc, .flags = flags, .cs_base = cs_base };
+ }
+ 
+diff --git a/target/i386/tcg/translate.c b/target/i386/tcg/translate.c
+index 3e48562..6fce3e5 100644
+--- a/target/i386/tcg/translate.c
++++ b/target/i386/tcg/translate.c
+@@ -82,6 +82,11 @@ static TCGv cpu_seg_base[6];
+ static TCGv_i64 cpu_bndl[4];
+ static TCGv_i64 cpu_bndu[4];
+ 
++#ifdef X87_FAST
++#define X87_ROUND_UNKNOWN 4
++#define X87_OFS(field) offsetof(CPUX86State, x87_fast.field)
++#endif
++
+ typedef struct DisasContext {
+     DisasContextBase base;
+ 
+@@ -128,6 +133,17 @@ typedef struct DisasContext {
+     int cpuid_7_1_eax_features;
+     int cpuid_xsave_features;
+ 
++#ifdef X87_FAST
++    uint32_t x87;           /* X87M_*, from the TB's flags */
++    int x87_top;            /* all from here for X87M_FAST only */
++    int x87_round;          /* or X87_ROUND_UNKNOWN */
++    bool x87_unsure;        /* x87_top is a guess */
++    bool x87_live;          /* have set x87_fast.live */
++    bool x87_fetch;
++    bool x87_ip_due;        /* fpip, fpcs are yet to be stored */
++    target_ulong x87_ip;
++#endif
++
+     /* TCG local temps */
+     TCGv cc_srcT;
+     TCGv A0;
+@@ -2343,6 +2359,12 @@ static void gen_jmp_rel(DisasContext *s, MemOp ot, int diff, int tb_num)
+ 
+     assert(!s->cc_op_dirty);
+ 
++#ifdef X87_FAST
++    if (s->x87_unsure) {
++        use_goto_tb = false;    /* the next block's flags may vary */
++    }
++#endif
++
+     /* In 64-bit mode, operand size is fixed at 64 bits. */
+     if (!CODE64(s)) {
+         if (ot == MO_16) {
+@@ -2372,6 +2394,21 @@ static void gen_jmp_rel(DisasContext *s, MemOp ot, int diff, int tb_num)
+     }
+ 
+     if (use_goto_tb && translator_use_goto_tb(&s->base, new_pc)) {
++#ifdef X87_FAST
++        if (s->x87_round == X87_ROUND_UNKNOWN) {
++            /* Only if FLDCW has put things back as they were. */
++            TCGLabel *same = gen_new_label();
++            TCGv_i32 t = tcg_temp_new_i32();
++
++            tcg_gen_ld_i32(t, tcg_env, X87_OFS(mode));
++            tcg_gen_brcondi_i32(TCG_COND_EQ, t, s->x87, same);
++            if (!(tb_cflags(s->base.tb) & CF_PCREL)) {
++                tcg_gen_movi_tl(cpu_eip, new_eip);
++            }
++            tcg_gen_lookup_and_goto_ptr();
++            gen_set_label(same);
++        }
++#endif
+         /* jump to same page: we can use a direct jump */
+         tcg_gen_goto_tb(tb_num);
+         if (!(tb_cflags(s->base.tb) & CF_PCREL)) {
+@@ -2464,14 +2501,30 @@ static void gen_sty_env_A0(DisasContext *s, int offset, bool align)
+     tcg_gen_qemu_st_i128(t, a0_hi, mem_index, mop);
+ }
+ 
++static void gen_enter_mmx(DisasContext *s)
++{
++    gen_helper_enter_mmx(tcg_env);
++#ifdef X87_FAST
++    s->x87_top = 0;
++    s->x87_unsure = false;
++#endif
++}
++
+ #include "emit.c.inc"
+ 
++#ifdef X87_FAST
++#include "x87-vfp.c.inc"
++#endif
++
+ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
+ {
+     bool update_fip = true;
+     int b = decode->b;
+     int modrm = s->modrm;
+     int mod, rm, op;
++#ifdef X87_FAST
++    bool fast = false;
++#endif
+ 
+     if (s->flags & (HF_EM_MASK | HF_TS_MASK)) {
+         /* if CR0.EM or CR0.TS are set, generate an FPU exception */
+@@ -2479,6 +2532,15 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
+         gen_exception(s, EXCP07_PREX);
+         return;
+     }
++#ifdef X87_FAST
++    if (s->x87_unsure) {
++        TCGv_i32 t = tcg_temp_new_i32();
++
++        s->x87_unsure = false;
++        tcg_gen_ld_i32(t, tcg_env, offsetof(CPUX86State, fpstt));
++        gen_x87_leave_unless(s, t, s->x87_top, false);
++    }
++#endif
+     mod = (modrm >> 6) & 3;
+     rm = modrm & 7;
+     op = ((b & 7) << 3) | ((modrm >> 3) & 7);
+@@ -2491,6 +2553,17 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
+         tcg_gen_mov_tl(last_addr, ea);
+         gen_lea_v_seg(s, ea, decode->mem.def_seg, s->override);
+ 
++#ifdef X87_FAST
++        if (s->x87 & X87M_FAST) {
++            if (gen_x87_fast(s, op, mod, rm)) {
++                fast = true;
++                update_fip = update_fdp = op != 0x0f && op != 0x2f;
++                goto last_data;
++            }
++            gen_x87_before_helper(s, op, mod, rm);
++        }
++#endif
++
+         switch (op) {
+         case 0x00 ... 0x07: /* fxxxs */
+         case 0x10 ... 0x17: /* fixxxl */
+@@ -2682,6 +2755,9 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
+             goto illegal_op;
+         }
+ 
++#ifdef X87_FAST
++    last_data:
++#endif
+         if (update_fdp) {
+             int last_seg = s->override >= 0 ? s->override : decode->mem.def_seg;
+ 
+@@ -2697,6 +2773,16 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
+         /* register float ops */
+         int opreg = rm;
+ 
++#ifdef X87_FAST
++        if (s->x87 & X87M_FAST) {
++            if (gen_x87_fast(s, op, mod, rm)) {
++                fast = true;
++                goto last_ip;
++            }
++            gen_x87_before_helper(s, op, mod, rm);
++        }
++#endif
++
+         switch (op) {
+         case 0x08: /* fld sti */
+             gen_helper_fpush(tcg_env);
+@@ -3014,6 +3100,19 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
+         }
+     }
+ 
++#ifdef X87_FAST
++    if ((s->x87 & X87M_FAST) && !fast) {
++        gen_x87_after_helper(s);
++    }
++ last_ip:
++    if (s->x87 & X87M_FAST) {
++        if (update_fip) {
++            s->x87_ip = s->base.pc_next;
++            s->x87_ip_due = true;
++        }
++        update_fip = false;
++    }
++#endif
+     if (update_fip) {
+         tcg_gen_ld_i32(s->tmp2_i32, tcg_env,
+                        offsetof(CPUX86State, segs[R_CS].selector));
+@@ -3022,6 +3121,27 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
+         tcg_gen_st_tl(eip_cur_tl(s),
+                       tcg_env, offsetof(CPUX86State, fpip));
+     }
++
++#ifdef X87_FAST
++    if (mod != 3 && op == 0x0d) {
++        gen_x87_after_control(s);
++    } else if (mod != 3 ? op == 0x0c || op == 0x2c || op == 0x2e
++                        : op == 0x1c && (rm == 2 || rm == 3)) {
++        /* fldenv, frstor, fnsave; fclex, fninit */
++        s->base.is_jmp = DISAS_EOB_NEXT;
++    } else if (s->x87 == X87M_SOON && s->jmp_opt &&
++               (mod != 3 ? !(op & 8) || (op & 4) == 0 || op >= 0x3e
++                         : op != 0x08 && op != 0x09 && op != 0x2b)) {
++        /*
++         * This one may have put up the inexact flag. The mode must not
++         * change unseen: blocks are linked as if theirs never did.
++         */
++        TCGv_i32 t = tcg_temp_new_i32();
++
++        tcg_gen_ld_i32(t, tcg_env, X87_OFS(mode));
++        gen_x87_leave_unless(s, t, X87M_SOON, true);
++    }
++#endif
+     return;
+ 
+  illegal_op:
+@@ -3725,6 +3845,9 @@ void tcg_x86_init(void)
+ #endif
+     int i;
+ 
++#ifdef X87_FAST
++    x87_fast_init();
++#endif
+     cpu_cc_op = tcg_global_mem_new_i32(tcg_env,
+                                        offsetof(CPUX86State, cc_op), "cc_op");
+     cpu_cc_dst = tcg_global_mem_new(tcg_env, offsetof(CPUX86State, cc_dst),
+@@ -3776,6 +3899,12 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
+     int iopl = (flags >> IOPL_SHIFT) & 3;
+ 
+     dc->cs_base = dc->base.tb->cs_base;
++#ifdef X87_FAST
++    dc->x87 = (dc->base.tb->cs_base >> 32) & 0xff;
++    dc->x87_top = (dc->base.tb->cs_base >> (32 + X87M_TOP_SHIFT)) & 7;
++    dc->x87_round = X87M_ROUND(dc->x87);
++    dc->x87_unsure = dc->x87_live = dc->x87_ip_due = false;
++#endif
+     dc->pc_save = dc->base.pc_next;
+     dc->flags = flags;
+ #ifndef CONFIG_USER_ONLY
+@@ -3902,6 +4031,11 @@ static void i386_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
+ {
+     DisasContext *dc = container_of(dcbase, DisasContext, base);
+ 
++#ifdef X87_FAST
++    if (dc->base.is_jmp != DISAS_NORETURN) {
++        gen_x87_flush_ip(dc);
++    }
++#endif
+     switch (dc->base.is_jmp) {
+     case DISAS_NORETURN:
+         /*
+diff --git a/target/i386/tcg/x87-vfp.c.inc b/target/i386/tcg/x87-vfp.c.inc
+new file mode 100644
+index 0000000..72c7b5d
+--- /dev/null
++++ b/target/i386/tcg/x87-vfp.c.inc
+@@ -0,0 +1,575 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * x87 instructions in the host's doubles: see tcg/tcg-x87.h for the idea
++ * and x87_update_mode() for when.
++ *
++ * A TB's flags say how the x87 rounds and which register is on top, so that
++ * the code can name the registers outright. The whole state in env is right
++ * after each instruction, except for the address of the last one, which can
++ * wait (gen_x87_flush_ip). TCG keeps what it has stored in host registers for
++ * later loads.
++ */
++
++#include "tcg/tcg-x87.h"
++
++
++static int x87_st(DisasContext *s, int i)
++{
++    return (s->x87_top + i) & 7;
++}
++
++static TCGv_vec gen_x87_get(int reg)
++{
++    TCGv_vec t = tcg_temp_new_vec(TCG_TYPE_V64);
++
++    tcg_gen_ld_vec(t, tcg_env, X87_OFS(val) + 8 * reg);
++    return t;
++}
++
++static void gen_x87_put(DisasContext *s, int reg, TCGv_vec v)
++{
++    if (!s->x87_live) {
++        s->x87_live = true;
++        tcg_gen_st_i32(tcg_constant_i32(1), tcg_env, X87_OFS(live));
++    }
++    tcg_gen_st_vec(v, tcg_env, X87_OFS(val) + 8 * reg);
++}
++
++static void gen_x87_tag(int reg, int empty)
++{
++    tcg_gen_st8_i32(tcg_constant_i32(empty), tcg_env,
++                    offsetof(CPUX86State, fptags[reg]));
++}
++
++static void gen_x87_top(DisasContext *s, int by)
++{
++    s->x87_top = (s->x87_top + by) & 7;
++    tcg_gen_st_i32(tcg_constant_i32(s->x87_top), tcg_env,
++                   offsetof(CPUX86State, fpstt));
++}
++
++static void gen_x87_push(DisasContext *s, TCGv_vec v)
++{
++    gen_x87_put(s, x87_st(s, -1), v);
++    gen_x87_top(s, -1);
++    gen_x87_tag(s->x87_top, 0);
++}
++
++static void gen_x87_pop(DisasContext *s)
++{
++    gen_x87_tag(s->x87_top, 1);
++    gen_x87_top(s, 1);
++}
++
++/* The address of the last x87 instruction, once others may look at it. */
++static void gen_x87_flush_ip(DisasContext *s)
++{
++    if (s->x87_ip_due) {
++        TCGv_i32 sel = tcg_temp_new_i32();
++        TCGv ip;
++
++        s->x87_ip_due = false;
++        tcg_gen_ld_i32(sel, tcg_env,
++                       offsetof(CPUX86State, segs[R_CS].selector));
++        tcg_gen_st16_i32(sel, tcg_env, offsetof(CPUX86State, fpcs));
++        if (tb_cflags(s->base.tb) & CF_PCREL) {
++            ip = tcg_temp_new();
++            tcg_gen_addi_tl(ip, cpu_eip, s->x87_ip - s->pc_save);
++        } else {
++            ip = tcg_constant_tl((uint32_t)(s->x87_ip - s->cs_base));
++        }
++        tcg_gen_st_tl(ip, tcg_env, offsetof(CPUX86State, fpip));
++    }
++}
++
++/* Leave the block, unless V is WANT. */
++static void gen_x87_leave_unless(DisasContext *s, TCGv_i32 v, uint32_t want,
++                                 bool next)
++{
++    TCGLabel *stay = gen_new_label();
++    target_ulong pc_save = s->pc_save;
++
++    gen_x87_flush_ip(s);
++    gen_update_cc_op(s);
++    tcg_gen_brcondi_i32(TCG_COND_EQ, v, want, stay);
++    if (next) {
++        gen_update_eip_next(s);
++    } else {
++        gen_update_eip_cur(s);
++    }
++    tcg_gen_lookup_and_goto_ptr();
++    gen_set_label(stay);
++    s->pc_save = pc_save;
++}
++
++/* Memory operand as a double, for register REG or X87F_TEMP. */
++static TCGv_vec gen_x87_load(DisasContext *s, int kind, int reg)
++{
++    TCGv_vec v = tcg_temp_new_vec(TCG_TYPE_V64);
++    TCGv_i32 lo = tcg_temp_new_i32(), hi;
++
++    switch (kind) {
++    case 0:
++        tcg_gen_qemu_ld_i32(lo, s->A0, s->mem_index, MO_LEUL);
++        tcg_gen_x87_ld32(v, lo, X87F_DESC(X87F_LD32, 0, 0, reg));
++        break;
++    case 1:
++        tcg_gen_qemu_ld_i32(lo, s->A0, s->mem_index, MO_LEUL);
++        tcg_gen_x87_ldi(v, lo);
++        break;
++    case 2:
++        hi = tcg_temp_new_i32();
++        tcg_gen_qemu_ld_i64(s->tmp1_i64, s->A0, s->mem_index, MO_LEUQ);
++        tcg_gen_extr_i64_i32(lo, hi, s->tmp1_i64);
++        tcg_gen_x87_ld64(v, lo, hi, X87F_DESC(X87F_LD64, 0, 0, reg));
++        break;
++    default:
++        tcg_gen_qemu_ld_i32(lo, s->A0, s->mem_index, MO_LESW);
++        tcg_gen_x87_ldi(v, lo);
++        break;
++    }
++    return v;
++}
++
++static TCGv_vec gen_x87_const(uint64_t v)
++{
++    TCGv_vec t = tcg_temp_new_vec(TCG_TYPE_V64);
++
++    tcg_gen_dupi_vec(MO_64, t, v);
++    return t;
++}
++
++/* val[d] = A op B, where OP is as in the instruction: 0 add ... 7 divr */
++static void gen_x87_arith(DisasContext *s, int op, int d, int ra, TCGv_vec a,
++                          int rb, TCGv_vec b)
++{
++    static const uint8_t ops[8] = {
++        X87F_ADD, X87F_MUL, 0, 0, X87F_SUB, X87F_SUB, X87F_DIV, X87F_DIV
++    };
++    TCGv_vec r = tcg_temp_new_vec(TCG_TYPE_V64);
++    unsigned desc = op == 5 || op == 7 ? X87F_DESC(ops[op], rb, ra, d)
++                                       : X87F_DESC(ops[op], ra, rb, d);
++
++    if (s->x87_round) {
++        /* The host rounds to nearest only. */
++        if (rb == X87F_TEMP) {
++            tcg_gen_st_vec(b, tcg_env, X87_OFS(val) + 8 * X87F_TEMP);
++        }
++        gen_helper_x87_op(tcg_env, tcg_constant_i32(desc));
++        return;
++    }
++    if (s->x87 & X87M_SINGLE) {
++        desc |= X87F_SINGLE;
++    }
++    if (op == 5 || op == 7) {
++        tcg_gen_x87_alu(r, b, a, desc);
++    } else {
++        tcg_gen_x87_alu(r, a, b, desc);
++    }
++    gen_x87_put(s, d, r);
++}
++
++static void gen_x87_compare(DisasContext *s, int op, int rb, TCGv_vec b)
++{
++    TCGv_i32 cc = tcg_temp_new_i32();
++
++    tcg_gen_x87_cmp(cc, gen_x87_get(s->x87_top), b,
++                    X87F_DESC(op, s->x87_top, rb, 0));
++    if (op == X87F_CMP || op == X87F_UCMP) {
++        TCGv_i32 sw = tcg_temp_new_i32();
++
++        tcg_gen_ld16u_i32(sw, tcg_env, offsetof(CPUX86State, fpus));
++        tcg_gen_andi_i32(sw, sw, ~0x4500);
++        tcg_gen_or_i32(sw, sw, cc);
++        tcg_gen_st16_i32(sw, tcg_env, offsetof(CPUX86State, fpus));
++    } else {
++        gen_compute_eflags(s);
++        tcg_gen_andi_tl(cpu_cc_src, cpu_cc_src, ~(CC_Z | CC_P | CC_C));
++        tcg_gen_or_tl(cpu_cc_src, cpu_cc_src, cc);
++    }
++}
++
++static void gen_x87_status(DisasContext *s, TCGv_i32 r)
++{
++    tcg_gen_ld16u_i32(r, tcg_env, offsetof(CPUX86State, fpus));
++    tcg_gen_andi_i32(r, r, ~0x3800);
++    tcg_gen_ori_i32(r, r, s->x87_top << 11);
++}
++
++/* fst or fstp st(i) */
++static void gen_x87_copy(DisasContext *s, int from, int to)
++{
++    TCGv_vec v = gen_x87_get(from);
++
++    if (from != to) {
++        tcg_gen_x87_chk(v, v, X87F_DESC(X87F_MOV, from, 0, to));
++        gen_x87_put(s, to, v);
++    }
++}
++
++/* Store ST(0) as an integer of OP's size. */
++static void gen_x87_fist(DisasContext *s, int op, int size)
++{
++    static const uint8_t near[4] = { 0, X87F_ST16I, X87F_ST32I, X87F_ST64I };
++    static const uint8_t chop[4] = { 0, X87F_ST16T, X87F_ST32T, X87F_ST64T };
++    unsigned desc = X87F_DESC(op ? chop[size] : near[size], s->x87_top, 0, 0);
++    TCGv_i32 lo = tcg_temp_new_i32();
++    TCGv_vec v = gen_x87_get(s->x87_top);
++
++    if (op || s->x87_round == 3) {
++        desc |= X87F_CHOP;
++    } else if (s->x87_round) {
++        desc |= X87F_DYNAMIC;
++    }
++    if (size == MO_64) {
++        TCGv_i32 hi = tcg_temp_new_i32();
++
++        tcg_gen_x87_sti64(lo, hi, v, desc);
++        tcg_gen_concat_i32_i64(s->tmp1_i64, lo, hi);
++        tcg_gen_qemu_st_i64(s->tmp1_i64, s->A0, s->mem_index, MO_LEUQ);
++    } else {
++        tcg_gen_x87_sti(lo, v, desc);
++        tcg_gen_qemu_st_i32(lo, s->A0, s->mem_index, MO_LE | size);
++    }
++}
++
++/*
++ * What the slower code does to the stack, for operations left to it: the
++ * registers that it reads or writes, as bits counted from the top, and how
++ * far the top moves.
++ */
++static void gen_x87_before_helper(DisasContext *s, int op, int mod, int rm)
++{
++    uint32_t mask = 0xff;
++    int by = 0;
++
++    if (mod != 3) {
++        switch (op) {
++        case 0x0c: case 0x0d: case 0x0e: case 0x0f: /* environment, control */
++        case 0x2c: case 0x2e: case 0x2f:
++            mask = 0;                               /* they see to it */
++            break;
++        case 0x1d: case 0x3c: case 0x3d:            /* fldt, fbld, fildll */
++            mask = 1 << 7;
++            by = -1;
++            break;
++        case 0x1f: case 0x3e:                       /* fstpt, fbstp */
++            mask = 1;
++            by = 1;
++            break;
++        default:                        /* arithmetic; stores */
++            mask = 1;
++            by = (op & 7) == 3;
++            break;
++        }
++    } else {
++        switch (op) {
++        case 0x0c: /* fxam and the like */
++            mask = 1;
++            break;
++        case 0x0d: /* constants */
++            mask = 1 << 7;
++            by = -1;
++            break;
++        case 0x0e:
++            mask = 1 | 1 << 1 | 1 << 7;
++            by = rm == 1 || rm == 3 ? 1 : rm == 2 || rm == 4 || rm == 6 ? -1
++                 : rm == 7 ? 1 : 0;
++            break;
++        case 0x0f:
++            mask = 1 | 1 << 1 | 1 << 7;
++            by = rm == 1 ? 1 : rm == 3 ? -1 : 0;
++            break;
++        case 0x38: /* ffreep */
++            by = 1;
++            break;
++        default:
++            mask = 1 | 1 << rm;
++            by = op >= 0x30 && op <= 0x37;
++            break;
++        }
++    }
++    gen_x87_flush_ip(s);
++    if (mask) {
++        gen_helper_x87_out(tcg_env, tcg_constant_i32(mask));
++    }
++    s->x87_live = false;
++    s->x87_top = (s->x87_top + by) & 7;
++    s->x87_fetch = by < 0 || (mod == 3 && op == 0x0f);
++    /* fptan and fsincos push nothing if the angle is too large. */
++    s->x87_unsure = mod == 3 && (op == 0x0e || op == 0x0f);
++}
++
++static void gen_x87_after_helper(DisasContext *s)
++{
++    if (s->x87_fetch) {
++        /* What it left on top may well be a double. */
++        gen_helper_x87_in(tcg_env);
++    }
++}
++
++/* Returns false if this one is for the slower code. */
++static bool gen_x87_fast(DisasContext *s, int op, int mod, int rm)
++{
++    int top = s->x87_top, sti = x87_st(s, rm);
++    TCGv_i32 t;
++    TCGv_vec v, w;
++    bool arith;
++
++    if (mod != 3) {
++        arith = !(op & 8) && (op & 6) != 2;
++        arith |= op == 0x0a || op == 0x0b;
++    } else {
++        arith = (op < 8 || op >= 0x20) && !(op & 8) && (op & 6) != 2;
++        arith |= op == 0x0f && rm == 2;
++    }
++    if (arith && s->x87_round == X87_ROUND_UNKNOWN) {
++        /* After FLDCW: most likely it is back as it was. */
++        if (!s->jmp_opt) {
++            return false;
++        }
++        t = tcg_temp_new_i32();
++        tcg_gen_ld_i32(t, tcg_env, X87_OFS(mode));
++        s->x87_round = 0;
++        gen_x87_leave_unless(s, t, s->x87 & ~X87M_ROUND_MASK, false);
++    }
++    if (s->x87_round && s->x87_round != X87_ROUND_UNKNOWN &&
++        (mod != 3 ? op == 0x0a || op == 0x0b : op == 0x0f)) {
++        return false;
++    }
++
++    if (mod != 3) {
++        switch (op) {
++        case 0x00 ... 0x07: /* fxxxs */
++        case 0x10 ... 0x17: /* fixxxl */
++        case 0x20 ... 0x27: /* fxxxl */
++        case 0x30 ... 0x37: /* fixxx */
++            v = gen_x87_load(s, op >> 4, X87F_TEMP);
++            if ((op & 6) == 2) {
++                gen_x87_compare(s, X87F_CMP, X87F_TEMP, v);
++                if (op & 1) {
++                    gen_x87_pop(s);
++                }
++            } else {
++                gen_x87_arith(s, op & 7, top, top, gen_x87_get(top),
++                              X87F_TEMP, v);
++            }
++            return true;
++        case 0x08: case 0x18: case 0x28: case 0x38: /* fld, fild */
++            gen_x87_push(s, gen_x87_load(s, op >> 4, x87_st(s, -1)));
++            return true;
++        case 0x0a: case 0x0b: /* fsts, fstps */
++            t = tcg_temp_new_i32();
++            tcg_gen_x87_st32(t, gen_x87_get(top),
++                             X87F_DESC(X87F_ST32, top, 0, 0));
++            tcg_gen_qemu_st_i32(t, s->A0, s->mem_index, MO_LEUL);
++            break;
++        case 0x2a: case 0x2b: /* fstl, fstpl */
++            {
++                TCGv_i32 lo = tcg_temp_new_i32(), hi = tcg_temp_new_i32();
++
++                tcg_gen_x87_st64(lo, hi, gen_x87_get(top),
++                                 X87F_DESC(X87F_ST64, top, 0, 0));
++                tcg_gen_concat_i32_i64(s->tmp1_i64, lo, hi);
++                tcg_gen_qemu_st_i64(s->tmp1_i64, s->A0, s->mem_index,
++                                    MO_LEUQ);
++            }
++            break;
++        case 0x1a: case 0x1b: /* fistl, fistpl */
++            gen_x87_fist(s, 0, MO_32);
++            break;
++        case 0x3a: case 0x3b: /* fists, fistps */
++            gen_x87_fist(s, 0, MO_16);
++            break;
++        case 0x3f: /* fistpll */
++            gen_x87_fist(s, 0, MO_64);
++            break;
++        case 0x19: case 0x29: case 0x39: /* fisttp */
++            gen_x87_fist(s, 1, op == 0x19 ? MO_32 : op == 0x29 ? MO_64
++                         : MO_16);
++            gen_x87_pop(s);
++            return true;
++        case 0x0f: /* fnstcw */
++            t = tcg_temp_new_i32();
++            tcg_gen_ld16u_i32(t, tcg_env, offsetof(CPUX86State, fpuc));
++            tcg_gen_qemu_st_i32(t, s->A0, s->mem_index, MO_LEUW);
++            return true;
++        case 0x2f: /* fnstsw */
++            t = tcg_temp_new_i32();
++            gen_x87_status(s, t);
++            tcg_gen_qemu_st_i32(t, s->A0, s->mem_index, MO_LEUW);
++            return true;
++        default:
++            return false;
++        }
++        if (op & 1) {
++            gen_x87_pop(s);
++        }
++        return true;
++    }
++
++    switch (op) {
++    case 0x00: case 0x01: case 0x04 ... 0x07: /* fxxx st, sti */
++        gen_x87_arith(s, op & 7, top, top, gen_x87_get(top),
++                      sti, gen_x87_get(sti));
++        return true;
++    case 0x20: case 0x21: case 0x24 ... 0x27: /* fxxx sti, st */
++    case 0x30: case 0x31: case 0x34 ... 0x37: /* fxxxp sti, st */
++        /* 4 is ST(0) - ST(i), and so on: the names in the manual differ. */
++        gen_x87_arith(s, op & 7, sti, top, gen_x87_get(top),
++                      sti, gen_x87_get(sti));
++        if (op >= 0x30) {
++            gen_x87_pop(s);
++        }
++        return true;
++    case 0x08: /* fld sti */
++        {
++            int to = x87_st(s, -1);
++
++            v = gen_x87_get(sti);
++            tcg_gen_x87_chk(v, v, X87F_DESC(X87F_MOV, sti, 0, to));
++            gen_x87_push(s, v);
++        }
++        return true;
++    case 0x09: case 0x29: case 0x39: /* fxchg sti */
++        if (rm) {
++            v = gen_x87_get(top);
++            w = gen_x87_get(sti);
++            tcg_gen_x87_chk(v, w, X87F_DESC(X87F_XCH, top, sti, 0));
++            gen_x87_put(s, top, w);
++            gen_x87_put(s, sti, v);
++        }
++        return true;
++    case 0x0c:
++        switch (rm) {
++        case 0: /* fchs */
++        case 1: /* fabs */
++            {
++                v = gen_x87_get(top);
++                tcg_gen_x87_chk(v, v, X87F_DESC(rm ? X87F_ABS : X87F_CHS,
++                                                top, 0, top));
++                w = tcg_temp_new_vec(TCG_TYPE_V64);
++                tcg_gen_x87_sign(w, v, rm);
++                gen_x87_put(s, top, w);
++            }
++            return true;
++        case 4: /* ftst */
++            gen_x87_compare(s, X87F_CMP, X87F_TEMP, gen_x87_const(0));
++            return true;
++        }
++        return false;
++    case 0x0d:
++        if (rm != 0 && rm != 6) {
++            return false;
++        }
++        gen_x87_push(s, gen_x87_const(rm ? 0 : 0x3ff0000000000000ull));
++        return true;
++    case 0x0f:
++        if (rm != 2) {
++            return false;
++        }
++        /* fsqrt */
++        v = gen_x87_get(top);
++        w = tcg_temp_new_vec(TCG_TYPE_V64);
++        tcg_gen_x87_alu(w, v, v, X87F_DESC(X87F_SQRT, top, top, top) |
++                        (s->x87 & X87M_SINGLE ? X87F_SINGLE : 0));
++        gen_x87_put(s, top, w);
++        return true;
++    case 0x02: case 0x22: /* fcom */
++        gen_x87_compare(s, X87F_CMP, sti, gen_x87_get(sti));
++        return true;
++    case 0x03: case 0x23: case 0x32: /* fcomp */
++        gen_x87_compare(s, X87F_CMP, sti, gen_x87_get(sti));
++        gen_x87_pop(s);
++        return true;
++    case 0x2c: /* fucom */
++        gen_x87_compare(s, X87F_UCMP, sti, gen_x87_get(sti));
++        return true;
++    case 0x2d: /* fucomp */
++        gen_x87_compare(s, X87F_UCMP, sti, gen_x87_get(sti));
++        gen_x87_pop(s);
++        return true;
++    case 0x15: /* fucompp */
++    case 0x33: /* fcompp */
++        if (rm != 1) {
++            return false;
++        }
++        gen_x87_compare(s, op == 0x15 ? X87F_UCMP : X87F_CMP, sti,
++                        gen_x87_get(sti));
++        gen_x87_pop(s);
++        gen_x87_pop(s);
++        return true;
++    case 0x1d: case 0x3d: /* fucomi, fucomip */
++    case 0x1e: case 0x3e: /* fcomi, fcomip */
++        if (!(s->cpuid_features & CPUID_CMOV)) {
++            return false;
++        }
++        gen_x87_compare(s, (op & 3) == 1 ? X87F_UCMPI : X87F_CMPI, sti,
++                        gen_x87_get(sti));
++        if (op & 0x20) {
++            gen_x87_pop(s);
++        }
++        return true;
++    case 0x28: /* ffree */
++        gen_x87_tag(sti, 1);
++        return true;
++    case 0x2a: /* fst sti */
++        gen_x87_copy(s, top, sti);
++        return true;
++    case 0x2b: case 0x0b: case 0x3a: case 0x3b: /* fstp sti */
++        gen_x87_copy(s, top, sti);
++        gen_x87_pop(s);
++        return true;
++    case 0x3c: /* fnstsw ax */
++        if (rm) {
++            return false;
++        }
++        t = tcg_temp_new_i32();
++        gen_x87_status(s, t);
++        tcg_gen_extu_i32_tl(s->T0, t);
++        gen_op_mov_reg_v(s, MO_16, R_EAX, s->T0);
++        return true;
++    default:
++        return false;
++    }
++}
++
++/*
++ * Called before each instruction that is not for the x87. Few can see or
++ * change its state or leave the block, and they are not among these. B is
++ * the first byte after any prefixes, so 0x0f for all of the second table.
++ */
++static void gen_x87_other(DisasContext *s, int b)
++{
++    if ((b < 0x40 && (b & 7) < 6) ||    /* add ... cmp */
++        (b >= 0x40 && b < 0x60) ||      /* inc, dec, push, pop */
++        (b >= 0x80 && b < 0x8c) ||      /* add ... cmp, test, xchg, mov */
++        b == 0x8d ||                    /* lea */
++        (b >= 0xa0 && b < 0xa4) ||      /* mov */
++        b == 0xa8 || b == 0xa9 ||       /* test */
++        b == 0x9e ||                    /* sahf */
++        (b >= 0xb0 && b < 0xc2) ||      /* mov, shl ... sar */
++        b == 0xc6 || b == 0xc7 ||       /* mov */
++        (b >= 0xd0 && b < 0xd4)) {      /* shl ... sar */
++        return;
++    }
++    gen_x87_flush_ip(s);
++    s->x87_live = false;
++}
++
++/* After FLDCW and the like: go on in a block made for the new mode. */
++static void gen_x87_after_control(DisasContext *s)
++{
++    if (!s->jmp_opt) {
++        s->base.is_jmp = DISAS_EOB_NEXT;
++    } else {
++        TCGv_i32 t = tcg_temp_new_i32();
++
++        tcg_gen_ld_i32(t, tcg_env, X87_OFS(mode));
++        if (s->x87 & X87M_FAST) {
++            tcg_gen_andi_i32(t, t, ~X87M_ROUND_MASK);
++            s->x87_round = X87_ROUND_UNKNOWN;
++        }
++        gen_x87_leave_unless(s, t, s->x87 & ~X87M_ROUND_MASK, true);
++    }
++}
+diff --git a/tcg/arm/tcg-target-con-set.h b/tcg/arm/tcg-target-con-set.h
+index 16b1193..2ef05f5 100644
+--- a/tcg/arm/tcg-target-con-set.h
++++ b/tcg/arm/tcg-target-con-set.h
+@@ -14,12 +14,15 @@ C_O0_I2(r, r)
+ C_O0_I2(r, rIN)
+ C_O0_I2(q, q)
+ C_O0_I2(w, r)
++C_O0_I2(w, w)
+ C_O0_I3(q, q, q)
+ C_O0_I3(Q, p, q)
+ C_O0_I4(r, r, rI, rI)
+ C_O0_I4(Q, p, q, q)
+ C_O1_I1(r, q)
+ C_O1_I1(r, r)
++C_N1_I2(w, w, w)
++C_O1_I1(r, w)
+ C_O1_I1(w, r)
+ C_O1_I1(w, w)
+ C_O1_I1(w, wr)
+@@ -34,7 +37,9 @@ C_O1_I2(r, rI, r)
+ C_O1_I2(r, rI, rIK)
+ C_O1_I2(r, rI, rIN)
+ C_O1_I2(r, rZ, rZ)
++C_O1_I2(r, w, w)
+ C_O1_I2(w, 0, w)
++C_O1_I2(w, r, r)
+ C_O1_I2(w, w, w)
+ C_O1_I2(w, w, wO)
+ C_O1_I2(w, w, wV)
+@@ -43,5 +48,6 @@ C_O1_I3(w, w, w, w)
+ C_O1_I4(r, r, r, rI, rI)
+ C_O1_I4(r, r, rIN, rIK, 0)
+ C_O2_I1(e, p, q)
++C_O2_I1(r, r, w)
+ C_O2_I2(e, p, q, q)
+ C_O2_I2(r, r, r, r)
+diff --git a/tcg/arm/tcg-target-has.h b/tcg/arm/tcg-target-has.h
+index 3bbbde5..f486df8 100644
+--- a/tcg/arm/tcg-target-has.h
++++ b/tcg/arm/tcg-target-has.h
+@@ -23,6 +23,8 @@ extern bool use_idiv_instructions;
+ extern bool use_neon_instructions;
+ #endif
+ 
++#define TCG_TARGET_HAS_x87 1
++
+ /* optional instructions */
+ #define TCG_TARGET_HAS_qemu_ldst_i128   0
+ #define TCG_TARGET_HAS_tst              1
+diff --git a/tcg/arm/tcg-target-opc.h.inc b/tcg/arm/tcg-target-opc.h.inc
+index 70394e0..b763240 100644
+--- a/tcg/arm/tcg-target-opc.h.inc
++++ b/tcg/arm/tcg-target-opc.h.inc
+@@ -14,3 +14,19 @@
+ DEF(arm_sli_vec, 1, 2, 1, TCG_OPF_VECTOR)
+ DEF(arm_sshl_vec, 1, 2, 0, TCG_OPF_VECTOR)
+ DEF(arm_ushl_vec, 1, 2, 0, TCG_OPF_VECTOR)
++
++/*
++ * x87 arithmetic in VFP doubles; see tcg/tcg-x87.h. The constant says which
++ * operation it is, and what to do when the quick way will not serve.
++ */
++DEF(x87_alu, 1, 2, 1, TCG_OPF_VECTOR)
++DEF(x87_ld32, 1, 1, 1, TCG_OPF_VECTOR)
++DEF(x87_ld64, 1, 2, 1, TCG_OPF_VECTOR)
++DEF(x87_ldi, 1, 1, 0, TCG_OPF_VECTOR)
++DEF(x87_st32, 1, 1, 1, TCG_OPF_VECTOR)
++DEF(x87_st64, 2, 1, 1, TCG_OPF_VECTOR)
++DEF(x87_sti, 1, 1, 1, TCG_OPF_VECTOR)
++DEF(x87_sti64, 2, 1, 1, TCG_OPF_VECTOR)
++DEF(x87_cmp, 1, 2, 1, TCG_OPF_VECTOR)
++DEF(x87_sign, 1, 1, 1, TCG_OPF_VECTOR)
++DEF(x87_chk, 0, 2, 1, TCG_OPF_VECTOR)
+diff --git a/tcg/arm/tcg-target.c.inc b/tcg/arm/tcg-target.c.inc
+index 457e707..87a89e3 100644
+--- a/tcg/arm/tcg-target.c.inc
++++ b/tcg/arm/tcg-target.c.inc
+@@ -70,11 +70,14 @@ static const int tcg_target_reg_alloc_order[] = {
+     TCG_REG_R12,
+     TCG_REG_R14,
+ 
++    /* Call-saved, so these come first. Q4 is scratch. */
++    TCG_REG_Q5,
++    TCG_REG_Q6,
++    TCG_REG_Q7,
+     TCG_REG_Q0,
+     TCG_REG_Q1,
+     TCG_REG_Q2,
+     TCG_REG_Q3,
+-    /* Q4 - Q7 are call-saved, and skipped. */
+     TCG_REG_Q8,
+     TCG_REG_Q9,
+     TCG_REG_Q10,
+@@ -240,6 +243,7 @@ typedef enum {
+     INSN_VDUP_G    = 0xee800b10,  /* VDUP (ARM core register) */
+     INSN_VDUP_S    = 0xf3b00c00,  /* VDUP (scalar) */
+     INSN_VLDR_D    = 0xed100b00,  /* VLDR.64 */
++    INSN_VSTR_D    = 0xed000b00,  /* VSTR.64 */
+     INSN_VLD1      = 0xf4200000,  /* VLD1 (multiple single elements) */
+     INSN_VLD1R     = 0xf4a00c00,  /* VLD1 (single element to all lanes) */
+     INSN_VST1      = 0xf4000000,  /* VST1 (multiple single elements) */
+@@ -1309,6 +1313,13 @@ static void tcg_out_vshifti(TCGContext *s, ARMInsn insn, int q,
+               (extract32(l_imm6, 0, 6) << 16));
+ }
+ 
++static void tcg_out_vldst_d(TCGContext *s, ARMInsn insn,
++                            TCGReg rd, TCGReg rn, int offset)
++{
++    tcg_out32(s, insn | (rn << 16) | encode_vd(rd) |
++              (offset >= 0 ? 1 << 23 : 0) | abs(offset) >> 2);
++}
++
+ static void tcg_out_vldst(TCGContext *s, ARMInsn insn,
+                           TCGReg rd, TCGReg rn, int offset)
+ {
+@@ -2777,6 +2788,25 @@ tcg_target_op_def(TCGOpcode op, TCGType type, unsigned flags)
+         return C_O1_I2(w, w, wZ);
+     case INDEX_op_bitsel_vec:
+         return C_O1_I3(w, w, w, w);
++    case INDEX_op_x87_sign:
++        return C_O1_I1(w, w);
++    case INDEX_op_x87_alu:
++        return C_N1_I2(w, w, w);
++    case INDEX_op_x87_ld32:
++    case INDEX_op_x87_ldi:
++        return C_O1_I1(w, r);
++    case INDEX_op_x87_ld64:
++        return C_O1_I2(w, r, r);
++    case INDEX_op_x87_st32:
++    case INDEX_op_x87_sti:
++        return C_O1_I1(r, w);
++    case INDEX_op_x87_st64:
++    case INDEX_op_x87_sti64:
++        return C_O2_I1(r, r, w);
++    case INDEX_op_x87_cmp:
++        return C_O1_I2(r, w, w);
++    case INDEX_op_x87_chk:
++        return C_O0_I2(w, w);
+     default:
+         return C_NotImplemented;
+     }
+@@ -2855,6 +2885,11 @@ static void tcg_out_ld(TCGContext *s, TCGType type, TCGReg arg,
+         tcg_out_ld32u(s, COND_AL, arg, arg1, arg2);
+         return;
+     case TCG_TYPE_V64:
++        if (!(arg2 & 3) && arg2 > -1024 && arg2 < 1024) {
++            /* The one that takes an offset. */
++            tcg_out_vldst_d(s, INSN_VLDR_D, arg, arg1, arg2);
++            return;
++        }
+         /* regs 1; size 8; align 8 */
+         tcg_out_vldst(s, INSN_VLD1 | 0x7d0, arg, arg1, arg2);
+         return;
+@@ -2880,6 +2915,11 @@ static void tcg_out_st(TCGContext *s, TCGType type, TCGReg arg,
+         tcg_out_st32(s, COND_AL, arg, arg1, arg2);
+         return;
+     case TCG_TYPE_V64:
++        if (!(arg2 & 3) && arg2 > -1024 && arg2 < 1024) {
++            /* The one that takes an offset. */
++            tcg_out_vldst_d(s, INSN_VSTR_D, arg, arg1, arg2);
++            return;
++        }
+         /* regs 1; size 8; align 8 */
+         tcg_out_vldst(s, INSN_VST1 | 0x7d0, arg, arg1, arg2);
+         return;
+@@ -3125,6 +3165,8 @@ static const ARMInsn vec_cmp0_insn[16] = {
+     [TCG_COND_LE] = INSN_VCLE0,
+ };
+ 
++#include "x87.c.inc"
++
+ static void tcg_out_vec_op(TCGContext *s, TCGOpcode opc,
+                            unsigned vecl, unsigned vece,
+                            const TCGArg args[TCG_MAX_OP_ARGS],
+@@ -3326,6 +3368,20 @@ static void tcg_out_vec_op(TCGContext *s, TCGOpcode opc,
+         }
+         return;
+ 
++    case INDEX_op_x87_alu:
++    case INDEX_op_x87_ld32:
++    case INDEX_op_x87_ld64:
++    case INDEX_op_x87_ldi:
++    case INDEX_op_x87_st32:
++    case INDEX_op_x87_st64:
++    case INDEX_op_x87_sti:
++    case INDEX_op_x87_sti64:
++    case INDEX_op_x87_cmp:
++    case INDEX_op_x87_sign:
++    case INDEX_op_x87_chk:
++        tcg_out_x87(s, opc, args);
++        return;
++
+     case INDEX_op_mov_vec:  /* Always emitted via tcg_out_mov.  */
+     case INDEX_op_dup_vec:  /* Always emitted via tcg_out_dup_vec.  */
+     default:
+@@ -3490,6 +3546,11 @@ static void tcg_target_qemu_prologue(TCGContext *s)
+                   (1 << TCG_REG_R7) | (1 << TCG_REG_R8) | (1 << TCG_REG_R9) |
+                   (1 << TCG_REG_R10) | (1 << TCG_REG_R11) | (1 << TCG_REG_R14));
+ 
++    /* vpush { d8-d15 }: Q4 is scratch (tcg_out_x87), Q5 to Q7 are for use. */
++    if (use_neon_instructions) {
++        tcg_out32(s, 0xed2d8b10);
++    }
++
+     /* Reserve callee argument and tcg temp space.  */
+     tcg_out_dat_rI(s, COND_AL, ARITH_SUB, TCG_REG_CALL_STACK,
+                    TCG_REG_CALL_STACK, STACK_ADDEND, 1);
+@@ -3503,6 +3564,7 @@ static void tcg_target_qemu_prologue(TCGContext *s)
+         tcg_regset_set_reg(s->reserved_regs, TCG_REG_GUEST_BASE);
+     }
+ 
++    tcg_out_x87_fpscr(s);
+     tcg_out_b_reg(s, COND_AL, tcg_target_call_iarg_regs[1]);
+ 
+     /*
+@@ -3512,6 +3574,8 @@ static void tcg_target_qemu_prologue(TCGContext *s)
+     tcg_code_gen_epilogue = tcg_splitwx_to_rx(s->code_ptr);
+     tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_R0, 0);
+     tcg_out_epilogue(s);
++
++    tcg_out_x87_prologue(s);
+ }
+ 
+ static void tcg_out_epilogue(TCGContext *s)
+@@ -3520,6 +3584,11 @@ static void tcg_out_epilogue(TCGContext *s)
+     tcg_out_dat_rI(s, COND_AL, ARITH_ADD, TCG_REG_CALL_STACK,
+                    TCG_REG_CALL_STACK, STACK_ADDEND, 1);
+ 
++    /* vpop { d8-d15 } */
++    if (use_neon_instructions) {
++        tcg_out32(s, 0xecbd8b10);
++    }
++
+     /* ldmia sp!, { r4 - r11, pc } */
+     tcg_out_ldstm(s, COND_AL, INSN_LDMIA, TCG_REG_CALL_STACK,
+                   (1 << TCG_REG_R4) | (1 << TCG_REG_R5) | (1 << TCG_REG_R6) |
+diff --git a/tcg/arm/x87.c.inc b/tcg/arm/x87.c.inc
+new file mode 100644
+index 0000000..85cd323
+--- /dev/null
++++ b/tcg/arm/x87.c.inc
+@@ -0,0 +1,464 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * x87 arithmetic in VFP; tcg/tcg-x87.h says how it works.
++ *
++ * R12 and D30 are scratch here as elsewhere, and so is S16. FPSCR is zero
++ * in generated code: round to nearest, denormals kept, NaNs carried.
++ */
++
++#include "tcg/tcg-x87.h"
++
++enum {
++    VFP_VMOV_SR    = 0x0e080a10,  /* VMOV S16, Rt */
++    VFP_VMOV_RS    = 0x0e180a10,  /* VMOV Rt, S16 */
++    VFP_VMOV_DRR   = 0x0c400b10,  /* VMOV Dm, Rt, Rt2 */
++    VFP_VMOV_RRD   = 0x0c500b10,  /* VMOV Rt, Rt2, Dm */
++    VFP_VMOV_RD0   = 0x0e100b10,  /* VMOV.32 Rt, Dn[0] */
++    VFP_VMOV_RD1   = 0x0e300b10,  /* VMOV.32 Rt, Dn[1] */
++    VFP_VADD       = 0x0e300b00,
++    VFP_VSUB       = 0x0e300b40,
++    VFP_VMUL       = 0x0e200b00,
++    VFP_VDIV       = 0x0e800b00,
++    VFP_VSQRT      = 0x0eb10bc0,
++    VFP_VABS       = 0x0eb00bc0,
++    VFP_VNEG       = 0x0eb10b40,
++    VFP_VCMP       = 0x0eb40b40,
++    VFP_VCMP0      = 0x0eb50b40,
++    VFP_VMRS_APSR  = 0x0ef1fa10,
++    VFP_VMSR       = 0x0ee10a10,
++    VFP_VCVT_SD    = 0x0eb78bc0,  /* VCVT.F32.F64 S16, Dm */
++    VFP_VCVT_DS    = 0x0eb70ac8,  /* VCVT.F64.F32 Dd, S16 */
++    VFP_VCVT_DI    = 0x0eb80bc8,  /* VCVT.F64.S32 Dd, S16 */
++    VFP_VCVT_IZ    = 0x0ebd8bc0,  /* VCVT.S32.F64 S16, Dm: to zero */
++    VFP_VCVT_IR    = 0x0ebd8b40,  /* VCVTR.S32.F64 S16, Dm: as FPSCR */
++    ARM_UBFX       = 0x07e00050,
++    ARM_SXTH       = 0x06bf0070,
++};
++
++typedef struct TCGLabelX87 {
++    struct TCGLabelX87 *next;
++    TCGOpcode opc;
++    TCGArg args[4];
++    unsigned desc;
++    tcg_insn_unit *odd, *odd2, *tie;        /* branches to be filled in */
++    const tcg_insn_unit *back, *tie_back;   /* and where to come back to */
++} TCGLabelX87;
++
++static const tcg_insn_unit *x87_stub;
++
++static void vfp_out(TCGContext *s, ARMCond cond, uint32_t insn)
++{
++    tcg_out32(s, cond << 28 | insn);
++}
++
++static void vfp_d3(TCGContext *s, uint32_t insn, TCGReg d, TCGReg n, TCGReg m)
++{
++    vfp_out(s, COND_AL, insn | encode_vd(d) | encode_vn(n) | encode_vm(m));
++}
++
++/* Compare with zero (or with M), flags to the integer side. */
++static void vfp_cmp0(TCGContext *s, TCGReg d)
++{
++    vfp_out(s, COND_AL, VFP_VCMP0 | encode_vd(d));
++    vfp_out(s, COND_AL, VFP_VMRS_APSR);
++}
++
++static tcg_insn_unit *x87_branch(TCGContext *s, ARMCond cond)
++{
++    tcg_insn_unit *p = s->code_ptr;
++
++    tcg_out_b_imm(s, cond, 0);
++    return p;
++}
++
++static void x87_here(TCGContext *s, tcg_insn_unit *p)
++{
++    if (p) {
++        bool ok = reloc_pc24(p, tcg_splitwx_to_rx(s->code_ptr));
++        tcg_debug_assert(ok);
++    }
++}
++
++/* HI if the exponent field at POS in RN lies outside LOW .. LOW + SPAN. */
++static void x87_exponent(TCGContext *s, TCGReg rn, int pos, int len,
++                         int low, int span)
++{
++    tcg_out32(s, COND_AL << 28 | ARM_UBFX | (len - 1) << 16 |
++              TCG_REG_TMP << 12 | pos << 7 | rn);
++    tcg_out_dat_imm(s, COND_AL, ARITH_SUB, TCG_REG_TMP, TCG_REG_TMP, low);
++    tcg_out_dat_imm(s, COND_AL, ARITH_CMP, 0, TCG_REG_TMP,
++                    encode_imm_nofail(span));
++}
++
++/* CC if a value is in 80-bit form, given its top word in RN. */
++static void x87_is_wide(TCGContext *s, TCGReg rn)
++{
++    tcg_out_dat_reg(s, COND_AL, ARITH_MVN, TCG_REG_TMP, 0, rn,
++                    SHIFT_IMM_LSL(1));
++    tcg_out_dat_imm(s, COND_AL, ARITH_CMP, 0, TCG_REG_TMP,
++                    encode_imm_nofail(0x200000));
++}
++
++/* EQ if the low 29 bits of D are zero, or (TIE) a one and then zeros. */
++static void x87_low_bits(TCGContext *s, TCGReg d, bool tie)
++{
++    vfp_out(s, COND_AL, VFP_VMOV_RD0 | encode_vn(d) | TCG_REG_TMP << 12);
++    tcg_out_dat_reg(s, COND_AL, ARITH_MOV | TO_CPSR, TCG_REG_TMP, 0,
++                    TCG_REG_TMP, SHIFT_IMM_LSL(3));
++    if (tie) {
++        tcg_out_dat_imm(s, COND_AL, ARITH_CMP, 0, TCG_REG_TMP,
++                        encode_imm_nofail(0x80000000));
++    }
++}
++
++static void x87_arith(TCGContext *s, unsigned op, TCGReg d, TCGReg a, TCGReg b)
++{
++    switch (op) {
++    case X87F_ADD:
++        vfp_d3(s, VFP_VADD, d, a, b);
++        break;
++    case X87F_SUB:
++        vfp_d3(s, VFP_VSUB, d, a, b);
++        break;
++    case X87F_MUL:
++        vfp_d3(s, VFP_VMUL, d, a, b);
++        break;
++    case X87F_DIV:
++        vfp_d3(s, VFP_VDIV, d, a, b);
++        break;
++    case X87F_SQRT:
++        vfp_out(s, COND_AL, VFP_VSQRT | encode_vd(d) | encode_vm(a));
++        break;
++    default:
++        g_assert_not_reached();
++    }
++}
++
++static void tcg_out_x87(TCGContext *s, TCGOpcode opc, const TCGArg *args)
++{
++    TCGLabelX87 *l;
++    TCGReg a0 = args[0], a1 = args[1], a2 = args[2];
++    unsigned desc;
++
++    if (opc == INDEX_op_x87_ldi) {
++        vfp_out(s, COND_AL, VFP_VMOV_SR | a1 << 12);
++        vfp_out(s, COND_AL, VFP_VCVT_DI | encode_vd(a0));
++        return;
++    }
++    if (opc == INDEX_op_x87_sign) {
++        vfp_out(s, COND_AL, (a2 ? VFP_VABS : VFP_VNEG) | encode_vd(a0) |
++                encode_vm(a1));
++        return;
++    }
++
++    l = tcg_malloc(sizeof(*l));
++    memset(l, 0, sizeof(*l));
++    l->next = s->x87_labels;
++    s->x87_labels = l;
++    l->opc = opc;
++    memcpy(l->args, args, sizeof(l->args));
++
++    switch (opc) {
++    case INDEX_op_x87_alu:
++        desc = args[3];
++        x87_arith(s, X87F_OP(desc), a0, a1, a2);
++        if (desc & X87F_SINGLE) {
++            /*
++             * Rounding twice is as good as once, unless the first left it
++             * exactly half way.
++             */
++            x87_low_bits(s, a0, true);
++            l->tie = x87_branch(s, COND_EQ);
++            l->tie_back = tcg_splitwx_to_rx(s->code_ptr);
++            vfp_out(s, COND_AL, VFP_VCVT_SD | encode_vm(a0));
++            vfp_out(s, COND_AL, VFP_VMOV_RS | TCG_REG_TMP << 12);
++            vfp_out(s, COND_AL, VFP_VCVT_DS | encode_vd(a0));
++            x87_exponent(s, TCG_REG_TMP, 23, 8, 2, 252);
++        } else {
++            vfp_out(s, COND_AL, VFP_VMOV_RD1 | encode_vn(a0) |
++                    TCG_REG_TMP << 12);
++            x87_exponent(s, TCG_REG_TMP, 20, 11, 2, 2032);
++        }
++        l->odd = x87_branch(s, COND_HI);
++        break;
++
++    case INDEX_op_x87_ld32:
++        desc = a2;
++        vfp_out(s, COND_AL, VFP_VMOV_SR | a1 << 12);
++        x87_exponent(s, a1, 23, 8, 1, 253);
++        vfp_out(s, COND_AL, VFP_VCVT_DS | encode_vd(a0));
++        l->odd = x87_branch(s, COND_HI);
++        break;
++
++    case INDEX_op_x87_ld64:
++        desc = args[3];
++        vfp_out(s, COND_AL, VFP_VMOV_DRR | a2 << 16 | a1 << 12 |
++                encode_vm(a0));
++        x87_exponent(s, a2, 20, 11, 1, 2032);
++        l->odd = x87_branch(s, COND_HI);
++        break;
++
++    case INDEX_op_x87_st32:
++        desc = a2;
++        vfp_out(s, COND_AL, VFP_VCVT_SD | encode_vm(a1));
++        vfp_out(s, COND_AL, VFP_VMOV_RS | a0 << 12);
++        x87_exponent(s, a0, 23, 8, 2, 252);
++        l->odd = x87_branch(s, COND_HI);
++        break;
++
++    case INDEX_op_x87_st64:
++        desc = args[3];
++        vfp_out(s, COND_AL, VFP_VMOV_RRD | a1 << 16 | a0 << 12 |
++                encode_vm(a2));
++        x87_is_wide(s, a1);
++        l->odd = x87_branch(s, COND_CC);
++        break;
++
++    case INDEX_op_x87_sti:
++    case INDEX_op_x87_sti64:
++        {
++            TCGReg from = opc == INDEX_op_x87_sti ? a1 : a2;
++
++            desc = opc == INDEX_op_x87_sti ? a2 : args[3];
++            if (desc & X87F_DYNAMIC) {
++                tcg_out_ld32_12(s, COND_AL, TCG_REG_TMP, TCG_AREG0,
++                                tcg_x87_info.state +
++                                offsetof(TCGX87State, rounding));
++                vfp_out(s, COND_AL, VFP_VCVT_IR | encode_vm(from));
++                tcg_out_dat_imm(s, COND_AL, ARITH_CMP, 0, TCG_REG_TMP, 3);
++                vfp_out(s, COND_EQ, VFP_VCVT_IZ | encode_vm(from));
++                tcg_out_dat_imm(s, COND_NE, ARITH_CMP, 0, TCG_REG_TMP, 0);
++                l->odd2 = x87_branch(s, COND_NE);
++            } else {
++                vfp_out(s, COND_AL, (desc & X87F_CHOP ? VFP_VCVT_IZ
++                                     : VFP_VCVT_IR) | encode_vm(from));
++            }
++            vfp_out(s, COND_AL, VFP_VMOV_RS | a0 << 12);
++            if (opc == INDEX_op_x87_sti64) {
++                tcg_out_dat_reg(s, COND_AL, ARITH_MOV, a1, 0, a0,
++                                SHIFT_IMM_ASR(31));
++            }
++            /*
++             * Zero may have been a NaN. The largest and the smallest may
++             * have been anything.
++             */
++            tcg_out_dat_reg(s, COND_AL, ARITH_MOV | TO_CPSR, TCG_REG_TMP, 0,
++                            a0, 0);
++            if (X87F_OP(desc) == X87F_ST16I || X87F_OP(desc) == X87F_ST16T) {
++                tcg_out32(s, COND_NE << 28 | ARM_SXTH | TCG_REG_TMP << 12 |
++                          a0);
++                tcg_out_dat_reg(s, COND_NE, ARITH_EOR | TO_CPSR, TCG_REG_TMP,
++                                TCG_REG_TMP, a0, 0);
++                l->tie = x87_branch(s, COND_NE);
++                tcg_out_dat_imm(s, COND_AL, ARITH_CMP, 0, a0, 0);
++            } else {
++                tcg_out_dat_reg(s, COND_NE, ARITH_EOR, TCG_REG_TMP,
++                                TCG_REG_TMP, a0, SHIFT_IMM_ASR(31));
++                tcg_out_dat_imm(s, COND_NE, ARITH_CMN, 0, TCG_REG_TMP,
++                                encode_imm_nofail(0x80000001));
++            }
++            l->odd = x87_branch(s, COND_EQ);
++        }
++        break;
++
++    case INDEX_op_x87_cmp:
++        desc = args[3];
++        vfp_out(s, COND_AL, VFP_VCMP | encode_vd(a1) | encode_vm(a2));
++        vfp_out(s, COND_AL, VFP_VMRS_APSR);
++        l->odd = x87_branch(s, COND_VS);
++        {
++            bool i = X87F_OP(desc) >= X87F_CMPI;
++
++            tcg_out_dat_imm(s, COND_AL, ARITH_MOV, a0, 0, 0);
++            tcg_out_dat_imm(s, COND_MI, ARITH_MOV, a0, 0,
++                            encode_imm_nofail(i ? 1 : 0x100));
++            tcg_out_dat_imm(s, COND_EQ, ARITH_MOV, a0, 0,
++                            encode_imm_nofail(i ? 0x40 : 0x4000));
++        }
++        break;
++
++    case INDEX_op_x87_chk:
++        desc = a2;
++        vfp_out(s, COND_AL, VFP_VMOV_RD1 | encode_vn(a0) | TCG_REG_TMP << 12);
++        x87_is_wide(s, TCG_REG_TMP);
++        l->odd = x87_branch(s, COND_CC);
++        if (a0 != a1) {
++            vfp_out(s, COND_AL, VFP_VMOV_RD1 | encode_vn(a1) |
++                    TCG_REG_TMP << 12);
++            x87_is_wide(s, TCG_REG_TMP);
++            l->odd2 = x87_branch(s, COND_CC);
++        }
++        break;
++
++    default:
++        g_assert_not_reached();
++    }
++    l->desc = desc;
++    l->back = tcg_splitwx_to_rx(s->code_ptr);
++}
++
++/* What the code above left out: zeros, and the calls for all else. */
++static void tcg_out_x87_odd(TCGContext *s, TCGLabelX87 *l)
++{
++    const int regs = 1 << TCG_REG_R0 | 1 << TCG_REG_R1 | 1 << TCG_REG_R2 |
++                     1 << TCG_REG_R3 | 1 << TCG_REG_R12 | 1 << TCG_REG_R14;
++    const int state = tcg_x87_info.state;
++    const int res = state + offsetof(TCGX87State, res);
++    unsigned desc = l->desc, op = X87F_OP(desc);
++    tcg_insn_unit *slow[2] = { }, *next;
++    TCGReg a0 = l->args[0], a1 = l->args[1], a2 = l->args[2];
++
++    if (l->tie && l->opc == INDEX_op_x87_alu) {
++        /* Two numbers of 24 bits can be rounded twice. */
++        x87_here(s, l->tie);
++        x87_low_bits(s, a1, false);
++        if (a1 != a2) {
++            slow[0] = x87_branch(s, COND_NE);
++            x87_low_bits(s, a2, false);
++        }
++        tcg_out_goto(s, COND_EQ, l->tie_back);
++        slow[1] = x87_branch(s, COND_AL);
++    }
++
++    x87_here(s, l->odd);
++    switch (l->opc) {
++    case INDEX_op_x87_alu:
++        /* Zero is right if it is not something too small. */
++        switch (op) {
++        case X87F_ADD:
++        case X87F_SUB:
++            x87_arith(s, op, TCG_VEC_TMP, a1, a2);
++            vfp_cmp0(s, TCG_VEC_TMP);
++            tcg_out_goto(s, COND_EQ, l->back);
++            break;
++        case X87F_SQRT:
++            break;
++        default:
++            vfp_cmp0(s, a0);
++            next = x87_branch(s, COND_NE);
++            vfp_cmp0(s, a1);
++            tcg_out_goto(s, COND_EQ, l->back);
++            if (op == X87F_MUL) {
++                vfp_cmp0(s, a2);
++                tcg_out_goto(s, COND_EQ, l->back);
++            }
++            x87_here(s, next);
++            break;
++        }
++        break;
++    case INDEX_op_x87_ld32:
++        tcg_out_dat_reg(s, COND_AL, ARITH_MOV | TO_CPSR, TCG_REG_TMP, 0, a1,
++                        SHIFT_IMM_LSL(1));
++        tcg_out_goto(s, COND_EQ, l->back);
++        break;
++    case INDEX_op_x87_ld64:
++        tcg_out_dat_reg(s, COND_AL, ARITH_ORR | TO_CPSR, TCG_REG_TMP, a1, a2,
++                        SHIFT_IMM_LSL(1));
++        tcg_out_goto(s, COND_EQ, l->back);
++        break;
++    case INDEX_op_x87_st32:
++        vfp_cmp0(s, a1);
++        tcg_out_goto(s, COND_EQ, l->back);
++        break;
++    case INDEX_op_x87_sti:
++    case INDEX_op_x87_sti64:
++        tcg_out_dat_imm(s, COND_AL, ARITH_CMP, 0, a0, 0);
++        next = x87_branch(s, COND_NE);
++        vfp_cmp0(s, l->opc == INDEX_op_x87_sti ? a1 : a2);
++        tcg_out_goto(s, COND_VC, l->back);
++        x87_here(s, next);
++        x87_here(s, l->tie);
++        break;
++    default:
++        break;
++    }
++    x87_here(s, l->odd2);
++    x87_here(s, slow[0]);
++    x87_here(s, slow[1]);
++
++    /* What came from memory is not yet where the call can see it. */
++    switch (l->opc) {
++    case INDEX_op_x87_alu:
++    case INDEX_op_x87_cmp:
++        if (X87F_B(desc) == X87F_TEMP) {
++            tcg_out_st(s, TCG_TYPE_V64, a2, TCG_AREG0, state + 8 * X87F_TEMP);
++        }
++        if (X87F_A(desc) == X87F_TEMP) {
++            tcg_out_st(s, TCG_TYPE_V64, a1, TCG_AREG0, state + 8 * X87F_TEMP);
++        }
++        break;
++    case INDEX_op_x87_ld64:
++        tcg_out_st32_12(s, COND_AL, a2, TCG_AREG0, res + 4);
++        /* fall through */
++    case INDEX_op_x87_ld32:
++        tcg_out_st32_12(s, COND_AL, a1, TCG_AREG0, res);
++        break;
++    default:
++        break;
++    }
++
++    tcg_out_ldstm(s, COND_AL, INSN_STMDB, TCG_REG_CALL_STACK, regs);
++    tcg_out_movi32(s, COND_AL, TCG_REG_R1, desc);
++    tcg_out_call_int(s, x87_stub);
++    tcg_out_ldstm(s, COND_AL, INSN_LDMIA, TCG_REG_CALL_STACK, regs);
++
++    switch (l->opc) {
++    case INDEX_op_x87_alu:
++    case INDEX_op_x87_ld32:
++    case INDEX_op_x87_ld64:
++        tcg_out_ld(s, TCG_TYPE_V64, a0, TCG_AREG0, state + 8 * X87F_D(desc));
++        break;
++    case INDEX_op_x87_st64:
++    case INDEX_op_x87_sti64:
++        tcg_out_ld32_12(s, COND_AL, a1, TCG_AREG0, res + 4);
++        /* fall through */
++    case INDEX_op_x87_st32:
++    case INDEX_op_x87_sti:
++    case INDEX_op_x87_cmp:
++        tcg_out_ld32_12(s, COND_AL, a0, TCG_AREG0, res);
++        break;
++    default:
++        break;
++    }
++    tcg_out_goto(s, COND_AL, l->back);
++}
++
++static bool tcg_out_x87_finalize(TCGContext *s)
++{
++    for (TCGLabelX87 *l = s->x87_labels; l; l = l->next) {
++        tcg_out_x87_odd(s, l);
++        if (unlikely((void *)s->code_ptr > s->code_gen_highwater)) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static void tcg_out_x87_fpscr(TCGContext *s)
++{
++    if (use_neon_instructions) {
++        tcg_out_movi32(s, COND_AL, TCG_REG_TMP, 0);
++        vfp_out(s, COND_AL, VFP_VMSR | TCG_REG_TMP << 12);
++    }
++}
++
++/* Keep every register that C may change; R1 is the descriptor. */
++static void tcg_out_x87_prologue(TCGContext *s)
++{
++    if (!use_neon_instructions) {
++        return;
++    }
++    x87_stub = tcg_splitwx_to_rx(s->code_ptr);
++    tcg_out_ldstm(s, COND_AL, INSN_STMDB, TCG_REG_CALL_STACK,
++                  1 << TCG_REG_R4 | 1 << TCG_REG_R14);
++    tcg_out32(s, 0xed2d0b10);           /* vpush { d0-d7 } */
++    tcg_out32(s, 0xed6d0b20);           /* vpush { d16-d31 } */
++    tcg_out_mov(s, TCG_TYPE_PTR, TCG_REG_R0, TCG_AREG0);
++    tcg_out_movi32(s, COND_AL, TCG_REG_TMP, (uintptr_t)&tcg_x87_info.slow);
++    tcg_out_ld32_12(s, COND_AL, TCG_REG_TMP, TCG_REG_TMP, 0);
++    tcg_out_blx_reg(s, COND_AL, TCG_REG_TMP);
++    tcg_out32(s, 0xecfd0b20);           /* vpop { d16-d31 } */
++    tcg_out32(s, 0xecbd0b10);           /* vpop { d0-d7 } */
++    tcg_out_ldstm(s, COND_AL, INSN_LDMIA, TCG_REG_CALL_STACK,
++                  1 << TCG_REG_R4 | 1 << TCG_REG_PC);
++}
+diff --git a/tcg/tcg-op-vec.c b/tcg/tcg-op-vec.c
+index 893d68e..04d083c 100644
+--- a/tcg/tcg-op-vec.c
++++ b/tcg/tcg-op-vec.c
+@@ -173,6 +173,84 @@ void vec_gen_4(TCGOpcode opc, TCGType type, unsigned vece,
+     op->args[3] = c;
+ }
+ 
++#ifdef TCG_TARGET_HAS_x87
++#include "tcg/tcg-x87.h"
++
++TCGX87Info tcg_x87_info;
++
++bool tcg_x87_usable(void)
++{
++    return TCG_TARGET_HAS_v64;
++}
++
++void tcg_gen_x87_alu(TCGv_vec r, TCGv_vec a, TCGv_vec b, unsigned desc)
++{
++    vec_gen_4(INDEX_op_x87_alu, TCG_TYPE_V64, 0, tcgv_vec_arg(r),
++              tcgv_vec_arg(a), tcgv_vec_arg(b), desc);
++}
++
++void tcg_gen_x87_ld32(TCGv_vec r, TCGv_i32 a, unsigned desc)
++{
++    vec_gen_3(INDEX_op_x87_ld32, TCG_TYPE_V64, 0, tcgv_vec_arg(r),
++              tcgv_i32_arg(a), desc);
++}
++
++void tcg_gen_x87_ld64(TCGv_vec r, TCGv_i32 lo, TCGv_i32 hi, unsigned desc)
++{
++    vec_gen_4(INDEX_op_x87_ld64, TCG_TYPE_V64, 0, tcgv_vec_arg(r),
++              tcgv_i32_arg(lo), tcgv_i32_arg(hi), desc);
++}
++
++void tcg_gen_x87_ldi(TCGv_vec r, TCGv_i32 a)
++{
++    vec_gen_2(INDEX_op_x87_ldi, TCG_TYPE_V64, 0, tcgv_vec_arg(r),
++              tcgv_i32_arg(a));
++}
++
++void tcg_gen_x87_st32(TCGv_i32 r, TCGv_vec a, unsigned desc)
++{
++    vec_gen_3(INDEX_op_x87_st32, TCG_TYPE_V64, 0, tcgv_i32_arg(r),
++              tcgv_vec_arg(a), desc);
++}
++
++void tcg_gen_x87_st64(TCGv_i32 lo, TCGv_i32 hi, TCGv_vec a, unsigned desc)
++{
++    vec_gen_4(INDEX_op_x87_st64, TCG_TYPE_V64, 0, tcgv_i32_arg(lo),
++              tcgv_i32_arg(hi), tcgv_vec_arg(a), desc);
++}
++
++void tcg_gen_x87_sti(TCGv_i32 r, TCGv_vec a, unsigned desc)
++{
++    vec_gen_3(INDEX_op_x87_sti, TCG_TYPE_V64, 0, tcgv_i32_arg(r),
++              tcgv_vec_arg(a), desc);
++}
++
++void tcg_gen_x87_sti64(TCGv_i32 lo, TCGv_i32 hi, TCGv_vec a, unsigned desc)
++{
++    vec_gen_4(INDEX_op_x87_sti64, TCG_TYPE_V64, 0, tcgv_i32_arg(lo),
++              tcgv_i32_arg(hi), tcgv_vec_arg(a), desc);
++}
++
++void tcg_gen_x87_cmp(TCGv_i32 r, TCGv_vec a, TCGv_vec b, unsigned desc)
++{
++    vec_gen_4(INDEX_op_x87_cmp, TCG_TYPE_V64, 0, tcgv_i32_arg(r),
++              tcgv_vec_arg(a), tcgv_vec_arg(b), desc);
++}
++
++/* Change the sign, or with ABS clear it. */
++void tcg_gen_x87_sign(TCGv_vec r, TCGv_vec a, bool abs)
++{
++    vec_gen_3(INDEX_op_x87_sign, TCG_TYPE_V64, 0, tcgv_vec_arg(r),
++              tcgv_vec_arg(a), abs);
++}
++
++void tcg_gen_x87_chk(TCGv_vec a, TCGv_vec b, unsigned desc)
++{
++    vec_gen_3(INDEX_op_x87_chk, TCG_TYPE_V64, 0, tcgv_vec_arg(a),
++              tcgv_vec_arg(b), desc);
++}
++#endif
++
+ void vec_gen_6(TCGOpcode opc, TCGType type, unsigned vece, TCGArg r,
+                TCGArg a, TCGArg b, TCGArg c, TCGArg d, TCGArg e)
+ {
+diff --git a/tcg/tcg.c b/tcg/tcg.c
+index 12581be..ef5c23a 100644
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -1994,6 +1994,7 @@ void tcg_func_start(TCGContext *s)
+         }
+     }
+ 
++
+     s->nb_ops = 0;
+     s->nb_labels = 0;
+     s->current_frame_offset = s->frame_start;
+@@ -6948,6 +6949,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+     s->data_gen_ptr = NULL;
+ 
+     QSIMPLEQ_INIT(&s->ldst_labels);
++    s->x87_labels = NULL;
+     s->pool_labels = NULL;
+ 
+     s->gen_insn_data =
+@@ -7055,6 +7057,11 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+     s->gen_insn_end_off[num_insns] = tcg_current_code_size(s);
+ 
+     /* Generate TB finalization at the end of block */
++#ifdef TCG_TARGET_HAS_x87
++    if (!tcg_out_x87_finalize(s)) {
++        return -1;
++    }
++#endif
+     i = tcg_out_ldst_finalize(s);
+     if (i < 0) {
+         return i;
+-- 
+2.43.0
+

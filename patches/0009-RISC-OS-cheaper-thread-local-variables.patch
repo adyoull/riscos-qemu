@@ -1,0 +1,245 @@
+From e096c538ce4ccd3a65503f87ff6e39ad20ae3f44 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:44:08 +0000
+Subject: [PATCH 09/34] RISC OS: cheaper thread-local variables
+
+__thread is a function call there, with a memory barrier in it. Use an
+ordinary variable for tcg_ctx while only one thread translates, and remember
+each thread's addresses for the rest (util/riscos-tls.c).
+---
+ include/qemu/osdep.h |  5 +++
+ include/tcg/tcg.h    | 15 +++++++
+ meson.build          |  2 +
+ tcg/tcg.c            | 22 ++++++++--
+ util/meson.build     |  2 +-
+ util/riscos-tls.c    | 95 ++++++++++++++++++++++++++++++++++++++++++++
+ 6 files changed, 137 insertions(+), 4 deletions(-)
+ create mode 100644 util/riscos-tls.c
+
+diff --git a/include/qemu/osdep.h b/include/qemu/osdep.h
+index e2f4236..538f6ba 100644
+--- a/include/qemu/osdep.h
++++ b/include/qemu/osdep.h
+@@ -133,6 +133,11 @@ QEMU_EXTERN_C int daemon(int, int);
+ #include <setjmp.h>
+ #include <signal.h>
+ 
++#if defined(__riscos__) || defined(TEST_RISCOS_IO)
++/* __thread is a function call there: see tcg_ctx in tcg/tcg.h */
++#define CONFIG_TCG_CTX_GLOBAL 1
++#endif
++
+ #ifdef __riscos__
+ #include <sys/ioctl.h>
+ /* Names UnixLib 5.0.3.16 lacks. */
+diff --git a/include/tcg/tcg.h b/include/tcg/tcg.h
+index a6d9aa5..dd7bc65 100644
+--- a/include/tcg/tcg.h
++++ b/include/tcg/tcg.h
+@@ -464,7 +464,22 @@ extern bool tcg_use_softmmu;
+ #define tcg_use_softmmu  true
+ #endif
+ 
++#ifdef CONFIG_TCG_CTX_GLOBAL
++/*
++ * For hosts where __thread is a function call (GCC's emulated TLS): with
++ * only one translating thread the context is an ordinary variable.
++ */
++extern TCGContext *tcg_ctx_one;
++extern __thread TCGContext *tcg_ctx_tls;
++static inline TCGContext *tcg_ctx_get(void)
++{
++    TCGContext *s = tcg_ctx_one;
++    return likely(s) ? s : tcg_ctx_tls;
++}
++#define tcg_ctx tcg_ctx_get()
++#else
+ extern __thread TCGContext *tcg_ctx;
++#endif
+ extern const void *tcg_code_gen_epilogue;
+ extern uintptr_t tcg_splitwx_diff;
+ extern TCGv_env tcg_env;
+diff --git a/meson.build b/meson.build
+index c67a6c2..6ca4a86 100644
+--- a/meson.build
++++ b/meson.build
+@@ -524,6 +524,8 @@ if host_os == 'windows'
+ elif host_os == 'emscripten'
+   supported_backends += ['wasm']
+ elif host_os == 'riscos'
++  # util/riscos-tls.c
++  qemu_ldflags += ['-Wl,--wrap=__emutls_get_address']
+   supported_backends += ['riscos']
+ else
+   if host_os != 'darwin' and cc.links(ucontext_probe)
+diff --git a/tcg/tcg.c b/tcg/tcg.c
+index fbf09f5..12581be 100644
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -245,8 +245,24 @@ bool tcg_use_softmmu;
+ #endif
+ 
+ TCGContext tcg_init_ctx;
++#ifdef CONFIG_TCG_CTX_GLOBAL
++TCGContext *tcg_ctx_one;
++__thread TCGContext *tcg_ctx_tls;
++
++static void tcg_ctx_set(TCGContext *s, bool only)
++{
++    tcg_ctx_tls = s;
++    tcg_ctx_one = only ? s : NULL;
++}
++#else
+ __thread TCGContext *tcg_ctx;
+ 
++static void tcg_ctx_set(TCGContext *s, bool only)
++{
++    tcg_ctx = s;
++}
++#endif
++
+ TCGContext **tcg_ctxs;
+ unsigned int tcg_cur_ctxs;
+ unsigned int tcg_max_ctxs;
+@@ -1283,7 +1299,7 @@ static const TCGOutOp * const all_outop[NB_OPS] = {
+ #ifdef CONFIG_USER_ONLY
+ void tcg_register_thread(void)
+ {
+-    tcg_ctx = &tcg_init_ctx;
++    tcg_ctx_set(&tcg_init_ctx, false);
+ }
+ #else
+ void tcg_register_thread(void)
+@@ -1311,7 +1327,7 @@ void tcg_register_thread(void)
+         tcg_region_initial_alloc(s);
+     }
+ 
+-    tcg_ctx = s;
++    tcg_ctx_set(s, tcg_max_ctxs == 1);
+ }
+ #endif /* !CONFIG_USER_ONLY */
+ 
+@@ -1835,7 +1851,7 @@ static void tcg_context_init(unsigned max_threads)
+         indirect_reg_alloc_order[i] = tcg_target_reg_alloc_order[i];
+     }
+ 
+-    tcg_ctx = s;
++    tcg_ctx_set(s, max_threads == 1);
+     /*
+      * In user-mode we simply share the init context among threads, since we
+      * use a single region. See the documentation tcg_region_init() for the
+diff --git a/util/meson.build b/util/meson.build
+index 5a56053..407362b 100644
+--- a/util/meson.build
++++ b/util/meson.build
+@@ -139,5 +139,5 @@ elif cpu == 's390x'
+ endif
+ 
+ if host_os == 'riscos'
+-  util_ss.add(files('riscos-compat.c'))
++  util_ss.add(files('riscos-compat.c', 'riscos-tls.c'))
+ endif
+diff --git a/util/riscos-tls.c b/util/riscos-tls.c
+new file mode 100644
+index 0000000..69190fa
+--- /dev/null
++++ b/util/riscos-tls.c
+@@ -0,0 +1,95 @@
++/*
++ * Quicker thread-local variables on RISC OS.
++ *
++ * GCC has no TLS register to use here, so every reference to a __thread
++ * variable calls libgcc's __emutls_get_address: a memory barrier, a walk of
++ * the thread's pthread keys and two tables, about 60 instructions.  QEMU
++ * makes hundreds of millions of them booting Windows.  This remembers the
++ * answers for each thread (they never change while it lives), and is linked
++ * in front with --wrap=__emutls_get_address.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/atomic.h"
++
++/* libgcc's struct __emutls_object */
++struct emutls_object {
++    size_t size;
++    size_t align;
++    uintptr_t offset;           /* 1.., once any thread has used it */
++    void *templ;
++};
++
++#define SLOTS 64
++#define VARS  63
++
++struct tls_slot {
++    void *thread;               /* the pthread_t, or NULL if free */
++    void *var[VARS];            /* by offset - 1 */
++};
++
++static struct tls_slot slots[SLOTS];
++static pthread_key_t key;
++static pthread_once_t once = PTHREAD_ONCE_INIT;
++
++void *__real___emutls_get_address(struct emutls_object *obj);
++void *__wrap___emutls_get_address(struct emutls_object *obj);
++
++static inline struct tls_slot *slot_of(void *thread)
++{
++    uintptr_t t = (uintptr_t)thread;
++
++    return &slots[((t >> 4) ^ (t >> 10) ^ (t >> 16)) % SLOTS];
++}
++
++/* The thread is ending: its variables are about to go. */
++static void thread_ends(void *opaque)
++{
++    struct tls_slot *s = opaque;
++
++    memset(s->var, 0, sizeof(s->var));
++    qatomic_store_release(&s->thread, NULL);
++}
++
++static void make_key(void)
++{
++    pthread_key_create(&key, thread_ends);
++}
++
++static __attribute__((noinline))
++void *miss(struct emutls_object *obj, void *self, struct tls_slot *s)
++{
++    void *p = __real___emutls_get_address(obj);
++    unsigned i = obj->offset - 1;
++
++    if (i >= VARS) {
++        return p;
++    }
++    if (s->thread != self) {
++        /* A slot in use by another thread stays with it. */
++        if (qatomic_cmpxchg(&s->thread, NULL, self) != NULL) {
++            return p;
++        }
++        pthread_once(&once, make_key);
++        pthread_setspecific(key, s);
++    }
++    s->var[i] = p;
++    return p;
++}
++
++void *__wrap___emutls_get_address(struct emutls_object *obj)
++{
++    void *self = (void *)pthread_self();
++    struct tls_slot *s = slot_of(self);
++    unsigned i = obj->offset - 1;
++
++    if (likely(s->thread == self && i < VARS)) {
++        void *p = s->var[i];
++
++        if (likely(p)) {
++            return p;
++        }
++    }
++    return miss(obj, self, s);
++}
+-- 
+2.43.0
+
