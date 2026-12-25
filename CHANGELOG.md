@@ -2,6 +2,13 @@
 
 All the changes made to QEMU 10.2.0 and its libraries for RISC OS. The numbers in brackets are the files in `patches/`: (21) is `0021-...patch`.
 
+## Since beta 1 (not released yet)
+
+Found by running beta 1 on RISC OS on Linux (RISC OS 5.31-50) in an emulator with no graphics processor. Not run on a Raspberry Pi yet.
+
+- **Fixed: red and blue swapped in the PC's window** (39), when it's drawn with neither the graphics processor nor a video overlay and is exactly the PC's own size. riscos-mesa copies the picture without changing its colour order there; QEMU now gives it the screen's.
+- **Fixed: "That file doesn't start !QEMU" when a disc image was dropped on the Choices window** (39), if the image had no RISC OS type and so showed as Text. For beta 1, set the image's type to Data.
+
 ## 10.2.0-riscos1-beta1 (25 December 2026)
 
 The first public version. "Changed" and "fixed" below mean compared with QEMU 10.2.0 itself, unless they say otherwise.

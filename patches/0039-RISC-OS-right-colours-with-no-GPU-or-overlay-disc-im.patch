@@ -1,0 +1,65 @@
+From a86580a0f47d11ecefe4bcbbe6ee91b267854d53 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 21:48:49 +0000
+Subject: [PATCH] RISC OS: right colours with no GPU or overlay; disc images of
+ type Text
+
+Found on RISC OS on Linux, with no GPU:
+
+- Red and blue were swapped when the picture was shown at its own size.
+  riscos-mesa plots with OS_SpriteOp 34 then, which doesn't convert between
+  colour orders, so take a surface in the screen's order.
+- A disc image with no RISC OS type shows as Text there, and the Choices
+  window took it for a start file. Text and Obey files of 160 KB or more
+  are now discs.
+---
+ ui/riscos-front/front.c |  7 ++++++-
+ ui/riscos-present.c     | 10 +++++++---
+ 2 files changed, 13 insertions(+), 4 deletions(-)
+
+diff --git a/ui/riscos-front/front.c b/ui/riscos-front/front.c
+index bd09f25..6cf8ea8 100644
+--- a/ui/riscos-front/front.c
++++ b/ui/riscos-front/front.c
+@@ -1040,7 +1040,12 @@ static void load_file(const char *name, int size, int type, int w, int icon)
+     if (w == dwin) {
+         return;
+     }
+-    if (type == 0xFEB || type == 0xFFF) {       /* a start file, perhaps */
++    /*
++     * A Text or Obey file is a start file, perhaps - unless it's as big as a
++     * disc: an image with no type of its own shows as Text on RISC OS on
++     * Linux (and from some discs and archives).
++     */
++    if ((type == 0xFEB || type == 0xFFF) && (unsigned)size < 163840) {
+         static char text[4096];
+         FILE *f = fopen(name, "r");
+         Machine m;
+diff --git a/ui/riscos-present.c b/ui/riscos-present.c
+index 0d51a2b..03345ca 100644
+--- a/ui/riscos-present.c
++++ b/ui/riscos-present.c
+@@ -118,13 +118,17 @@ bool rop_init(int win_desk, int win_full, bool want_linear)
+         rop_quit();
+         return 0;
+     }
+-    /* the core's colour order (0x00RRGGBB) if there's a choice: the copy
+-       is then a straight copy */
++    /* With the GPU, the core's colour order (0x00RRGGBB) if there's a choice.
++       The copy has the screen's order, which EGL lists first: at the picture's
++       own size riscos-mesa (to 20.3.5-36) plots with OS_SpriteOp 34, which
++       doesn't convert, so red and blue were swapped where there's no overlay
++       either (RISC OS on Linux). */
+     cfg = cfgs[0];
+     for (i = 0; i < n; i++) {
+         EGLint vis = -1;
+         eglGetConfigAttrib(dpy, cfgs[i], EGL_NATIVE_VISUAL_ID, &vis);
+-        if (vis == EGL_RISCOS_VISUAL_TRGB) {
++        if (vis == EGL_RISCOS_VISUAL_TRGB ||
++            (!use_gl && vis == EGL_RISCOS_VISUAL_TBGR)) {
+             cfg = cfgs[i];
+             break;
+         }
+-- 
+2.43.0
+
