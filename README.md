@@ -35,6 +35,10 @@ Windows 95, MWC 1.20 and RISC3D, one run each. Games are in frames a second.
 - Recommended: RISC3D, and MWC 1.18 or later.
 - For sound: StreamManager and SharedSoundBuffer, John Duffell's freeware, in ssb.zip on the [!RDPClient page](https://orac.co.uk/software/rdpclient/rdpclient.html).
 
+## Changes
+
+Everything changed in QEMU and its libraries is listed in [CHANGELOG.md](CHANGELOG.md).
+
 ## User guide
 
 [docs/guide/index.html](docs/guide/index.html). It's in the application too, on the icon bar menu.
