@@ -39,6 +39,10 @@ Windows 95, MWC 1.20 and RISC3D, one run each. Games are in frames a second.
 
 Everything changed in QEMU and its libraries is listed in [CHANGELOG.md](CHANGELOG.md).
 
+## Installing Windows 95
+
+It installs from its own CD: see Chapter 5 of the user guide. Most Windows 95 CDs can't start a PC, so each release has a FreeDOS start-up floppy, `FreeDOS-floppy.zip`.
+
 ## User guide
 
 [docs/guide/index.html](docs/guide/index.html). It's in the application too, on the icon bar menu.

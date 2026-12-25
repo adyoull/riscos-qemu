@@ -219,19 +219,96 @@ a { color:#1f5fa8; }
 
 <h3 class="chapter" id="ch5"><span>5</span> Installing a system</h3>
 
-<p>Installing works as on a real PC: put the set-up disc in, start from it, and answer its questions.</p>
+<p>Installing works as on a real PC: put the set-up discs in, start from one, and answer its questions. This chapter goes through Windows 95, step by step. The pictures are of a real installation on a Raspberry Pi 4, which took about 45 minutes, and ten more for step 5.</p>
+
+<h4>What you need</h4>
+
+<ul>
+<li><b>A Windows 95 CD image</b> (an ISO), and its product key.</li>
+<li><b>A start-up floppy image,</b> as most Windows 95 CDs can't start a PC by themselves. <code>FreeDOS-floppy.zip</code>, on the same page as QEMU, has one that's free and ready to use.</li>
+<li><b>About 300 MB</b> free on your disc, besides the CD image.</li>
+</ul>
+
+<h4>1. Set up the computer</h4>
 
 <ol class="steps">
-<li>Make an empty hard disc (<a href="#ch4">Chapter 4</a>).</li>
-<li>Drag the CD image to the <b>CD</b> box. If your system starts from a floppy, drag that image to the <b>Floppy</b> box.</li>
-<li>Set <b>Start from</b> to CD or Floppy.</li>
-<li>Click <b>Start</b> and follow the instructions on the computer's screen.</li>
-<li>When it has finished, shut it down, set <b>Start from</b> back to Hard disc, and start it again.</li>
+<li>In Choices, click <b>New</b> and type a name.</li>
+<li>Click <b>New disc...</b>, leave the size at 500 MB, and drag the icon to a directory display. It goes into the <b>Hard disc</b> box by itself.</li>
+<li>Drag the CD image to the <b>CD</b> box, and the floppy image to the <b>Floppy</b> box.</li>
+<li>Set <b>Start from</b> to Floppy, and click <b>Start</b>.</li>
 </ol>
 
-<div class="box rem"><b class="label">REMEMBER</b>Many Windows 95 CDs can't start a PC by themselves. They need the start-up floppy that came with them.</div>
+<figure><img src="images/install-drag.png" alt="Dragging the CD image to the CD box"><figcaption>Dragging the CD image to its box.</figcaption></figure>
 
-<div class="box warn"><b class="label">WARNING</b>This beta has only been run with Windows 95 that was <b>already installed</b> on a disc image. Installing it from its CD, and Windows 98, haven't been tried. If you try, please say how it went.</div>
+<figure><img src="images/install-choices.png" alt="The Choices window, ready to start"><figcaption>Ready to start.</figcaption></figure>
+
+<h4>2. Prepare the hard disc</h4>
+
+<figure><img src="images/install-floppy.png" alt="The FreeDOS floppy's first screen"><figcaption>The floppy tells you what to type.</figcaption></figure>
+
+<ol class="steps">
+<li>Type <code>FDISK /AUTO</code> and press Return.</li>
+<li>Press Menu, choose <b>Reset...</b>, then <b>Reset</b>. The computer starts from the floppy again.</li>
+<li>Type <code>FORMAT C: /S</code> and press Return. Type <code>YES</code>. Press Return again when it asks for a label.</li>
+</ol>
+
+<h4>3. Run Setup</h4>
+
+<p>Type <code>D:\WIN95\SETUP /IS</code> and press Return. Then follow the instructions. Most questions only need <b>Next</b>, but:</p>
+
+<ul>
+<li><b>Analyzing Your Computer:</b> tick the CD-ROM drive, network adapter and sound card. The bar can stop for half a minute at a time.</li>
+<li><b>Startup Disk:</b> choose <b>No</b>. Making one failed when it was tried, and it would wipe the floppy image.</li>
+</ul>
+
+<figure><img src="images/install-setup.png" alt="Setup looking at the hardware"><figcaption>Setup looks at the computer's hardware.</figcaption></figure>
+
+<figure><img src="images/install-copying.png" alt="Setup copying files"><figcaption>Copying the files takes about six minutes.</figcaption></figure>
+
+<p>When it says <b>Finishing Setup</b>, press Menu and choose <b>Eject</b>, then <b>Floppy</b>. Then click <b>Finish</b>. If Setup says there's still a floppy in the drive, just click <b>OK</b>.</p>
+
+<figure><img src="images/install-eject.png" alt="Ejecting the floppy"><figcaption>Take the floppy out before the computer restarts.</figcaption></figure>
+
+<h4>4. Windows starts</h4>
+
+<p>Windows sets itself up, asks for your time zone and offers to add a printer (choose <b>Cancel</b>). It restarts by itself once or twice. Some versions then install Internet Explorer.</p>
+
+<figure><img src="images/install-desktop.png" alt="The new Windows 95 desktop"><figcaption>The first desktop.</figcaption></figure>
+
+<p>Shut Windows down, and set <b>Start from</b> to Hard disc in Choices. You can clear the Floppy box, but leave the CD in: Windows will want it for the next step.</p>
+
+<h4>5. Let Windows find the rest</h4>
+
+<p>Windows 95's Setup misses the part of the computer that the network and graphics cards are on. Until you tell it, there's no network, and there are few colours and screen sizes. You only do this once:</p>
+
+<ol class="steps">
+<li>Open <b>Control Panel</b>, then <b>System</b>, then <b>Device Manager</b>.</li>
+<li>Under <b>System devices</b>, choose <b>Plug and Play BIOS</b> (it has a yellow mark) and click <b>Properties</b>.</li>
+<li>On the <b>Driver</b> page, click <b>Update Driver...</b>, choose <b>No, select driver from list</b>, and click Next.</li>
+<li>Choose <b>Show all hardware</b>, then <b>PCI bus</b>, and click <b>Finish</b>. Restart when it asks.</li>
+</ol>
+
+<figure><img src="images/install-pci-bus.png" alt="Choosing PCI bus from the list"><figcaption>PCI bus is at the end of the list.</figcaption></figure>
+
+<p>Windows then finds the new hardware:</p>
+
+<ul>
+<li><b>PCI Bridge:</b> click Next, then Finish. It has no driver, and doesn't need one.</li>
+<li><b>The network card:</b> give the computer a name and a workgroup, such as WORKGROUP.</li>
+<li><b>Version Conflict:</b> always answer <b>Yes</b>, to keep the newer file.</li>
+</ul>
+
+<p>Restart once more. For the internet, add TCP/IP as in <a href="#ch10">Chapter 10</a>.</p>
+
+<figure><img src="images/install-online.png" alt="Internet Explorer showing a web page"><figcaption>The new computer on the internet.</figcaption></figure>
+
+<div class="box tip"><b class="label">TIP</b>When it all works, shut Windows down and copy the hard disc image. If anything goes wrong later, you won't have to do this again.</div>
+
+<div class="box warn"><b class="label">WARNING</b>Windows 95 has been installed this way once, with OSR 2.5 and FreeDOS. Other versions of Windows 95, and Windows 98, haven't been tried. If you try, please say how it went.</div>
+
+<h4>Other systems</h4>
+
+<p>Set <b>Start from</b> to CD if the CD can start a PC, or Floppy if it needs a floppy. When it has finished, set it back to Hard disc.</p>
 
 <h4>Already have a disc image?</h4>
 
@@ -337,9 +414,11 @@ a { color:#1f5fa8; }
 
 <ol class="steps">
 <li>Open <b>Control Panel</b>, then <b>Network</b>.</li>
-<li>Add the TCP/IP protocol from Microsoft, if it isn't in the list.</li>
-<li>In TCP/IP's properties, choose <b>Obtain an IP address automatically</b>.</li>
-<li>Restart Windows when it asks.</li>
+<li>If there's no AMD PCNET card in the list, see the last part of <a href="#ch5">Chapter 5</a> first.</li>
+<li>Click <b>Add</b>, <b>Protocol</b>, <b>Microsoft</b>, then <b>TCP/IP</b>. It gets its address by itself.</li>
+<li>Set <b>Primary Network Logon</b> to <b>Windows Logon</b>, so that Windows asks for a name once and not every time.</li>
+<li>Click OK, and restart Windows when it asks.</li>
+<li>The first time, Internet Explorer offers to connect you. Choose the last answer, that you already have a connection.</li>
 </ol>
 
 <div class="box rem"><b class="label">REMEMBER</b>Browsers from the 1990s can't open most of today's web sites, which are secured in ways they don't know. <code>http://frogfind.com</code> is made for them.</div>

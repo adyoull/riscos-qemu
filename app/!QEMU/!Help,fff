@@ -68,8 +68,12 @@ Windows 95 and 98
                still draws the desktop, so Windows goes on naming the Cirrus
                as its display. The PC needs 3dfx's own driver, which isn't
                supplied: version 3.01.00 works in Windows 95.
-  Only Windows 95 has been run. Installing it from its CD, and Windows 98,
-  haven't been tried.
+  Installing   the user guide goes through it with pictures (Chapter 5). Say
+               No to a startup disk. Afterwards, change "Plug and Play BIOS"
+               in Device Manager to "PCI bus", or Windows won't find the
+               network card. FreeDOS-floppy.zip, where you got QEMU, starts
+               a PC that has no start-up floppy.
+  Only Windows 95 has been run. Windows 98 hasn't been tried.
 
 Speed, with MWC 1.20 and RISC3D, one run each. Games in frames a second.
                                               Raspberry Pi 4   ARMX6

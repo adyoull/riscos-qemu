@@ -19,7 +19,7 @@ The first public version. "Changed" and "fixed" below mean compared with QEMU 10
   - The window's menu: Full screen, Size, Eject, Send Ctrl-Alt-Delete, Pause, Press power button, Reset, Switch off.
   - Closing the window hides it, and the PC keeps running.
 - **CDs and floppies** can be dropped on a running PC, and ejected (33).
-- **Menus by the Style Guide,** an "About this program" box, interactive help, and a user guide with pictures on the icon bar menu (36).
+- **Menus by the Style Guide,** an "About this program" box, interactive help, and a user guide with pictures on the icon bar menu (36). It goes through installing Windows 95 from its CD, which was done on a Raspberry Pi 4.
 - **Errors are explained:** a box gives the reason when a PC can't start (33). Each run has a log in `<Wimp$ScrapDir>.qemulog`.
 - **If QEMU doesn't answer to Quit,** choosing it again after five seconds ends it (32).
 
@@ -108,7 +108,9 @@ The first public version. "Changed" and "fixed" below mean compared with QEMU 10
 
 ### Known problems
 
-- Only Windows 95, already installed, has been used in earnest. Installing it from its CD, and Windows 98, haven't been tried.
+- Only Windows 95 has been used in earnest. Windows 98 hasn't been tried.
+- A newly installed Windows 95 doesn't find the network card until its "Plug and Play BIOS" is changed to "PCI bus": see Chapter 5 of the user guide.
+- Windows 95's Setup couldn't make a startup disk.
 - The ARMX6 is too slow for games such as Age of Empires.
 - Direct3D has only been tried with Populous: The Beginning, which is faster without the 3dfx card.
 - Windows once stopped at "Please wait while your computer shuts down". The cause isn't known.
