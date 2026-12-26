@@ -1,0 +1,2 @@
+# run.sh SEED ROUNDS KEEP [BIN]
+cd /work/pgt; gcc -m32 -O1 -ffreestanding -fno-pic -fno-stack-protector -nostdlib -static -mno-sse -Wl,--build-id=none -Wl,-T,l.ld -DSEED=$1u -DROUNDS=$2 pgt.c -o p$1.elf 2>&1 | grep -i error; echo "seed $1 keep $3: $(env "QEMU\$KeepLookups=$3" timeout 100 ${4:-../bx/qemu-system-i386} -L ../q-v10.2.0/pc-bios -m 64 -display none -vga none -net none -no-reboot -device isa-debug-exit,iobase=0xf4 -serial stdio -kernel p$1.elf 2>e$1; grep -v flushes e$1 | head -3)"

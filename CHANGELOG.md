@@ -14,6 +14,10 @@ All the changes made to QEMU 10.2.0 and its libraries for RISC OS. The numbers i
   - With four cores or more, the card's registers are written to a queue and another core works out the triangles. `QEMU$VoodooQueue 0` turns it off.
   - A game that reads the picture under its pointer waits less for the graphics processor.
 - **Floating point takes less code** (42): a multiply from memory went from 28 ARM instructions to 20, a load from 26 to 14. Populous's Direct3D version, whose music is decoded in floating point, now draws 18 frames a second on a Raspberry Pi 4 (17 before this change) and about 3 on the ARMX6 (2.4 before).
+- **Windows' page table reloads cost much less** (43). Windows 95 reloads its page table about 40 times a second, nearly always the one it has; QEMU then forgot every address and block it had looked up. Now it keeps those that are still right.
+  - Age of Empires II's town draws about 12 to 25% more frames on a Raspberry Pi 4, and Populous's Direct3D version about 5% more (19 a second).
+  - On the ARMX6 Populous draws 3.4 a second, from 3; the town is unchanged at 5.
+  - `QEMU$KeepLookups 0` turns it off.
 - **Built with UnixLib 5.0.3.19,** which QEMU asks how many other cores there are.
 - **A new icon,** with a soft edge, and a sharp one for high resolution screens.
 
