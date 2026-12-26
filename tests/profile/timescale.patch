@@ -1,0 +1,41 @@
+diff --git a/include/qemu/timer.h b/include/qemu/timer.h
+index aa4d962..09faa8c 100644
+--- a/include/qemu/timer.h
++++ b/include/qemu/timer.h
+@@ -850,7 +850,12 @@ static inline int64_t get_clock(void)
+     if (use_rt_clock) {
+         struct timespec ts;
+         clock_gettime(CLOCK_MONOTONIC, &ts);
++#ifdef PROF_TIMESCALE       /* profiling under an emulator: time runs slower */
++        extern int prof_ts;
++        return (ts.tv_sec * 1000000000LL + ts.tv_nsec) / prof_ts;
++#else
+         return ts.tv_sec * 1000000000LL + ts.tv_nsec;
++#endif
+     } else {
+         /* XXX: using gettimeofday leads to problems if the date
+            changes, so it should be avoided. */
+diff --git a/util/qemu-timer-common.c b/util/qemu-timer-common.c
+index cc1326f..b66a774 100644
+--- a/util/qemu-timer-common.c
++++ b/util/qemu-timer-common.c
+@@ -49,11 +49,19 @@ static void __attribute__((constructor)) init_get_clock(void)
+ #else
+ 
+ int use_rt_clock;
++#ifdef PROF_TIMESCALE
++int prof_ts = 1;
++#endif
+ 
+ static void __attribute__((constructor)) init_get_clock(void)
+ {
+     struct timespec ts;
+ 
++#ifdef PROF_TIMESCALE
++    if (getenv("PROF_TS")) {
++        prof_ts = atoi(getenv("PROF_TS"));
++    }
++#endif
+     use_rt_clock = 0;
+     if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+         use_rt_clock = 1;

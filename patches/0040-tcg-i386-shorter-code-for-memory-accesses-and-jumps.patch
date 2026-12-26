@@ -1,0 +1,1168 @@
+From d492c9f6acda3d5f46a040cf88862653dc6326ba Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 10:09:07 +0000
+Subject: [PATCH] tcg, i386: shorter code for memory accesses and jumps
+
+On a Raspberry Pi 4 a town in Age of Empires II draws about 10% more frames,
+and Age of Empires' battle about 2%.
+
+- Use an access's TLB entry again for the next one if it's near: the same
+  unknown address plus or minus up to 1 KB, or a known address in the same
+  page. Two or three instructions in place of six or seven.
+  QEMU$TLBReuse 0 turns it off.
+- Ask for interrupts only in blocks that could be part of a loop.
+  QEMU$AskSeldom 0 turns it off.
+- Go on past one forward conditional jump in a block, with a third direct
+  exit for it. QEMU$SideExits 0 turns it off.
+- The jump caches: 16384 entries, not 4096, and indexed by the x87's state
+  too, as versions of a block for different states pushed each other out.
+- Quick lookups after FLDCW, if it put things back as they were.
+---
+ accel/tcg/cpu-exec.c             |   6 +-
+ accel/tcg/tb-hash.h              |  18 ++-
+ accel/tcg/tb-jmp-cache.h         |   3 +-
+ accel/tcg/tb-maint.c             |  13 ++-
+ accel/tcg/translate-all.c        |  17 ++-
+ accel/tcg/translator.c           |  25 ++++-
+ include/exec/fast-jump.h         |   2 +-
+ include/exec/memopidx.h          |   7 ++
+ include/exec/translation-block.h |  20 ++--
+ include/exec/translator.h        |   1 +
+ include/tcg/tcg.h                |   7 +-
+ target/i386/tcg/emit.c.inc       |   6 +-
+ target/i386/tcg/tb-lookup.c      |  15 +--
+ target/i386/tcg/translate.c      | 120 ++++++++++++++++++--
+ tcg/arm/tcg-target.c.inc         | 129 ++++++++++++++++++++-
+ tcg/arm/tcg-target.h             |   3 +
+ tcg/tcg-op.c                     |   2 +-
+ tcg/tcg.c                        | 185 +++++++++++++++++++++++++++++--
+ 18 files changed, 519 insertions(+), 60 deletions(-)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 2f46d42..3b00d7d 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -235,7 +235,7 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
+     /* we should never be trying to look up an INVALID tb */
+     tcg_debug_assert(!(s.cflags & CF_INVALID));
+ 
+-    hash = tb_jmp_cache_hash_func(s.pc);
++    hash = tb_jmp_cache_hash_func(s.pc, s.cs_base);
+     jc = cpu->tb_jmp_cache;
+ 
+     tb = qatomic_read(&jc->array[hash].tb);
+@@ -467,7 +467,7 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit)
+ 
+     trace_exec_tb_exit(last_tb, *tb_exit);
+ 
+-    if (*tb_exit > TB_EXIT_IDX1) {
++    if (*tb_exit > TB_EXIT_IDXMAX) {
+         /* We didn't start executing this TB (eg because the instruction
+          * counter hit zero); we must restore the guest PC to the address
+          * of the start of the TB.
+@@ -991,7 +991,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
+                  * We add the TB in the virtual pc hash table
+                  * for the fast lookup
+                  */
+-                h = tb_jmp_cache_hash_func(s.pc);
++                h = tb_jmp_cache_hash_func(s.pc, s.cs_base);
+                 jc = cpu->tb_jmp_cache;
+                 jc->array[h].pc = s.pc;
+                 qatomic_set(&jc->array[h].tb, tb);
+diff --git a/accel/tcg/tb-hash.h b/accel/tcg/tb-hash.h
+index f7b159f..21e2160 100644
+--- a/accel/tcg/tb-hash.h
++++ b/accel/tcg/tb-hash.h
+@@ -43,18 +43,30 @@ static inline unsigned int tb_jmp_cache_hash_page(vaddr pc)
+     return (tmp >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS)) & TB_JMP_PAGE_MASK;
+ }
+ 
+-static inline unsigned int tb_jmp_cache_hash_func(vaddr pc)
++/*
++ * With i386's fast x87, the same code may be there for several states of the
++ * x87, in the top half of cs_base (X87M_...): a function is called with now
++ * one, now another.  Keep them from pushing each other out.
++ */
++static inline unsigned int tb_jmp_cache_variant(uint64_t cs_base)
++{
++    uint32_t m = cs_base >> 32;
++
++    return (m >> 2 & 3) | (m & 1) << 2 | (m >> 5 & 0x38) | (m & 2) << 5;
++}
++
++static inline unsigned int tb_jmp_cache_hash_func(vaddr pc, uint64_t cs_base)
+ {
+     vaddr tmp;
+     tmp = pc ^ (pc >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS));
+     return (((tmp >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS)) & TB_JMP_PAGE_MASK)
+-           | (tmp & TB_JMP_ADDR_MASK));
++           | ((tmp ^ tb_jmp_cache_variant(cs_base)) & TB_JMP_ADDR_MASK));
+ }
+ 
+ #else
+ 
+ /* In user-mode we can get better hashing because we do not have a TLB */
+-static inline unsigned int tb_jmp_cache_hash_func(vaddr pc)
++static inline unsigned int tb_jmp_cache_hash_func(vaddr pc, uint64_t cs_base)
+ {
+     return (pc ^ (pc >> TB_JMP_CACHE_BITS)) & (TB_JMP_CACHE_SIZE - 1);
+ }
+diff --git a/accel/tcg/tb-jmp-cache.h b/accel/tcg/tb-jmp-cache.h
+index c3a505e..b4c8116 100644
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -12,7 +12,8 @@
+ #include "qemu/rcu.h"
+ #include "exec/cpu-common.h"
+ 
+-#define TB_JMP_CACHE_BITS 12
++/* 12 is too few for a game: 300 pages of code, 64 places for them */
++#define TB_JMP_CACHE_BITS 14
+ #define TB_JMP_CACHE_SIZE (1 << TB_JMP_CACHE_BITS)
+ 
+ /*
+diff --git a/accel/tcg/tb-maint.c b/accel/tcg/tb-maint.c
+index 925de51..90dac21 100644
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -45,9 +45,9 @@
+ 
+ /* List iterators for lists of tagged pointers in TranslationBlock. */
+ #define TB_FOR_EACH_TAGGED(head, tb, n, field)                          \
+-    for (n = (head) & 1, tb = (TranslationBlock *)((head) & ~1);        \
+-         tb; tb = (TranslationBlock *)tb->field[n], n = (uintptr_t)tb & 1, \
+-             tb = (TranslationBlock *)((uintptr_t)tb & ~1))
++    for (n = (head) & 3, tb = (TranslationBlock *)((head) & ~3);        \
++         tb; tb = (TranslationBlock *)tb->field[n], n = (uintptr_t)tb & 3, \
++             tb = (TranslationBlock *)((uintptr_t)tb & ~3))
+ 
+ #define TB_FOR_EACH_JMP(head_tb, tb, n)                                 \
+     TB_FOR_EACH_TAGGED((head_tb)->jmp_list_head, tb, n, jmp_list_next)
+@@ -1076,7 +1076,7 @@ static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
+          * memory isn't used again before tb_flush, which empties the caches.
+          */
+     } else {
+-        uint32_t h = tb_jmp_cache_hash_func(tb->pc);
++        uint32_t h = tb_jmp_cache_hash_func(tb->pc, tb->cs_base);
+ 
+         CPU_FOREACH(cpu) {
+             CPUJumpCache *jc = cpu->tb_jmp_cache;
+@@ -1123,8 +1123,9 @@ static void do_tb_phys_invalidate(TranslationBlock *tb, bool rm_from_page_list)
+     tb_jmp_cache_inval_tb(tb);
+ 
+     /* suppress this TB from the two jump lists */
+-    tb_remove_from_jmp_list(tb, 0);
+-    tb_remove_from_jmp_list(tb, 1);
++    for (int n = 0; n <= TB_EXIT_IDXMAX; n++) {
++        tb_remove_from_jmp_list(tb, n);
++    }
+ 
+     /* suppress any remaining jumps to this TB */
+     tb_jmp_unlink(tb);
+diff --git a/accel/tcg/translate-all.c b/accel/tcg/translate-all.c
+index dab4bd5..86f1366 100644
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -496,17 +496,16 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
+     /* init jump list */
+     qemu_spin_init(&tb->jmp_lock);
+     tb->jmp_list_head = (uintptr_t)NULL;
+-    tb->jmp_list_next[0] = (uintptr_t)NULL;
+-    tb->jmp_list_next[1] = (uintptr_t)NULL;
+-    tb->jmp_dest[0] = (uintptr_t)NULL;
+-    tb->jmp_dest[1] = (uintptr_t)NULL;
++    for (int n = 0; n <= TB_EXIT_IDXMAX; n++) {
++        tb->jmp_list_next[n] = (uintptr_t)NULL;
++        tb->jmp_dest[n] = (uintptr_t)NULL;
++    }
+ 
+     /* init original jump addresses which have been set during tcg_gen_code() */
+-    if (tb->jmp_reset_offset[0] != TB_JMP_OFFSET_INVALID) {
+-        tb_reset_jump(tb, 0);
+-    }
+-    if (tb->jmp_reset_offset[1] != TB_JMP_OFFSET_INVALID) {
+-        tb_reset_jump(tb, 1);
++    for (int n = 0; n <= TB_EXIT_IDXMAX; n++) {
++        if (tb->jmp_reset_offset[n] != TB_JMP_OFFSET_INVALID) {
++            tb_reset_jump(tb, n);
++        }
+     }
+ 
+     /*
+diff --git a/accel/tcg/translator.c b/accel/tcg/translator.c
+index 7c68b0e..61e6f83 100644
+--- a/accel/tcg/translator.c
++++ b/accel/tcg/translator.c
+@@ -47,7 +47,21 @@ bool translator_io_start(DisasContextBase *db)
+     return true;
+ }
+ 
+-static TCGOp *gen_tb_start(DisasContextBase *db, uint32_t cflags)
++/*
++ * A block whose every exit is to a known, higher address, or to the main
++ * loop, can't make a loop by itself: some other block in it goes back, or to
++ * an address found as it runs, and that one asks whether to stop.  So this
++ * one needn't.  Take out the question, which was put before we knew.
++ */
++static void drop_irq_check(TCGOp *count_op, TCGOp *branch_op)
++{
++    tcg_op_remove(tcg_ctx, branch_op);
++    tcg_op_remove(tcg_ctx, count_op);
++    tcg_ctx->exitreq_label = NULL;
++}
++
++static TCGOp *gen_tb_start(DisasContextBase *db, uint32_t cflags,
++                           TCGOp **irq_ops)
+ {
+     TCGv_i32 count = NULL;
+     TCGOp *icount_start_insn = NULL;
+@@ -57,6 +71,7 @@ static TCGOp *gen_tb_start(DisasContextBase *db, uint32_t cflags)
+         tcg_gen_ld_i32(count, tcg_env,
+                        offsetof(CPUState, neg.icount_decr.u32) -
+                        sizeof(CPUState));
++        irq_ops[0] = tcg_last_op();
+     }
+ 
+     if (cflags & CF_USE_ICOUNT) {
+@@ -81,6 +96,7 @@ static TCGOp *gen_tb_start(DisasContextBase *db, uint32_t cflags)
+     } else {
+         tcg_ctx->exitreq_label = gen_new_label();
+         tcg_gen_brcondi_i32(TCG_COND_LT, count, 0, tcg_ctx->exitreq_label);
++        irq_ops[1] = tcg_last_op();
+     }
+ 
+     if (cflags & CF_USE_ICOUNT) {
+@@ -133,6 +149,7 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
+     uint32_t cflags = tb_cflags(tb);
+     TCGOp *icount_start_insn;
+     TCGOp *first_insn_start = NULL;
++    TCGOp *irq_ops[2];
+     bool plugin_enabled;
+ 
+     /* Initialize DisasContext */
+@@ -144,6 +161,7 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
+     db->max_insns = *max_insns;
+     db->insn_start = NULL;
+     db->fake_insn = false;
++    db->only_forward = false;   /* for the target to say */
+     db->host_addr[0] = host_pc;
+     db->host_addr[1] = NULL;
+     db->record_start = 0;
+@@ -154,7 +172,7 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
+     tcg_debug_assert(db->is_jmp == DISAS_NEXT);  /* no early exit */
+ 
+     /* Start translating.  */
+-    icount_start_insn = gen_tb_start(db, cflags);
++    icount_start_insn = gen_tb_start(db, cflags, irq_ops);
+     ops->tb_start(db, cpu);
+     tcg_debug_assert(db->is_jmp == DISAS_NEXT);  /* no early exit */
+ 
+@@ -210,6 +228,9 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
+ 
+     /* Emit code to exit the TB, as indicated by db->is_jmp.  */
+     ops->tb_stop(db, cpu);
++    if (db->only_forward && !(cflags & (CF_USE_ICOUNT | CF_NOIRQ))) {
++        drop_irq_check(irq_ops[0], irq_ops[1]);
++    }
+     gen_tb_end(tb, cflags, icount_start_insn, db->num_insns);
+ 
+     /*
+diff --git a/include/exec/fast-jump.h b/include/exec/fast-jump.h
+index 480369c..983d4e1 100644
+--- a/include/exec/fast-jump.h
++++ b/include/exec/fast-jump.h
+@@ -33,7 +33,7 @@ uint32_t fast_jump_id(uint32_t flags, uint64_t cs_base, uint32_t cflags);
+ void fast_jump_fill(CPUState *cpu, TranslationBlock *tb, uint32_t pc,
+                     uint32_t hash);
+ 
+-#define FAST_JUMP_SIZE 4096             /* TB_JMP_CACHE_SIZE */
++#define FAST_JUMP_SIZE 16384            /* TB_JMP_CACHE_SIZE */
+ 
+ /* Forget everything: something wants to see each block from now on. */
+ static inline void fast_jump_clear(CPUState *cpu)
+diff --git a/include/exec/memopidx.h b/include/exec/memopidx.h
+index 66d9c58..dadcb40 100644
+--- a/include/exec/memopidx.h
++++ b/include/exec/memopidx.h
+@@ -31,6 +31,13 @@ static inline MemOpIdx make_memop_idx(MemOp op, unsigned idx)
+     return (op << 5) | idx;
+ }
+ 
++/*
++ * Hints from tcg_tlb_reuse_pass to the back end, which takes them out: the
++ * access is probably, or certainly, to the page of the last one.
++ */
++#define MEMOPIDX_NEAR   (1u << 30)
++#define MEMOPIDX_SAME   (1u << 31)
++
+ /**
+  * get_memop
+  * @oi: combined op/idx parameter
+diff --git a/include/exec/translation-block.h b/include/exec/translation-block.h
+index 180012c..5f0446b 100644
+--- a/include/exec/translation-block.h
++++ b/include/exec/translation-block.h
+@@ -122,19 +122,19 @@ struct TranslationBlock {
+      * indirect native jump instructions. These jumps are reset so that the TB
+      * just continues its execution. The TB can be linked to another one by
+      * setting one of the jump targets (or patching the jump instruction). Only
+-     * two of such jumps are supported.
++     * three of such jumps are supported.
+      */
+ #define TB_JMP_OFFSET_INVALID 0xffff /* indicates no jump generated */
+-    uint16_t jmp_reset_offset[2]; /* offset of original jump target */
+-    uint16_t jmp_insn_offset[2];  /* offset of direct jump insn */
+-    uintptr_t jmp_target_addr[2]; /* target address */
++    uint16_t jmp_reset_offset[3]; /* offset of original jump target */
++    uint16_t jmp_insn_offset[3];  /* offset of direct jump insn */
++    uintptr_t jmp_target_addr[3]; /* target address */
+ 
+     /*
+      * Each TB has a NULL-terminated list (jmp_list_head) of incoming jumps.
+-     * Each TB can have two outgoing jumps, and therefore can participate
+-     * in two lists. The list entries are kept in jmp_list_next[2]. The least
+-     * significant bit (LSB) of the pointers in these lists is used to encode
+-     * which of the two list entries is to be used in the pointed TB.
++     * Each TB can have three outgoing jumps, and therefore can participate
++     * in three lists. The list entries are kept in jmp_list_next[3]. The two
++     * least significant bits of the pointers in these lists are used to encode
++     * which of the list entries is to be used in the pointed TB.
+      *
+      * List traversals are protected by jmp_lock. The destination TB of each
+      * outgoing jump is kept in jmp_dest[] so that the appropriate jmp_lock
+@@ -147,8 +147,8 @@ struct TranslationBlock {
+      * to a destination TB that has CF_INVALID set.
+      */
+     uintptr_t jmp_list_head;
+-    uintptr_t jmp_list_next[2];
+-    uintptr_t jmp_dest[2];
++    uintptr_t jmp_list_next[3];
++    uintptr_t jmp_dest[3];
+ };
+ 
+ /* The alignment given to TranslationBlock during allocation. */
+diff --git a/include/exec/translator.h b/include/exec/translator.h
+index 3c32655..e588975 100644
+--- a/include/exec/translator.h
++++ b/include/exec/translator.h
+@@ -73,6 +73,7 @@ struct DisasContextBase {
+     int max_insns;
+     bool plugin_enabled;
+     bool fake_insn;
++    bool only_forward;      /* see translator_loop: no need to ask for interrupts */
+     uint8_t code_mmuidx;
+     struct TCGOp *insn_start;
+     void *host_addr[2];
+diff --git a/include/tcg/tcg.h b/include/tcg/tcg.h
+index 1bc3a28..8d3abdd 100644
+--- a/include/tcg/tcg.h
++++ b/include/tcg/tcg.h
+@@ -371,6 +371,10 @@ struct TCGContext {
+     bool mo_private;        /* the next access is to memory of the CPU's own */
+     bool mo_loads_ordered;  /* against those of earlier blocks */
+ 
++    /* The TLB entry the last guest access left in registers: see tcg_tlb_reuse_pass. */
++    uint8_t tlb_kept;       /* TLB_KEPT_* */
++    uint8_t tlb_kept_idx;   /* its MMU index */
++
+     TCGRegSet reserved_regs;
+     intptr_t current_frame_offset;
+     intptr_t frame_start;
+@@ -980,7 +984,8 @@ static inline size_t tcg_current_code_size(TCGContext *s)
+ #define TB_EXIT_MASK      3
+ #define TB_EXIT_IDX0      0
+ #define TB_EXIT_IDX1      1
+-#define TB_EXIT_IDXMAX    1
++#define TB_EXIT_IDX2      2
++#define TB_EXIT_IDXMAX    2
+ #define TB_EXIT_REQUESTED 3
+ 
+ #ifdef CONFIG_TCG_INTERPRETER
+diff --git a/target/i386/tcg/emit.c.inc b/target/i386/tcg/emit.c.inc
+index 28ad2de..ae5174b 100644
+--- a/target/i386/tcg/emit.c.inc
++++ b/target/i386/tcg/emit.c.inc
+@@ -2302,9 +2302,13 @@ static void gen_IRET(DisasContext *s, X86DecodedInsn *decode)
+ 
+ static void gen_Jcc(DisasContext *s, X86DecodedInsn *decode)
+ {
+-    TCGLabel *taken = gen_new_label();
++    TCGLabel *taken;
+ 
+     gen_bnd_jmp(s);
++    if (gen_side_exit(s, decode->b & 0xf, decode->immediate)) {
++        return;
++    }
++    taken = gen_new_label();
+     gen_jcc(s, decode->b & 0xf, taken);
+     gen_conditional_jump_labels(s, decode->immediate, NULL, taken);
+ }
+diff --git a/target/i386/tcg/tb-lookup.c b/target/i386/tcg/tb-lookup.c
+index d49349a..f9ac54e 100644
+--- a/target/i386/tcg/tb-lookup.c
++++ b/target/i386/tcg/tb-lookup.c
+@@ -31,16 +31,10 @@ const void *HELPER(x86_lookup_tb_ptr)(CPUX86State *env)
+     uint32_t cs_base = env->segs[R_CS].base;
+     uint32_t pc = cs_base + env->eip;
+     uint32_t tmp = pc ^ (pc >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS));
+-    uint32_t hash = ((tmp >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS))
+-                     & TB_JMP_PAGE_MASK) | (tmp & TB_JMP_ADDR_MASK);
++    uint32_t hash;
+     uint32_t x87 = 0;
+     uint32_t flags;
+ 
+-    tb = qatomic_read(&jc->array[hash].tb);
+-    if (unlikely(!tb) || unlikely((uint32_t)jc->array[hash].pc != pc)) {
+-        goto slow;
+-    }
+-
+     flags = env->hflags | (env->eflags & (IOPL_MASK | TF_MASK | RF_MASK
+                                           | VM_MASK | AC_MASK));
+ #ifdef X87_FAST
+@@ -52,6 +46,13 @@ const void *HELPER(x86_lookup_tb_ptr)(CPUX86State *env)
+         x87 |= env->fpstt << X87M_TOP_SHIFT;
+     }
+ #endif
++    tmp ^= tb_jmp_cache_variant((uint64_t)x87 << 32);
++    hash = ((tmp >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS))
++            & TB_JMP_PAGE_MASK) | (tmp & TB_JMP_ADDR_MASK);
++    tb = qatomic_read(&jc->array[hash].tb);
++    if (unlikely(!tb) || unlikely((uint32_t)jc->array[hash].pc != pc)) {
++        goto slow;
++    }
+     if (unlikely((uint32_t)tb->cs_base != cs_base
+                  || (uint32_t)(tb->cs_base >> 32) != x87
+                  || tb->flags != flags
+diff --git a/target/i386/tcg/translate.c b/target/i386/tcg/translate.c
+index 0084fc7..65f4ebd 100644
+--- a/target/i386/tcg/translate.c
++++ b/target/i386/tcg/translate.c
+@@ -36,6 +36,7 @@
+ 
+ #include "exec/log.h"
+ #include "exec/fast-jump.h"
++#include "../../../accel/tcg/tb-hash.h"
+ 
+ #define HELPER_H "helper.h"
+ #include "exec/helper-info.c.inc"
+@@ -89,12 +90,40 @@ static TCGv_i64 cpu_bndu[4];
+ #define X87_OFS(field) offsetof(CPUX86State, x87_fast.field)
+ #endif
+ 
++/* QEMU$AskSeldom 0: every block asks for interrupts, as in QEMU itself. */
++static bool ask_seldom(void)
++{
++    static int on = -1;
++
++    if (on < 0) {
++        const char *v = qemu_setting("AskSeldom");
++        on = !v || atoi(v);
++    }
++    return on;
++}
++
++/* QEMU$SideExits 0: a block ends at a conditional jump, as in QEMU itself. */
++static bool side_exits(void)
++{
++    static int on = -1;
++
++    if (on < 0) {
++        const char *v = qemu_setting("SideExits");
++        on = !v || atoi(v);
++    }
++    return on;
++}
++
+ /* QEMU$FastJump 0 turns fast jumps off; QEMU$JumpCheck 1 checks each. */
+ static bool fast_jump_on = true, fast_jump_check;
+ 
+ typedef struct DisasContext {
+     DisasContextBase base;
+ 
++    /* A conditional jump that this block went on past: see gen_side_exit. */
++    TCGLabel *side_label;
++    target_ulong side_pc, side_pc_save;
++
+     target_ulong pc;       /* pc = eip + cs_base */
+     target_ulong cs_base;  /* base of CS segment */
+     target_ulong pc_save;
+@@ -284,6 +313,9 @@ STUB_HELPER(write_crN, TCGv_env env, TCGv_i32 reg, TCGv val)
+ static void gen_jmp_rel(DisasContext *s, MemOp ot, int diff, int tb_num);
+ static void gen_jmp_rel_csize(DisasContext *s, int diff, int tb_num);
+ static void gen_exception_gpf(DisasContext *s);
++#ifdef X87_FAST
++static void gen_x87_flush_ip(DisasContext *s);
++#endif
+ 
+ /* i386 shift ops */
+ enum {
+@@ -405,6 +437,8 @@ static void gen_lookup_and_goto_ptr(DisasContext *s, bool same)
+ {
+     TCGv_ptr ptr;
+ 
++    s->base.only_forward = false;
++
+     if (tb_cflags(s->base.tb) & CF_NO_GOTO_PTR) {
+         tcg_gen_exit_tb(NULL, 0);
+         return;
+@@ -414,6 +448,7 @@ static void gen_lookup_and_goto_ptr(DisasContext *s, bool same)
+                                              | HF_RF_MASK | HF_MPX_EN_MASK))) {
+         uint64_t cs_base = (uint32_t)s->cs_base;
+         uint32_t flags = s->flags, cflags = tb_cflags(s->base.tb);
++        TCGLabel *other = NULL;
+         uint32_t id;
+ 
+ #ifdef X87_FAST
+@@ -424,9 +459,17 @@ static void gen_lookup_and_goto_ptr(DisasContext *s, bool same)
+             cflags &= ~CF_COUNT_MASK;
+             goto known;
+         }
+-        if (s->x87_unsure || s->x87_round == X87_ROUND_UNKNOWN) {
++        if (s->x87_unsure) {
+             goto slow;
+         }
++        if (s->x87_round == X87_ROUND_UNKNOWN) {
++            /* As in gen_jmp_rel: most likely it is back as it was. */
++            TCGv_i32 t = tcg_temp_new_i32();
++
++            other = gen_new_label();
++            tcg_gen_ld_i32(t, tcg_env, X87_OFS(mode));
++            tcg_gen_brcondi_i32(TCG_COND_NE, t, s->x87, other);
++        }
+         cs_base |= (uint64_t)(s->x87 | s->x87_key) << 32;
+         if (s->x87 & X87M_FAST) {
+             cs_base |= (uint64_t)s->x87_top << (32 + X87M_TOP_SHIFT);
+@@ -435,7 +478,7 @@ static void gen_lookup_and_goto_ptr(DisasContext *s, bool same)
+ #endif
+         id = fast_jump_id(flags, cs_base, cflags);
+         if (id) {
+-            TCGLabel *miss = gen_new_label();
++            TCGLabel *miss = other ? other : gen_new_label();
+             TCGv_i32 pc = cpu_eip, h = tcg_temp_new_i32();
+             TCGv_i32 t = tcg_temp_new_i32();
+             TCGv_ptr p = tcg_temp_new_ptr(), e = tcg_temp_new_ptr();
+@@ -445,11 +488,13 @@ static void gen_lookup_and_goto_ptr(DisasContext *s, bool same)
+                 tcg_gen_addi_i32(pc, cpu_eip, s->cs_base);
+             }
+             /* tb_jmp_cache_hash_func(), times the size of an entry */
+-            tcg_gen_shri_i32(h, pc, 6);
++            QEMU_BUILD_BUG_ON(FAST_JUMP_SIZE != TB_JMP_CACHE_SIZE);
++            tcg_gen_shri_i32(h, pc, TARGET_PAGE_BITS - TB_JMP_PAGE_BITS);
+             tcg_gen_xor_i32(h, h, pc);
+-            tcg_gen_shri_i32(t, h, 6 - FAST_JUMP_SHIFT);
+-            tcg_gen_deposit_i32(t, t, h, FAST_JUMP_SHIFT, 6);
+-            tcg_gen_andi_i32(t, t, 0xfff << FAST_JUMP_SHIFT);
++            tcg_gen_xori_i32(h, h, tb_jmp_cache_variant(cs_base));
++            tcg_gen_shri_i32(t, h, TARGET_PAGE_BITS - TB_JMP_PAGE_BITS);
++            tcg_gen_deposit_i32(t, t, h, 0, TB_JMP_PAGE_BITS);
++            tcg_gen_deposit_z_i32(t, t, FAST_JUMP_SHIFT, TB_JMP_CACHE_BITS);
+             tcg_gen_ld_ptr(p, tcg_env,
+                            (intptr_t)offsetof(ArchCPU, parent_obj.fast_jmp)
+                            - (intptr_t)offsetof(ArchCPU, env));
+@@ -465,6 +510,8 @@ static void gen_lookup_and_goto_ptr(DisasContext *s, bool same)
+             }
+             tcg_gen_goto_ptr(p);
+             gen_set_label(miss);
++        } else if (other) {
++            gen_set_label(other);
+         }
+     }
+ #ifdef X87_FAST
+@@ -2122,6 +2169,49 @@ static void gen_conditional_jump_labels(DisasContext *s, target_long diff,
+     gen_jmp_rel(s, s->dflag, diff, 0);
+ }
+ 
++/*
++ * A conditional jump forwards, most often not taken: the block goes on after
++ * it, so that what's in host registers stays there.  The way out is put at the
++ * end of the block, and has a direct jump of its own.  One a block, as there
++ * are three of those and the end may need two.  False if it can't be done.
++ */
++static bool gen_side_exit(DisasContext *s, int b, target_long diff)
++{
++    target_ulong new_pc = s->pc + diff;
++
++    if (!side_exits() || s->side_label || diff <= 0 || !s->jmp_opt ||
++        CODE64(s) || !CODE32(s) || s->dflag == MO_16 ||
++        (tb_cflags(s->base.tb) & (CF_USE_ICOUNT | CF_SINGLE_STEP)) ||
++        s->base.num_insns >= s->base.max_insns ||
++        !translator_use_goto_tb(&s->base, new_pc) ||
++        !translator_is_same_page(&s->base, s->pc)) {
++        return false;
++    }
++#ifdef X87_FAST
++    if (s->x87_unsure || s->x87_round == X87_ROUND_UNKNOWN) {
++        return false;           /* it matters to the block jumped to */
++    }
++    gen_x87_flush_ip(s);
++#endif
++    s->side_label = gen_new_label();
++    s->side_pc = new_pc;
++    s->side_pc_save = s->pc_save;
++    gen_jcc(s, b, s->side_label);
++    return true;
++}
++
++static void gen_side_exit_end(DisasContext *s)
++{
++    gen_set_label(s->side_label);
++    tcg_gen_goto_tb(2);
++    if (tb_cflags(s->base.tb) & CF_PCREL) {
++        tcg_gen_addi_tl(cpu_eip, cpu_eip, s->side_pc - s->side_pc_save);
++    } else {
++        tcg_gen_movi_tl(cpu_eip, (uint32_t)(s->side_pc - s->cs_base));
++    }
++    tcg_gen_exit_tb(s->base.tb, 2);
++}
++
+ static void gen_cmovcc(DisasContext *s, int b, TCGv dest, TCGv src)
+ {
+     CCPrepare cc = gen_prepare_cc(s, b, NULL);
+@@ -2487,6 +2577,9 @@ static void gen_jmp_rel(DisasContext *s, MemOp ot, int diff, int tb_num)
+     } else if (!CODE64(s)) {
+         new_pc = (uint32_t)(new_eip + s->cs_base);
+     }
++    if (new_pc <= s->base.pc_first) {
++        s->base.only_forward = false;
++    }
+ 
+     if (use_goto_tb && translator_use_goto_tb(&s->base, new_pc)) {
+ #ifdef X87_FAST
+@@ -2630,6 +2723,7 @@ static void gen_fp_gate(DisasContext *s)
+     ptr = tcg_temp_new_ptr();
+     gen_helper_x86_lookup_fp(ptr, tcg_env);
+     tcg_gen_goto_ptr(ptr);
++    s->base.only_forward = false;
+     s->base.is_jmp = DISAS_NORETURN;
+     siglongjmp(s->jmpbuf, 3);
+ #endif
+@@ -4033,6 +4127,8 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
+     int cpl = (flags >> HF_CPL_SHIFT) & 3;
+     int iopl = (flags >> IOPL_SHIFT) & 3;
+ 
++    dc->base.only_forward = ask_seldom();
++    dc->side_label = NULL;
+     dc->cs_base = dc->base.tb->cs_base;
+ #ifdef X87_FAST
+     dc->x87 = (dc->base.tb->cs_base >> 32) & 0x1f;
+@@ -4176,7 +4272,7 @@ static void i386_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
+     }
+ }
+ 
+-static void i386_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
++static void i386_tr_tb_stop_1(DisasContextBase *dcbase, CPUState *cpu)
+ {
+     DisasContext *dc = container_of(dcbase, DisasContext, base);
+ 
+@@ -4227,6 +4323,16 @@ static void i386_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
+     }
+ }
+ 
++static void i386_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
++{
++    DisasContext *dc = container_of(dcbase, DisasContext, base);
++
++    i386_tr_tb_stop_1(dcbase, cpu);
++    if (dc->side_label) {
++        gen_side_exit_end(dc);
++    }
++}
++
+ static const TranslatorOps i386_tr_ops = {
+     .init_disas_context = i386_tr_init_disas_context,
+     .tb_start           = i386_tr_tb_start,
+diff --git a/tcg/arm/tcg-target.c.inc b/tcg/arm/tcg-target.c.inc
+index fe638f2..d96ba5b 100644
+--- a/tcg/arm/tcg-target.c.inc
++++ b/tcg/arm/tcg-target.c.inc
+@@ -1383,6 +1383,31 @@ static const TCGLdstHelperParam ldst_helper_param = {
+  */
+ static const tcg_insn_unit *ldst_stub[2][MO_SSIZE + 1][2];
+ 
++static void tcg_out_qemu_st_direct(TCGContext *s, MemOp opc, TCGReg datalo,
++                                   TCGReg datahi, HostAddress h);
++
++/*
++ * What R2 and R3 hold after an access, for the next one near it to use:
++ * TCGContext.tlb_kept.  They're both -1 after the slow path, which no
++ * address matches.
++ */
++enum {
++    TLB_KEPT_LOAD = 1,  /* R2: addr_read, R3: addend */
++    TLB_KEPT_STORE,     /* R2: addend, R3: addr_write */
++    TLB_KEPT_SWAPPED,   /* R2: addend, R3: addr_read or addr_write */
++};
++
++/* TCGLabelQemuLdst.reuse */
++#define REUSE_YES       1
++#define REUSE_SAME      2       /* TMP isn't the address to compare */
++#define REUSE_SWAPPED   4       /* a load with the registers of a store */
++
++static void tcg_out_tlb_drop(TCGContext *s)
++{
++    tcg_out_dat_imm(s, COND_AL, ARITH_MVN, TCG_REG_R2, 0, 0);
++    tcg_out_dat_imm(s, COND_AL, ARITH_MVN, TCG_REG_R3, 0, 0);
++}
++
+ #define LDST_STUB_LR  12
+ 
+ static const tcg_insn_unit *tcg_out_ldst_stub(TCGContext *s, bool is_ld,
+@@ -1441,6 +1466,7 @@ static const tcg_insn_unit *tcg_out_ldst_stub(TCGContext *s, bool is_ld,
+                 tcg_out_st8_12(s, COND_AL, TCG_REG_R0, base, i);
+             }
+         }
++        tcg_out_tlb_drop(s);
+         tcg_out_b_reg(s, COND_AL, TCG_REG_R14);
+         reloc_pc24(miss, tcg_splitwx_to_rx(s->code_ptr));
+     }
+@@ -1455,6 +1481,7 @@ static const tcg_insn_unit *tcg_out_ldst_stub(TCGContext *s, bool is_ld,
+     tcg_out_mov_reg(s, COND_AL, TCG_REG_R0, TCG_AREG0);
+     tcg_out_call_int(s, is_ld ? qemu_ld_helpers[op & MO_SSIZE]
+                               : qemu_st_helpers[size]);
++    tcg_out_tlb_drop(s);
+     tcg_out_ld32_12(s, COND_AL, TCG_REG_PC, TCG_REG_CALL_STACK, LDST_STUB_LR);
+     return start;
+ }
+@@ -1500,6 +1527,59 @@ static const tcg_insn_unit *tcg_ldst_stub(TCGContext *s, TCGLabelQemuLdst *lb,
+     return ldst_stub[lb->is_ld][op][plain];
+ }
+ 
++/* This page's bits and those that must be zero, for BIC. */
++static TCGReg tcg_out_tlb_mask(TCGContext *s, unsigned a_mask)
++{
++    if (a_mask == 3) {
++        return TCG_REG_PAGE_WORDS;
++    }
++    tcg_out_movi32(s, COND_AL, TCG_REG_TMP, ~(TARGET_PAGE_MASK | a_mask));
++    return TCG_REG_TMP;
++}
++
++/*
++ * The entry kept wasn't the one: look it up after all.  If it's there, finish
++ * the access and go back to LR, with it in R2 and R3 for the next.
++ */
++static void tcg_out_tlb_lookup_again(TCGContext *s, TCGLabelQemuLdst *lb)
++{
++    MemOp opc = get_memop(lb->oi);
++    TCGReg cmp = lb->is_ld ? TCG_REG_R2 : TCG_REG_R3;
++
++    if (!(lb->reuse & REUSE_YES)) {
++        return;
++    }
++    if (lb->reuse & REUSE_SAME) {
++        TCGReg mask = tcg_out_tlb_mask(s, (1 << (opc & MO_SIZE)) - 1);
++        tcg_out_dat_reg(s, COND_AL, ARITH_BIC, TCG_REG_TMP, lb->addr_reg,
++                        mask, 0);
++    }
++    tcg_out_ldrd_8(s, COND_AL, TCG_REG_R0, TCG_AREG0,
++                   tlb_mask_table_ofs(s, get_mmuidx(lb->oi)));
++    tcg_out_dat_reg(s, COND_AL, ARITH_AND, TCG_REG_R0, TCG_REG_R0, lb->addr_reg,
++                    SHIFT_IMM_LSR(TARGET_PAGE_BITS - CPU_TLB_ENTRY_BITS));
++    if (lb->is_ld) {
++        tcg_out_ldrd_r(s, COND_AL, TCG_REG_R2, TCG_REG_R1, TCG_REG_R0);
++    } else {
++        tcg_out_dat_reg(s, COND_AL, ARITH_ADD,
++                        TCG_REG_R1, TCG_REG_R1, TCG_REG_R0, 0);
++        tcg_out_ldrd_8(s, COND_AL, TCG_REG_R2, TCG_REG_R1, 4);
++    }
++    tcg_out_dat_reg(s, COND_AL, ARITH_CMP, 0, cmp, TCG_REG_TMP, 0);
++    if (!lb->is_ld) {
++        HostAddress h = {
++            .cond = COND_EQ, .base = lb->addr_reg, .index = TCG_REG_R2,
++            .index_scratch = true,
++        };
++        tcg_out_qemu_st_direct(s, opc, lb->datalo_reg, -1, h);
++    } else if (lb->reuse & REUSE_SWAPPED) {
++        tcg_out_mov_reg(s, COND_EQ, TCG_REG_TMP, TCG_REG_R2);
++        tcg_out_mov_reg(s, COND_EQ, TCG_REG_R2, TCG_REG_R3);
++        tcg_out_mov_reg(s, COND_EQ, TCG_REG_R3, TCG_REG_TMP);
++    }
++    tcg_out_b_reg(s, COND_EQ, TCG_REG_R14);
++}
++
+ static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *lb)
+ {
+     MemOp opc = get_memop(lb->oi);
+@@ -1509,6 +1589,7 @@ static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *lb)
+         return false;
+     }
+ 
++    tcg_out_tlb_lookup_again(s, lb);
+     if (stub) {
+         tcg_out_mov_reg(s, COND_AL, TCG_REG_R0, lb->addr_reg);
+         tcg_out_st32_12(s, COND_AL, TCG_REG_R14, TCG_REG_CALL_STACK, 4);
+@@ -1535,6 +1616,7 @@ static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *lb)
+         return false;
+     }
+ 
++    tcg_out_tlb_lookup_again(s, lb);
+     if (stub) {
+         tcg_out_st32_12(s, COND_AL, TCG_REG_R14, TCG_REG_CALL_STACK, 8);
+         tcg_out_movi32(s, COND_AL, TCG_REG_R14, lb->oi);
+@@ -1559,9 +1641,13 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
+                                            TCGReg addr, MemOpIdx oi, bool is_ld)
+ {
+     TCGLabelQemuLdst *ldst = NULL;
+-    MemOp opc = get_memop(oi);
++    unsigned hint = oi & (MEMOPIDX_NEAR | MEMOPIDX_SAME);
++    MemOp opc;
+     unsigned a_mask;
+ 
++    oi &= ~(MEMOPIDX_NEAR | MEMOPIDX_SAME);
++    opc = get_memop(oi);
++
+     if (tcg_use_softmmu) {
+         *h = (HostAddress){
+             .cond = COND_AL,
+@@ -1602,6 +1688,29 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
+         ldst->oi = oi;
+         ldst->addr_reg = addr;
+ 
++        if (hint && a_mask == s_mask && s->tlb_kept &&
++            s->tlb_kept_idx == mem_index &&
++            (is_ld || s->tlb_kept == TLB_KEPT_STORE)) {
++            ldst->reuse = REUSE_YES;
++            if (is_ld && s->tlb_kept != TLB_KEPT_LOAD) {
++                ldst->reuse |= REUSE_SWAPPED;
++                cmp = TCG_REG_R3;
++                h->index = TCG_REG_R2;
++            }
++            if (hint & MEMOPIDX_SAME) {
++                /* Only the slow path can have spoilt it, leaving -1. */
++                ldst->reuse |= REUSE_SAME;
++                tcg_out_dat_imm(s, COND_AL, ARITH_TST, 0, cmp, 1);
++            } else {
++                TCGReg mask = tcg_out_tlb_mask(s, a_mask);
++
++                tcg_out_dat_reg(s, COND_AL, ARITH_BIC, TCG_REG_TMP, addr,
++                                mask, 0);
++                tcg_out_dat_reg(s, COND_AL, ARITH_CMP, 0, cmp, TCG_REG_TMP, 0);
++            }
++            return ldst;
++        }
++
+         /* Load CPUTLBDescFast.{mask,table} into {r0,r1}.  */
+         QEMU_BUILD_BUG_ON(offsetof(CPUTLBDescFast, mask) != 0);
+         QEMU_BUILD_BUG_ON(offsetof(CPUTLBDescFast, table) != 4);
+@@ -1772,6 +1881,22 @@ static void tcg_out_qemu_ld_direct(TCGContext *s, MemOp opc, TCGReg datalo,
+     }
+ }
+ 
++/* After a load or store of up to 32 bits: is its TLB entry there to use again? */
++static void tcg_tlb_keep(TCGContext *s, TCGLabelQemuLdst *lb)
++{
++    s->tlb_kept = 0;
++    if (!lb || !tcg_use_softmmu || !tcg_ldst_stub(s, lb, get_memop(lb->oi))) {
++        return;         /* the slow path would leave anything */
++    }
++    if (lb->is_ld && (lb->datalo_reg == TCG_REG_R2 ||
++                      lb->datalo_reg == TCG_REG_R3)) {
++        return;
++    }
++    s->tlb_kept = !lb->is_ld ? TLB_KEPT_STORE :
++                  lb->reuse & REUSE_SWAPPED ? TLB_KEPT_SWAPPED : TLB_KEPT_LOAD;
++    s->tlb_kept_idx = get_mmuidx(lb->oi);
++}
++
+ static void tgen_qemu_ld(TCGContext *s, TCGType type, TCGReg data,
+                          TCGReg addr, MemOpIdx oi)
+ {
+@@ -1799,6 +1924,7 @@ static void tgen_qemu_ld(TCGContext *s, TCGType type, TCGReg data,
+     if (ldst) {
+         ldst->raddr = tcg_splitwx_to_rx(s->code_ptr);
+     }
++    tcg_tlb_keep(s, ldst);
+ }
+ 
+ static const TCGOutOpQemuLdSt outop_qemu_ld = {
+@@ -1920,6 +2046,7 @@ static void tgen_qemu_st(TCGContext *s, TCGType type, TCGReg data,
+     } else {
+         tcg_out_qemu_st_direct(s, opc, data, -1, h);
+     }
++    tcg_tlb_keep(s, ldst);
+ }
+ 
+ static const TCGOutOpQemuLdSt outop_qemu_st = {
+diff --git a/tcg/arm/tcg-target.h b/tcg/arm/tcg-target.h
+index 0685f2d..b7fadca 100644
+--- a/tcg/arm/tcg-target.h
++++ b/tcg/arm/tcg-target.h
+@@ -72,4 +72,7 @@ typedef enum {
+ 
+ #define TCG_TARGET_NB_REGS 32
+ 
++/* R2 and R3 keep the last access's TLB entry: see tcg_tlb_reuse_pass. */
++#define TCG_TARGET_TLB_REUSE  (1u << TCG_REG_R2 | 1u << TCG_REG_R3)
++
+ #endif
+diff --git a/tcg/tcg-op.c b/tcg/tcg-op.c
+index c1e9b02..7db7c89 100644
+--- a/tcg/tcg-op.c
++++ b/tcg/tcg-op.c
+@@ -3234,7 +3234,7 @@ void tcg_gen_goto_tb(unsigned idx)
+ {
+     /* We tested CF_NO_GOTO_TB in translator_use_goto_tb. */
+     tcg_debug_assert(!(tcg_ctx->gen_tb->cflags & CF_NO_GOTO_TB));
+-    /* We only support two chained exits.  */
++    /* We only support three chained exits.  */
+     tcg_debug_assert(idx <= TB_EXIT_IDXMAX);
+ #ifdef CONFIG_DEBUG_TCG
+     /* Verify that we haven't seen this numbered exit before.  */
+diff --git a/tcg/tcg.c b/tcg/tcg.c
+index 6ba91d5..57cdf39 100644
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -23,6 +23,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "qemu/settings.h"
+ 
+ /* Define to jump the ELF file used to communicate with GDB.  */
+ #undef DEBUG_JIT
+@@ -106,6 +107,7 @@ struct TCGLabelQemuLdst {
+     TCGReg datahi_reg;      /* reg index for high word to be loaded or stored */
+     const tcg_insn_unit *raddr;   /* addr of the next IR of qemu_ld/st IR */
+     tcg_insn_unit *label_ptr[2]; /* label pointers to be updated */
++    uint8_t reuse;          /* the back end's: how the TLB entry was found */
+     QSIMPLEQ_ENTRY(TCGLabelQemuLdst) next;
+ };
+ 
+@@ -4686,6 +4688,11 @@ static void set_temp_val_reg(TCGContext *s, TCGTemp *ts, TCGReg reg)
+     s->reg_to_temp[reg] = ts;
+     ts->val_type = TEMP_VAL_REG;
+     ts->reg = reg;
++#ifdef TCG_TARGET_TLB_REUSE
++    if (TCG_TARGET_TLB_REUSE & (1u << reg)) {
++        s->tlb_kept = 0;
++    }
++#endif
+ }
+ 
+ /* Assign a non-register value type to @ts, and update reg_to_temp[]. */
+@@ -4796,9 +4803,9 @@ static void tcg_reg_free(TCGContext *s, TCGReg reg, TCGRegSet allocated_regs)
+  * The allocated register must be in @required_regs & ~@allocated_regs,
+  * but if we can put it in @preferred_regs we may save a move later.
+  */
+-static TCGReg tcg_reg_alloc(TCGContext *s, TCGRegSet required_regs,
+-                            TCGRegSet allocated_regs,
+-                            TCGRegSet preferred_regs, bool rev)
++static TCGReg tcg_reg_alloc_1(TCGContext *s, TCGRegSet required_regs,
++                              TCGRegSet allocated_regs,
++                              TCGRegSet preferred_regs, bool rev)
+ {
+     int i, j, f, n = ARRAY_SIZE(tcg_target_reg_alloc_order);
+     TCGRegSet reg_ct[2];
+@@ -4858,6 +4865,20 @@ static TCGReg tcg_reg_alloc(TCGContext *s, TCGRegSet required_regs,
+     g_assert_not_reached();
+ }
+ 
++static TCGReg tcg_reg_alloc(TCGContext *s, TCGRegSet required_regs,
++                            TCGRegSet allocated_regs,
++                            TCGRegSet preferred_regs, bool rev)
++{
++    TCGReg reg = tcg_reg_alloc_1(s, required_regs, allocated_regs,
++                                 preferred_regs, rev);
++#ifdef TCG_TARGET_TLB_REUSE
++    if (TCG_TARGET_TLB_REUSE & (1u << reg)) {
++        s->tlb_kept = 0;
++    }
++#endif
++    return reg;
++}
++
+ static TCGReg tcg_reg_alloc_pair(TCGContext *s, TCGRegSet required_regs,
+                                  TCGRegSet allocated_regs,
+                                  TCGRegSet preferred_regs, bool rev)
+@@ -6881,6 +6902,139 @@ static void tcg_out_st_helper_args(TCGContext *s, const TCGLabelQemuLdst *ldst,
+     tcg_out_helper_load_common_args(s, ldst, parm, info, next_arg);
+ }
+ 
++#ifdef TCG_TARGET_TLB_REUSE
++/*
++ * Most accesses are close to the one before: the next local variable, field
++ * or global.  The back end keeps the last access's TLB entry in two registers,
++ * so such an access need only check that the page is the same, or not even
++ * that.  Here we follow each address as an unknown value plus a constant, and
++ * mark the accesses worth trying.  A wrong guess costs time only, except that
++ * MEMOPIDX_SAME promises that both addresses are known, and in one page.
++ */
++#define REUSE_NEAR  1024
++
++static int tlb_reuse = -1;      /* QEMU$TLBReuse 0 turns it off */
++
++static void tcg_tlb_reuse_pass(TCGContext *s)
++{
++    static uint32_t root[TCG_MAX_TEMPS], off[TCG_MAX_TEMPS];
++    static uint32_t next_root;
++    uint32_t base;
++    uint32_t l_root = 0, l_off = 0;
++    unsigned l_idx = 0;
++    bool l_ok = false, l_write = false;
++    TCGOp *op;
++
++    /* Roots up to base are of earlier passes: "not seen yet".  0: constant. */
++    if (next_root > UINT32_MAX / 2) {
++        next_root = 0;
++        memset(root, 0, sizeof(root));
++    }
++    base = next_root++;
++
++#define ROOT_OF(i, r, o)                                                \
++    do {                                                                \
++        TCGTemp *t_ = &s->temps[i];                                     \
++        if (t_->kind == TEMP_CONST) {                                   \
++            r = 0;                                                      \
++            o = t_->val;                                                \
++        } else {                                                        \
++            if (root[i] <= base) {                                      \
++                root[i] = ++next_root;                                  \
++                off[i] = 0;                                             \
++            }                                                           \
++            r = root[i];                                                \
++            o = off[i];                                                 \
++        }                                                               \
++    } while (0)
++
++    QTAILQ_FOREACH(op, &s->ops, link) {
++        const TCGOpDef *def = &tcg_op_defs[op->opc];
++        int nb_oargs = def->nb_oargs;
++        uint32_t r, o;
++
++        switch (op->opc) {
++        case INDEX_op_mov:
++            ROOT_OF(temp_idx(arg_temp(op->args[1])), r, o);
++            goto set;
++        case INDEX_op_add:
++            if (arg_temp(op->args[2])->kind != TEMP_CONST) {
++                break;
++            }
++            ROOT_OF(temp_idx(arg_temp(op->args[1])), r, o);
++            o += arg_temp(op->args[2])->val;
++        set:
++            {
++                int d = temp_idx(arg_temp(op->args[0]));
++                if (r == 0) {
++                    root[d] = ++next_root;      /* a constant in a variable */
++                    off[d] = 0;
++                } else {
++                    root[d] = r;
++                    off[d] = o;
++                }
++            }
++            continue;
++
++        case INDEX_op_call:
++            nb_oargs = TCGOP_CALLO(op);
++            if (!(tcg_call_flags(op) & (TCG_CALL_NO_WRITE_GLOBALS |
++                                        TCG_CALL_NO_READ_GLOBALS))) {
++                memset(root, 0, s->nb_globals * sizeof(root[0]));
++            }
++            l_ok = false;
++            break;
++
++        case INDEX_op_set_label:
++            /* Values may have come another way. */
++            base = next_root++;
++            l_ok = false;
++            break;
++
++        case INDEX_op_qemu_ld:
++        case INDEX_op_qemu_st:
++            {
++                bool st = op->opc == INDEX_op_qemu_st;
++                MemOpIdx oi = op->args[2];
++                unsigned size = 1u << (get_memop(oi) & MO_SIZE);
++
++                ROOT_OF(temp_idx(arg_temp(op->args[1])), r, o);
++                if (l_ok && l_idx == get_mmuidx(oi) && l_root == r &&
++                    (l_write || !st)) {
++                    if (r == 0) {
++                        if (!((o ^ l_off) & TARGET_PAGE_MASK) &&
++                            !(o & (size - 1))) {
++                            op->args[2] = oi | MEMOPIDX_SAME;
++                        }
++                    } else if (o - l_off + REUSE_NEAR <= 2 * REUSE_NEAR) {
++                        op->args[2] = oi | MEMOPIDX_NEAR;
++                    }
++                }
++                /* A load that reuses a store's entry checks only for loads. */
++                l_ok = true;
++                l_write = st;
++                l_idx = get_mmuidx(oi);
++                l_root = r;
++                l_off = o;
++            }
++            break;
++        case INDEX_op_qemu_ld2:
++        case INDEX_op_qemu_st2:
++            l_ok = false;
++            break;
++        default:
++            break;
++        }
++        for (int i = 0; i < nb_oargs; i++) {
++            TCGTemp *t = arg_temp(op->args[i]);
++            root[temp_idx(t)] = ++next_root;
++            off[temp_idx(t)] = 0;
++        }
++    }
++#undef ROOT_OF
++}
++#endif
++
+ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+ {
+     int i, num_insns;
+@@ -6953,11 +7107,22 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+         }
+     }
+ 
++#ifdef TCG_TARGET_TLB_REUSE
++    if (tlb_reuse < 0) {
++        const char *v = qemu_setting("TLBReuse");
++        tlb_reuse = !v || atoi(v);
++    }
++    if (tlb_reuse) {
++        tcg_tlb_reuse_pass(s);
++    }
++    s->tlb_kept = 0;
++#endif
++
+     /* Initialize goto_tb jump offsets. */
+-    tb->jmp_reset_offset[0] = TB_JMP_OFFSET_INVALID;
+-    tb->jmp_reset_offset[1] = TB_JMP_OFFSET_INVALID;
+-    tb->jmp_insn_offset[0] = TB_JMP_OFFSET_INVALID;
+-    tb->jmp_insn_offset[1] = TB_JMP_OFFSET_INVALID;
++    for (i = 0; i <= TB_EXIT_IDXMAX; i++) {
++        tb->jmp_reset_offset[i] = TB_JMP_OFFSET_INVALID;
++        tb->jmp_insn_offset[i] = TB_JMP_OFFSET_INVALID;
++    }
+ 
+     tcg_reg_alloc_start(s);
+ 
+@@ -7028,8 +7193,10 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+         case INDEX_op_set_label:
+             tcg_reg_alloc_bb_end(s, s->reserved_regs);
+             tcg_out_label(s, arg_label(op->args[0]));
++            s->tlb_kept = 0;
+             break;
+         case INDEX_op_call:
++            s->tlb_kept = 0;
+             assert_carry_dead(s);
+             tcg_reg_alloc_call(s, op);
+             break;
+@@ -7058,6 +7225,10 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+             /* Note: in order to speed up the code, it would be much
+                faster to have specialized register allocator functions for
+                some common argument patterns */
++            if (!(tcg_op_defs[opc].flags & TCG_OPF_INT) &&
++                opc != INDEX_op_qemu_ld && opc != INDEX_op_qemu_st) {
++                s->tlb_kept = 0;
++            }
+             tcg_reg_alloc_op(s, op);
+             break;
+         }
+-- 
+2.43.0
+

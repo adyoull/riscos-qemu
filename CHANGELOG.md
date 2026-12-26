@@ -4,7 +4,15 @@ All the changes made to QEMU 10.2.0 and its libraries for RISC OS. The numbers i
 
 ## Since beta 1 (not released yet)
 
-Found by running beta 1 on RISC OS on Linux (RISC OS 5.31-50) in an emulator with no graphics processor. Not run on a Raspberry Pi yet.
+- **Faster** (40), by shorter code for the emulated processor. On a Raspberry Pi 4 a town in Age of Empires II draws about 10% more frames (36 to 41 a second at its best), and Age of Empires' battle about 2%.
+  - A memory access near the one before uses its address check again.
+  - Fewer blocks stop to ask whether an interrupt is waiting.
+  - A block of code goes on past a forward jump.
+  - Returns and other indirect jumps find their next block sooner, most of all in programs that change the floating-point mode.
+  - `QEMU$TLBReuse`, `QEMU$AskSeldom` and `QEMU$SideExits`, set to 0, turn the first three off.
+- **A new icon,** with a soft edge, and a sharp one for high resolution screens.
+
+Two faults found by running beta 1 on RISC OS on Linux (RISC OS 5.31-50), in an emulator with no graphics processor:
 
 - **Fixed: red and blue swapped in the PC's window** (39), when it's drawn with neither the graphics processor nor a video overlay and is exactly the PC's own size. riscos-mesa copies the picture without changing its colour order there; QEMU now gives it the screen's.
 - **Fixed: "That file doesn't start !QEMU" when a disc image was dropped on the Choices window** (39), if the image had no RISC OS type and so showed as Text. For beta 1, set the image's type to Data.
