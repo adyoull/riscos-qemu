@@ -27,12 +27,12 @@ ch('What QEMU does',
   ['Your own copy of Windows, or another system','None is supplied.'],
   ['!RISC3D (recommended)','It draws the picture, and 3D games, with your machine\'s graphics processor.'],
   ['MWC 1.18 or later (recommended)','It lets the computer use the other processor cores. Without it, everything shares one.'],
-  ['SharedSound, StreamManager and SharedSoundBuffer in !System','For sound. Without them the computer runs silently.'],
+  ['SharedSound, StreamManager and SharedSoundBuffer in !System','For sound. Without them the computer runs silently. Without MWC the sound breaks up.'],
   ['A web browser, such as NetSurf or Iris','Only for reading this guide from QEMU\'s menu.']]),
  box('tech','QEMU is a well-known open-source emulator that runs on most systems. This is version 10.2.0, the last to support 32-bit ARM computers like ours. It translates the PC\'s instructions into ARM ones as it goes and keeps the translations, so a loop is only translated once. A 32-bit machine can\'t run 64-bit systems in QEMU, so those are out.')),
 ch('Installing and starting',
  h('Installing'),
- steps('Unzip <code>QEMU-10.2.0-riscos1-beta1.zip</code> with SparkFS or another program that keeps RISC OS file types.','Drag <b>!QEMU</b> to wherever you keep your applications.','Install !SharedLibs and !MesaLibs with PackMan, if you haven\'t got them. Install !RISC3D and MWC too if you can: each has its own instructions.'),
+ steps('Unzip <code>QEMU-10.2.0-riscos1-beta2.zip</code> with SparkFS or another program that keeps RISC OS file types.','Drag <b>!QEMU</b> to wherever you keep your applications.','Install !SharedLibs and !MesaLibs with PackMan, if you haven\'t got them. Install !RISC3D and MWC too if you can: each has its own instructions.'),
  h('Starting'),
  p('Double-click <b>!QEMU</b>. Its icon goes on the icon bar and the <b>Choices</b> window opens. That\'s where you set up and start your computers.'),
  fig('choices','The Choices window','The Choices window, with a computer called AgeOfEmpires.'),
@@ -182,7 +182,7 @@ ch('The network',
  box('tech','The computer\'s address is 10.0.2.15, and 10.0.2.2 is your own machine. Addresses are given out by QEMU, and connections leave through RISC OS\'s own sockets, so nothing needs setting up. <code>ping</code> may not work beyond your machine.')),
 ch('Games and the 3dfx card',
  p('Most games of the time draw everything with the processor, and need nothing special. Age of Empires and Age of Empires II are like that.'),
- fig('age','Age of Empires in a window','Age of Empires: about 50 frames a second on a Raspberry Pi 4.'),
+ fig('age','Age of Empires in a window','Age of Empires: up to about 65 frames a second on a Raspberry Pi 4.'),
  fig('age2','Age of Empires II in a window','Age of Empires II, at 1024x768.'),
  p('Others can use a 3D card. Tick <b>3dfx Voodoo card</b> in Choices to add one. It works beside the ordinary graphics card, as the real ones did: Windows uses the ordinary card, and a game takes over the screen with the 3dfx when it starts.'),
  h('Setting it up'),
@@ -190,7 +190,7 @@ ch('Games and the 3dfx card',
  box('rem','Windows goes on naming the Cirrus Logic card as its display. That\'s right: the 3dfx card only does 3D.'),
  fig('populous','Populous drawn by the processor','Populous: The Beginning, drawn by the computer\'s processor.'),
  fig('populous-3dfx','Populous drawn by the 3dfx card','The same place drawn by the 3dfx card, with smoother textures.'),
- box('tip','The 3dfx version looks better, but it isn\'t always faster. Populous runs at about 20 frames a second drawn by the processor and 15 with the card, because working out the 3D shapes costs more than drawing them. Try both.')),
+ box('tip','The 3dfx version looks better, but it isn\'t always faster. Populous runs at about 27 frames a second drawn by the processor and 19 with the card, because working out the 3D shapes costs more than drawing them. Try both.')),
 ch('Several computers',
  p('You can have more than one computer on at a time, if you have the memory. Each is a program of its own, with its own window and icon.',
    'Two computers can\'t have the same hard disc at once. To have two alike, make a copy of the disc image and use <b>Copy</b> in Choices.'),
@@ -206,13 +206,13 @@ ch('Keeping your discs safe',
 ch('The clock',
  p('The computer\'s clock is set from yours when it starts. It keeps time by itself after that, but stops while the computer is paused.')),
 ch('How fast is it?',
- p('These were measured with beta 1 and Windows 95, with MWC 1.20 and RISC3D, once each.'),
+ p('These were measured with beta 2 and Windows 95, with MWC 1.24 and RISC3D.'),
  table(['','Raspberry Pi 4','ARMX6'],[
   ['Windows 95 ready to use','about 26 seconds','about a minute'],
-  ['Age of Empires, battle, 800x600','50-54 frames a second','6-9'],
-  ['Age of Empires II, town, 1024x768','35-39','about 5'],
-  ['Populous, village, 640x480','20','3'],
-  ['The same, with the 3dfx card','15','2']]),
+  ['Age of Empires, battle, 800x600','48-65 frames a second','5-9'],
+  ['Age of Empires II, town, 1024x768','39-47','about 5'],
+  ['Populous, village, 640x480','27','4-5'],
+  ['The same, with the 3dfx card','19','3']]),
  p('So a Pi 4 plays games of about 1997 to 1999 well. The ARMX6 runs Windows and ordinary programs, but is too slow for games like these.'),
  h('Making it faster'),
  ul('Use <b>MWC</b> and <b>RISC3D</b>. MWC doesn\'t make the computer itself much faster, but it keeps it from holding up your desktop, and the other way round.','Leave <b>Fast floating point</b> ticked.','Choose a smaller screen or fewer details in the game.','Turn off the game\'s music: working it out can take a quarter of the processor\'s time.'))])
@@ -250,7 +250,7 @@ appendix='''<h2 class="part" id="appA">Appendix: keys, mouse and menus</h2>
 '''+h('In a computer\'s window')+table(['Do this','And'],[['Select','Gives the computer the pointer'],['Menu','Takes the pointer back and opens the menu'],['<kbd>Shift</kbd>+<kbd>F11</kbd>','Full screen and back'],['Drop an ISO or floppy image on it','Puts it in the drive'],['Close','Hides the window; the computer keeps running']])+h('On the icon bar')+table(['Do this','And'],[['Select on the plain QEMU icon','Opens Choices'],['Select on a computer\'s icon','Shows its window'],['Menu on either','Opens its menu']])+h('Menus')+table(['Menu','Items'],[['QEMU\'s icon','Info, Help..., User guide, Start, Choices..., Quit'],['A computer\'s icon','Info, Help..., User guide, Choices..., Quit'],['A computer\'s window','Full screen, Size, Eject, Send Ctrl-Alt-Delete, Pause, Press power button, Reset..., Switch off...']])+h('In Choices')+table(['Key','Does'],[['<kbd>Return</kbd>','Start'],['<kbd>Escape</kbd>','Cancel']])+'''
 <p class="small">QEMU is by Fabrice Bellard and the QEMU team. The RISC OS port, the Choices window and the 3dfx card\'s OpenGL drawing are &copy; 2026 Andrew Youll; written with Claude as a coding assistant. Windows, Internet Explorer and Age of Empires are Microsoft\'s, Populous is Electronic Arts\', and 3dfx and Voodoo were 3dfx Interactive\'s. They\'re shown here running on QEMU, and none is supplied with it.</p>'''
 
-intro=p('QEMU lets your RISC OS computer be a PC as well. Windows 95 and the games and programs of its time run in a window on your desktop, beside everything else.','You don\'t need to know how PCs work inside. If you can drag a file and follow a set-up program, you can use it.')+h('About this guide')+p('The guide comes with QEMU: choose <b>User guide</b> from the menu on its icon bar icon, and it opens in your web browser. The file is <code>!QEMU.Guide.index/html</code>, if you\'d rather open it yourself.','You don\'t need to read it in order. If you already have a disc image with Windows on it, read %s and then go to %s.'%(C(3),C(5)),'The pictures are of QEMU on a Raspberry Pi 4 and an ARMX6.')+h('This is a beta')+p('Beta 1 is the first public version. It has only been used in earnest with Windows 95, on those two machines. Where something hasn\'t been tried, this guide says so.')+h('What we assume you know')+p('The three mouse buttons (<b>Select</b> on the left, <b>Menu</b> in the middle, <b>Adjust</b> on the right), how to drag files, and that you have your own copy of the system you want to run.')+h('The boxes in this guide')+box('tip','A quicker or easier way to do something.')+box('rem','Worth keeping in mind.')+box('warn','Get this wrong and you could lose work.')+box('tech','How it works underneath. You can skip these.')+box('try','A short exercise to do as you read.')
+intro=p('QEMU lets your RISC OS computer be a PC as well. Windows 95 and the games and programs of its time run in a window on your desktop, beside everything else.','You don\'t need to know how PCs work inside. If you can drag a file and follow a set-up program, you can use it.')+h('About this guide')+p('The guide comes with QEMU: choose <b>User guide</b> from the menu on its icon bar icon, and it opens in your web browser. The file is <code>!QEMU.Guide.index/html</code>, if you\'d rather open it yourself.','You don\'t need to read it in order. If you already have a disc image with Windows on it, read %s and then go to %s.'%(C(3),C(5)),'The pictures are of QEMU on a Raspberry Pi 4 and an ARMX6.')+h('This is a beta')+p('This is the second public version, beta 2. It has only been used in earnest with Windows 95, on those two machines. Where something hasn\'t been tried, this guide says so.')+h('What we assume you know')+p('The three mouse buttons (<b>Select</b> on the left, <b>Menu</b> in the middle, <b>Adjust</b> on the right), how to drag files, and that you have your own copy of the system you want to run.')+h('The boxes in this guide')+box('tip','A quicker or easier way to do something.')+box('rem','Worth keeping in mind.')+box('warn','Get this wrong and you could lose work.')+box('tech','How it works underneath. You can skip these.')+box('try','A short exercise to do as you read.')
 
 toc='<nav class="toc">\n<h3>Contents</h3>\n<ul>\n<li><a href="#intro">Introduction</a></li>\n'+'\n'.join('<li><a href="#%s">%s</a>\n<ul>%s</ul></li>'%(i,t,''.join('<li><a href="#ch%d">%d. %s</a></li>'%(k,k,ct) for k,ct,_ in cs)) for i,t,s,cs in parts)+'\n<li><a href="#appA">Appendix: keys, mouse and menus</a></li>\n</ul>\n</nav>'
 body='\n\n'.join('<h2 class="part" id="%s">%s<small>%s</small></h2>\n\n'%(i,t,s)+'\n\n'.join('<h3 class="chapter" id="ch%d"><span>%d</span> %s</h3>\n\n%s'%(k,k,ct,b) for k,ct,b in cs) for i,t,s,cs in parts)
@@ -268,7 +268,7 @@ html='''<!DOCTYPE html>
 <h1>QEMU User Guide</h1>
 <p>A PC in a window on RISC OS</p>
 <p>Start here if you've never used an emulator. If you have, the Technical Stuff boxes and Chapter 17 are for you.</p>
-<span class="badge">QEMU 10.2.0 beta 1</span>
+<span class="badge">QEMU 10.2.0 beta 2</span>
 </div>
 </header>
 <main>

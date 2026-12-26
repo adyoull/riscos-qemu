@@ -2,7 +2,18 @@
 
 All the changes made to QEMU 10.2.0 and its libraries for RISC OS. The numbers in brackets are the files in `patches/`: (21) is `0021-...patch`.
 
-## Since beta 1 (not released yet)
+## 10.2.0-riscos1-beta2 (26 December 2026)
+
+Faster, two faults fixed, and a new icon. Your PCs, their settings and their discs carry on as they are: replace `!QEMU` with the new one. If you find `!Sprites22` in it, delete that.
+
+| Frames a second | Raspberry Pi 4, beta 1 | Beta 2 | ARMX6, beta 1 | Beta 2 |
+|---|---|---|---|---|
+| Age of Empires, battle | 50-54 | 48-65 | 6-9 | 5-9 |
+| Age of Empires II, town | 35-39 | 39-47 | 5 | 5 |
+| Populous, village | 20 | 27 | 3 | 4-5 |
+| Populous on the 3dfx card | 15 | 19 | 2 | 3 |
+
+The ARMX6's two Ages are about the same as before: something other than the emulated processor holds them back there. Not yet looked into.
 
 - **Faster** (40), by shorter code for the emulated processor. On a Raspberry Pi 4 a town in Age of Empires II draws about 10% more frames (36 to 41 a second at its best), and Age of Empires' battle about 2%.
   - A memory access near the one before uses its address check again.
@@ -139,7 +150,7 @@ The first public version. "Changed" and "fixed" below mean compared with QEMU 10
 - Direct3D has only been tried with Populous: The Beginning, which is faster without the 3dfx card.
 - Windows once stopped at "Please wait while your computer shuts down". The cause isn't known.
 - 64-bit PCs can't run: QEMU doesn't allow them on a 32-bit computer.
-- Sound is output only.
+- Sound is output only, and breaks up on one core (without MWC).
 
 ## Test versions (23 and 24 December 2026, not published)
 

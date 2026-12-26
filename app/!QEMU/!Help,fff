@@ -1,4 +1,4 @@
-QEMU 10.2.0 for RISC OS: beta 1 (25 December 2026)
+QEMU 10.2.0 for RISC OS: beta 2 (26 December 2026)
 ==================================================
 Runs emulated PCs, from a 486 to a Pentium III, in desktop windows. You need
 your own copy of whatever system the PC is to run: none is supplied.
@@ -75,18 +75,19 @@ Windows 95 and 98
                a PC that has no start-up floppy.
   Only Windows 95 has been run. Windows 98 hasn't been tried.
 
-Speed, with MWC 1.20 and RISC3D, one run each. Games in frames a second.
+Speed, with MWC 1.24 and RISC3D. Games in frames a second.
                                               Raspberry Pi 4   ARMX6
   Windows 95 ready                            26 seconds       about a minute
-  Age of Empires, battle, 800x600             50-54            6-9
-  Age of Empires II, town, 1024x768           35-39            5
-  Populous: The Beginning, village            20               3
-  The same, Direct3D on the 3dfx card         15               2
+  Age of Empires, battle, 800x600             48-65            5-9
+  Age of Empires II, town, 1024x768           39-47            5
+  Populous: The Beginning, village            27               4-5
+  The same, Direct3D on the 3dfx card         19               3
 
 Known problems
   - The ARMX6 is too slow for these games.
   - 3D games can be slower on the 3dfx card than drawn by the PC's processor.
   - Windows has once stopped at "Please wait while your computer shuts down".
+  - On one core (no MWC, or QEMU$MWC 0) sound breaks up.
   - Direct3D and Glide have only been tried with Populous.
   - 64-bit systems can't run. A 32-bit Linux (Debian 12's installer) starts,
     but takes three minutes.
@@ -101,9 +102,11 @@ For experts
   form: /SDFS::Name.$/PC/disc.qcow2.
   System variables: QEMU$Scale 100/150/200 (percent; 0 to fit), QEMU$MWC 0
   (one core), QEMU$X87 0 (the PC's floating point without the ARM's),
-  QEMU$NEON 0, QEMU$LoopTime (billionths of a second for each turn of a "loop
-  $": 20 if not set, 0 for no delay), QEMU$DiscDelay (how long small disc
-  writes may wait in memory, in thousandths of a second: 1000 if not set).
+  QEMU$NEON 0, QEMU$KeepLookups 0 (forget every address when Windows reloads
+  its page table, as beta 1 did), QEMU$LoopTime (billionths of a second for
+  each turn of a "loop $": 20 if not set, 0 for no delay), QEMU$DiscDelay (how
+  long small disc writes may wait in memory, in thousandths of a second: 1000
+  if not set).
 
 Licences
   QEMU is by Fabrice Bellard and the QEMU team, GPL version 2 (COPYING). What

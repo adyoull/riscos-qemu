@@ -4,7 +4,7 @@
 
 ![Windows 95 in a window](docs/guide/images/windows95.png)
 
-**Status: 10.2.0-riscos1 beta 1, the first version.** Tried on a Raspberry Pi 4 and an ARMX6, mostly with Windows 95.
+**Status: 10.2.0-riscos1 beta 2.** Tried on a Raspberry Pi 4 and an ARMX6, mostly with Windows 95.
 
 ## What it does
 
@@ -18,21 +18,21 @@ No operating system is supplied: you need your own.
 
 ## Speed
 
-Windows 95, MWC 1.20 and RISC3D, one run each. Games are in frames a second.
+Beta 2 with Windows 95, MWC 1.24 and RISC3D. Games are in frames a second, with beta 1's figure in brackets where it has changed.
 
 | | Raspberry Pi 4 | ARMX6 |
 |---|---|---|
 | Windows 95 ready to use | 26 seconds | about a minute |
-| Age of Empires, battle, 800x600 | 50-54 | 6-9 |
-| Age of Empires II, town, 1024x768 | 35-39 | 5 |
-| Populous: The Beginning, 640x480 | 20 | 3 |
-| Populous, Direct3D on the 3dfx card | 15 | 2 |
+| Age of Empires, battle, 800x600 | 48-65 (50-54) | 5-9 |
+| Age of Empires II, town, 1024x768 | 39-47 (35-39) | 5 |
+| Populous: The Beginning, 640x480 | 27 (20) | 4-5 (3) |
+| Populous, Direct3D on the 3dfx card | 19 (15) | 3 (2) |
 
 ## Requirements
 
 - RISC OS 5.
 - `!SharedLibs` and `!MesaLibs` 20.3.5-36 or later, from PackMan.
-- Recommended: RISC3D, and MWC 1.18 or later.
+- Recommended: RISC3D, and MWC: 1.18 or later works, and the newest is best.
 - For sound: StreamManager and SharedSoundBuffer, John Duffell's freeware, in ssb.zip on the [!RDPClient page](https://orac.co.uk/software/rdpclient/rdpclient.html).
 
 ## Changes
@@ -51,7 +51,7 @@ It installs from its own CD: see Chapter 5 of the user guide. Most Windows 95 CD
 
 | | |
 |---|---|
-| `patches/` | the port: 43 patches on QEMU v10.2.0 |
+| `patches/` | the port: 44 patches on QEMU v10.2.0 |
 | `app/!QEMU` | the application, without its two programs and the guide |
 | `docs/guide/` | the user guide; `art/guide.py` makes it |
 | `seabios/` | one correction to SeaBIOS 1.17.0 (the clock was wrong after 21:51), and the configuration |

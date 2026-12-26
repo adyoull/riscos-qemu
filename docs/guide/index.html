@@ -52,7 +52,7 @@ a { color:#1f5fa8; }
 <h1>QEMU User Guide</h1>
 <p>A PC in a window on RISC OS</p>
 <p>Start here if you've never used an emulator. If you have, the Technical Stuff boxes and Chapter 17 are for you.</p>
-<span class="badge">QEMU 10.2.0 beta 1</span>
+<span class="badge">QEMU 10.2.0 beta 2</span>
 </div>
 </header>
 <main>
@@ -80,7 +80,7 @@ a { color:#1f5fa8; }
 <p>QEMU lets your RISC OS computer be a PC as well. Windows 95 and the games and programs of its time run in a window on your desktop, beside everything else.</p>
 <p>You don't need to know how PCs work inside. If you can drag a file and follow a set-up program, you can use it.</p><h4>About this guide</h4><p>The guide comes with QEMU: choose <b>User guide</b> from the menu on its icon bar icon, and it opens in your web browser. The file is <code>!QEMU.Guide.index/html</code>, if you'd rather open it yourself.</p>
 <p>You don't need to read it in order. If you already have a disc image with Windows on it, read <a href="#ch3">Chapter 3</a> and then go to <a href="#ch5">Chapter 5</a>.</p>
-<p>The pictures are of QEMU on a Raspberry Pi 4 and an ARMX6.</p><h4>This is a beta</h4><p>Beta 1 is the first public version. It has only been used in earnest with Windows 95, on those two machines. Where something hasn't been tried, this guide says so.</p><h4>What we assume you know</h4><p>The three mouse buttons (<b>Select</b> on the left, <b>Menu</b> in the middle, <b>Adjust</b> on the right), how to drag files, and that you have your own copy of the system you want to run.</p><h4>The boxes in this guide</h4><div class="box tip"><b class="label">TIP</b>A quicker or easier way to do something.</div><div class="box rem"><b class="label">REMEMBER</b>Worth keeping in mind.</div><div class="box warn"><b class="label">WARNING</b>Get this wrong and you could lose work.</div><div class="box tech"><b class="label">TECHNICAL STUFF</b>How it works underneath. You can skip these.</div><div class="box try"><b class="label">TRY IT</b>A short exercise to do as you read.</div>
+<p>The pictures are of QEMU on a Raspberry Pi 4 and an ARMX6.</p><h4>This is a beta</h4><p>This is the second public version, beta 2. It has only been used in earnest with Windows 95, on those two machines. Where something hasn't been tried, this guide says so.</p><h4>What we assume you know</h4><p>The three mouse buttons (<b>Select</b> on the left, <b>Menu</b> in the middle, <b>Adjust</b> on the right), how to drag files, and that you have your own copy of the system you want to run.</p><h4>The boxes in this guide</h4><div class="box tip"><b class="label">TIP</b>A quicker or easier way to do something.</div><div class="box rem"><b class="label">REMEMBER</b>Worth keeping in mind.</div><div class="box warn"><b class="label">WARNING</b>Get this wrong and you could lose work.</div><div class="box tech"><b class="label">TECHNICAL STUFF</b>How it works underneath. You can skip these.</div><div class="box try"><b class="label">TRY IT</b>A short exercise to do as you read.</div>
 
 <h2 class="part" id="part1">Part I: Getting Started<small>What QEMU does, installing it, and its Choices window</small></h2>
 
@@ -109,7 +109,7 @@ a { color:#1f5fa8; }
 <tr><td>Your own copy of Windows, or another system</td><td>None is supplied.</td></tr>
 <tr><td>!RISC3D (recommended)</td><td>It draws the picture, and 3D games, with your machine's graphics processor.</td></tr>
 <tr><td>MWC 1.18 or later (recommended)</td><td>It lets the computer use the other processor cores. Without it, everything shares one.</td></tr>
-<tr><td>SharedSound, StreamManager and SharedSoundBuffer in !System</td><td>For sound. Without them the computer runs silently.</td></tr>
+<tr><td>SharedSound, StreamManager and SharedSoundBuffer in !System</td><td>For sound. Without them the computer runs silently. Without MWC the sound breaks up.</td></tr>
 <tr><td>A web browser, such as NetSurf or Iris</td><td>Only for reading this guide from QEMU's menu.</td></tr>
 </table>
 
@@ -120,7 +120,7 @@ a { color:#1f5fa8; }
 <h4>Installing</h4>
 
 <ol class="steps">
-<li>Unzip <code>QEMU-10.2.0-riscos1-beta1.zip</code> with SparkFS or another program that keeps RISC OS file types.</li>
+<li>Unzip <code>QEMU-10.2.0-riscos1-beta2.zip</code> with SparkFS or another program that keeps RISC OS file types.</li>
 <li>Drag <b>!QEMU</b> to wherever you keep your applications.</li>
 <li>Install !SharedLibs and !MesaLibs with PackMan, if you haven't got them. Install !RISC3D and MWC too if you can: each has its own instructions.</li>
 </ol>
@@ -431,7 +431,7 @@ a { color:#1f5fa8; }
 
 <p>Most games of the time draw everything with the processor, and need nothing special. Age of Empires and Age of Empires II are like that.</p>
 
-<figure><img src="images/age.png" alt="Age of Empires in a window"><figcaption>Age of Empires: about 50 frames a second on a Raspberry Pi 4.</figcaption></figure>
+<figure><img src="images/age.png" alt="Age of Empires in a window"><figcaption>Age of Empires: up to about 65 frames a second on a Raspberry Pi 4.</figcaption></figure>
 
 <figure><img src="images/age2.png" alt="Age of Empires II in a window"><figcaption>Age of Empires II, at 1024x768.</figcaption></figure>
 
@@ -452,7 +452,7 @@ a { color:#1f5fa8; }
 
 <figure><img src="images/populous-3dfx.png" alt="Populous drawn by the 3dfx card"><figcaption>The same place drawn by the 3dfx card, with smoother textures.</figcaption></figure>
 
-<div class="box tip"><b class="label">TIP</b>The 3dfx version looks better, but it isn't always faster. Populous runs at about 20 frames a second drawn by the processor and 15 with the card, because working out the 3D shapes costs more than drawing them. Try both.</div>
+<div class="box tip"><b class="label">TIP</b>The 3dfx version looks better, but it isn't always faster. Populous runs at about 27 frames a second drawn by the processor and 19 with the card, because working out the 3D shapes costs more than drawing them. Try both.</div>
 
 <h3 class="chapter" id="ch12"><span>12</span> Several computers</h3>
 
@@ -486,15 +486,15 @@ a { color:#1f5fa8; }
 
 <h3 class="chapter" id="ch15"><span>15</span> How fast is it?</h3>
 
-<p>These were measured with beta 1 and Windows 95, with MWC 1.20 and RISC3D, once each.</p>
+<p>These were measured with beta 2 and Windows 95, with MWC 1.24 and RISC3D.</p>
 
 <table>
 <tr><th></th><th>Raspberry Pi 4</th><th>ARMX6</th></tr>
 <tr><td>Windows 95 ready to use</td><td>about 26 seconds</td><td>about a minute</td></tr>
-<tr><td>Age of Empires, battle, 800x600</td><td>50-54 frames a second</td><td>6-9</td></tr>
-<tr><td>Age of Empires II, town, 1024x768</td><td>35-39</td><td>about 5</td></tr>
-<tr><td>Populous, village, 640x480</td><td>20</td><td>3</td></tr>
-<tr><td>The same, with the 3dfx card</td><td>15</td><td>2</td></tr>
+<tr><td>Age of Empires, battle, 800x600</td><td>48-65 frames a second</td><td>5-9</td></tr>
+<tr><td>Age of Empires II, town, 1024x768</td><td>39-47</td><td>about 5</td></tr>
+<tr><td>Populous, village, 640x480</td><td>27</td><td>4-5</td></tr>
+<tr><td>The same, with the 3dfx card</td><td>19</td><td>3</td></tr>
 </table>
 
 <p>So a Pi 4 plays games of about 1997 to 1999 well. The ARMX6 runs Windows and ordinary programs, but is too slow for games like these.</p>
