@@ -4,7 +4,9 @@ All the changes made to QEMU 10.2.0 and its libraries for RISC OS. The numbers i
 
 ## 10.2.0-riscos1-beta2 (26 December 2026)
 
-Faster, two faults fixed, and a new icon. Your PCs, their settings and their discs carry on as they are: replace `!QEMU` with the new one. If you find `!Sprites22` in it, delete that.
+Faster, two faults fixed, and a new icon. Your PCs, their settings and their discs carry on as they are: replace `!QEMU` with the new one. If you copy it over the old one, delete `!Sprites22` from it.
+
+### Faster
 
 | Frames a second | Raspberry Pi 4, beta 1 | Beta 2 | ARMX6, beta 1 | Beta 2 |
 |---|---|---|---|---|
@@ -13,29 +15,60 @@ Faster, two faults fixed, and a new icon. Your PCs, their settings and their dis
 | Populous, village | 20 | 27 | 3 | 4-5 |
 | Populous on the 3dfx card | 15 | 19 | 2 | 3 |
 
-The ARMX6's two Ages are about the same as before: something other than the emulated processor holds them back there. Not yet looked into.
+Beta 1 was measured with MWC 1.20, beta 2 with 1.24. The two Age of Empires games are about the same on the ARMX6: something other than the emulated processor holds them back there. In the list below, each figure compares with the change before it.
 
-- **Faster** (40), by shorter code for the emulated processor. On a Raspberry Pi 4 a town in Age of Empires II draws about 10% more frames (36 to 41 a second at its best), and Age of Empires' battle about 2%.
+- **Shorter code for memory accesses and jumps** (40). On a Raspberry Pi 4, Age of Empires II's town draws about 10% more frames, and Age of Empires' battle about 2%.
   - A memory access near the one before uses its address check again.
   - Fewer blocks stop to ask whether an interrupt is waiting.
   - A block of code goes on past a forward jump.
   - Returns and other indirect jumps find their next block sooner, most of all in programs that change the floating-point mode.
-  - `QEMU$TLBReuse`, `QEMU$AskSeldom` and `QEMU$SideExits`, set to 0, turn the first three off.
-- **The 3dfx card is about 10% faster** (41): Populous's Direct3D version draws 17 frames a second on a Raspberry Pi 4, from 15.4.
-  - With four cores or more, the card's registers are written to a queue and another core works out the triangles. `QEMU$VoodooQueue 0` turns it off.
+- **The 3dfx card's work is shared with another core** (41). Populous's Direct3D version draws about 10% more frames on a Raspberry Pi 4.
+  - With four cores or more, writes to the card's registers go in a queue, and another core works out the triangles.
   - A game that reads the picture under its pointer waits less for the graphics processor.
-- **Floating point takes less code** (42): a multiply from memory went from 28 ARM instructions to 20, a load from 26 to 14. Populous's Direct3D version, whose music is decoded in floating point, now draws 18 frames a second on a Raspberry Pi 4 (17 before this change) and about 3 on the ARMX6 (2.4 before).
-- **Windows' page table reloads cost much less** (43). Windows 95 reloads its page table about 40 times a second, nearly always the one it has; QEMU then forgot every address and block it had looked up. Now it keeps those that are still right.
-  - Age of Empires II's town draws about 12 to 25% more frames on a Raspberry Pi 4, and Populous's Direct3D version about 5% more (19 a second).
-  - On the ARMX6 Populous draws 3.4 a second, from 3; the town is unchanged at 5.
-  - `QEMU$KeepLookups 0` turns it off.
-- **Built with UnixLib 5.0.3.19,** which QEMU asks how many other cores there are.
-- **A new icon,** with a soft edge, and a sharp one for high resolution screens.
+- **Floating point takes less code** (42): a multiply from memory went from 28 ARM instructions to 20, a load from 26 to 14. Populous's Direct3D version, whose music is decoded in floating point, draws about 8% more frames on a Raspberry Pi 4, and about 20% more on the ARMX6.
+- **Windows' page table reloads cost much less** (43). Windows 95 reloads its page table about 40 times a second, nearly always the one it has. QEMU forgot every address and block it had looked up each time; now it keeps those that are still right. The tables they are in are larger too.
+  - Age of Empires II's town draws about 12 to 25% more frames on a Raspberry Pi 4, and Populous's Direct3D version about 5%.
+  - On the ARMX6, Populous's Direct3D version draws about 15% more, and the town is unchanged.
 
-Two faults found by running beta 1 on RISC OS on Linux (RISC OS 5.31-50), in an emulator with no graphics processor:
+### Fixed
 
-- **Fixed: red and blue swapped in the PC's window** (39), when it's drawn with neither the graphics processor nor a video overlay and is exactly the PC's own size. riscos-mesa copies the picture without changing its colour order there; QEMU now gives it the screen's.
-- **Fixed: "That file doesn't start !QEMU" when a disc image was dropped on the Choices window** (39), if the image had no RISC OS type and so showed as Text. For beta 1, set the image's type to Data.
+The first two were found by running beta 1 on RISC OS on Linux (RISC OS 5.31-50), in an emulator with no graphics processor.
+
+- **Red and blue were swapped in the PC's window** (39), when it was drawn with neither the graphics processor nor a video overlay and was exactly the PC's own size. riscos-mesa copies the picture without changing its colour order there; QEMU now gives it the screen's.
+- **"That file doesn't start !QEMU" when a disc image was dropped on the Choices window** (39), if the image had no RISC OS type and so showed as Text. Text and Obey files of 160 KB or more are now taken as discs.
+- **The large icon** was in `!Sprites22`, which ordinary screens use. It's now in `!Sprites11`, for high resolution ones.
+
+### Changed
+
+- **A new icon,** with a soft edge.
+- **Built with UnixLib 5.0.3.19** (42). QEMU asks it how many other cores there are. That version and the one before it also fix rare faults that could stop the desktop, or leave a program waiting for ever for a thread on another core. None is known to have happened with QEMU.
+- **About 2.5 MB more memory** is used while a PC runs Windows, for the larger tables (43).
+- **The user guide, `!Help` and README** have beta 2's figures (44: the version in "About this program").
+
+### New settings
+
+System variables, for finding out what a change does. Set to 0, each turns one thing off.
+
+| Variable | What it turns off |
+|---|---|
+| `QEMU$TLBReuse` | using an address check again (40) |
+| `QEMU$AskSeldom` | asking about interrupts less often (40) |
+| `QEMU$SideExits` | going on past a forward jump (40) |
+| `QEMU$VoodooQueue` | the 3dfx card's queue (41); 1 turns it on with fewer than four cores |
+| `QEMU$KeepLookups` | keeping addresses and blocks (43); 2 checks everything that is kept, slowly |
+
+### For testing
+
+- `tests/paging`: a program that keeps rearranging its page tables, and checks reads, writes and calls after each change.
+- `tests/x87f`: random programs of memory accesses and jumps against QEMU's own answers (`genb.py`, `runb.sh`), and floating point that faults half way (`genf.py`, `runf.sh`).
+- `tests/voodoo-tests/qt3.py`: random 3D scenes over several pictures, with the queue on and off.
+- `tests/profile`: where the time goes by the clock and by the frame (`fix.py`), unread stores and mispredicted jumps (`fx.c`), a cache model (`cs.c`), and the ARMX6's own counters (`pmu`).
+
+### Known problems
+
+Beta 1's list below still stands, with one addition:
+
+- **On one core (without MWC) the sound breaks up.** Beta 1 did this too, but its notes didn't say so.
 
 ## 10.2.0-riscos1-beta1 (25 December 2026)
 
@@ -150,7 +183,7 @@ The first public version. "Changed" and "fixed" below mean compared with QEMU 10
 - Direct3D has only been tried with Populous: The Beginning, which is faster without the 3dfx card.
 - Windows once stopped at "Please wait while your computer shuts down". The cause isn't known.
 - 64-bit PCs can't run: QEMU doesn't allow them on a 32-bit computer.
-- Sound is output only, and breaks up on one core (without MWC).
+- Sound is output only. On one core (without MWC) it breaks up; found after beta 1 came out.
 
 ## Test versions (23 and 24 December 2026, not published)
 
@@ -167,3 +200,5 @@ The first public version. "Changed" and "fixed" below mean compared with QEMU 10
 | Test 9 | The 3dfx card |
 | Test 10 | The card works with 3dfx's driver and Direct3D; no crash on quitting |
 | Test 11 | Choices window, discs dropped on a running PC, the clock after 21:51, NEON |
+
+Between beta 1 and beta 2 there were four more on 26 December, tests 2 to 5, each adding one of patches 40 to 43.
