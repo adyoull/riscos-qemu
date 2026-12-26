@@ -40,7 +40,7 @@ The first two were found by running beta 1 on RISC OS on Linux (RISC OS 5.31-50)
 
 ### Changed
 
-- **A new icon,** with a soft edge.
+- **A new icon:** a monitor with a glowing chip, with soft edges. It's a little wider than the old one, and the icon bar gives an icon the room its sprite needs (45).
 - **Built with UnixLib 5.0.3.19** (42). QEMU asks it how many other cores there are. That version and the one before it also fix rare faults that could stop the desktop, or leave a program waiting for ever for a thread on another core. None is known to have happened with QEMU.
 - **About 2.5 MB more memory** is used while a PC runs Windows, for the larger tables (43).
 - **The user guide, `!Help` and README** have beta 2's figures (44: the version in "About this program").

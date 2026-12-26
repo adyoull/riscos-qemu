@@ -1,0 +1,73 @@
+From ed88dbabf0147fc3f81cc571f6098c771d518050 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 18:37:55 +0000
+Subject: [PATCH] RISC OS: the icon bar's icons are as big as their sprite
+
+---
+ ui/riscos-front/about.h | 14 ++++++++++++++
+ ui/riscos-front/front.c |  1 +
+ ui/riscos.c             |  5 +++--
+ 3 files changed, 18 insertions(+), 2 deletions(-)
+
+diff --git a/ui/riscos-front/about.h b/ui/riscos-front/about.h
+index 45c0200..275278a 100644
+--- a/ui/riscos-front/about.h
++++ b/ui/riscos-front/about.h
+@@ -20,6 +20,20 @@
+ #define MENU_TICK   0x1
+ #define MENU_DOTTED 0x2                 /* a line under this item */
+ 
++/* How big the Wimp's sprite of this name is, in OS units */
++static inline void sprite_size(const char *name, int *width, int *height)
++{
++    int w, h, mode, xeig = 1, yeig = 1;
++
++    if (!_swix(Wimp_SpriteOp, _IN(0) | _IN(2) | _OUTR(3, 4) | _OUT(6),
++               40, name, &w, &h, &mode)) {
++        _swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), mode, 4, &xeig);
++        _swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), mode, 5, &yeig);
++        *width = w << xeig;
++        *height = h << yeig;
++    }
++}
++
+ /* The Shift symbol, in the machine's alphabet */
+ static inline const char *shift_symbol(void)
+ {
+diff --git a/ui/riscos-front/front.c b/ui/riscos-front/front.c
+index 6cf8ea8..b7d0c4d 100644
+--- a/ui/riscos-front/front.c
++++ b/ui/riscos-front/front.c
+@@ -1341,6 +1341,7 @@ int main(int argc, char **argv)
+         report("The Choices window couldn't be made.");
+         return 1;
+     }
++    sprite_size("!qemu", &ib[3], &ib[4]);
+     memcpy(&ib[6], "!qemu\0\0\0\0\0\0", 12);
+     _swix(Wimp_CreateIcon, _INR(0, 1), 0, ib);
+     make_dirs();
+diff --git a/ui/riscos.c b/ui/riscos.c
+index 02b10f0..e060c89 100644
+--- a/ui/riscos.c
++++ b/ui/riscos.c
+@@ -1662,14 +1662,15 @@ static void riscos_init(DisplayState *ds, DisplayOptions *opts)
+     win_desk = create_window(false);
+     win_full = create_window(true);
+     win_info = about_window();
++    sprite_size("!qemu", &ib[3], &ib[4]);
+     memcpy(&ib[6], "!qemu\0\0\0\0\0\0", 12);
+     if (qemu_name) {            /* under the icon, as a disc's name is */
+         static char under[14];
+ 
+         pstrcpy(under, sizeof(under), qemu_name);
+         ib[2] = -16;
+-        ib[3] = MAX(68, 16 * (int)strlen(under));
+-        ib[4] = 84;
++        ib[3] = MAX(ib[3], 16 * (int)strlen(under));
++        ib[4] += 16;
+         ib[5] = 0x1700310B;
+         ib[6] = (int)under;
+         ib[7] = (int)"S!qemu";
+-- 
+2.43.0
+
