@@ -10,6 +10,9 @@ All the changes made to QEMU 10.2.0 and its libraries for RISC OS. The numbers i
   - A block of code goes on past a forward jump.
   - Returns and other indirect jumps find their next block sooner, most of all in programs that change the floating-point mode.
   - `QEMU$TLBReuse`, `QEMU$AskSeldom` and `QEMU$SideExits`, set to 0, turn the first three off.
+- **The 3dfx card is about 10% faster** (41): Populous's Direct3D version draws 17 frames a second on a Raspberry Pi 4, from 15.4.
+  - With four cores or more, the card's registers are written to a queue and another core works out the triangles. `QEMU$VoodooQueue 0` turns it off.
+  - A game that reads the picture under its pointer waits less for the graphics processor.
 - **A new icon,** with a soft edge, and a sharp one for high resolution screens.
 
 Two faults found by running beta 1 on RISC OS on Linux (RISC OS 5.31-50), in an emulator with no graphics processor:

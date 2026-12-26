@@ -1,0 +1,833 @@
+From 828e92e0b3dcd1e0e620181b0c00f96f0b1fd01e Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:04:19 +0000
+Subject: [PATCH] voodoo: another core works out the triangles
+
+The emulated CPU spent about an eighth of its time in Populous's Direct3D
+version on the card's register writes: 26 a triangle, 51,000 a picture, each
+through the slow path. Now generated code puts nearly all of them straight in
+a queue (exec/io-queue.h), and a thread of the queue's own does what the CPU's
+thread did with them. Everything else that touches the card's state waits for
+the queue to be empty; the status register is answered without waiting.
+Only with four cores or more. QEMU$VoodooQueue 0 turns it off, 1 on.
+
+And when the PC reads part of a picture back, as games do under the pointer,
+it had to wait for the GPU to draw all of it. If it read some of the last
+picture, the GPU is now started twice on the way, and the rows it read then
+are fetched together.
+
+Populous, the village, Pi 4: 15.4 pictures a second before, 17.0 now.
+---
+ accel/tcg/cputlb.c            |   4 +
+ accel/tcg/io-queue.c          | 198 ++++++++++++++++++++++++++++++++++
+ accel/tcg/meson.build         |   1 +
+ hw/display/voodoo/voodoo-gl.c |  53 ++++++++-
+ hw/display/voodoo/voodoo.c    | 115 +++++++++++++++++++-
+ include/exec/io-queue.h       |  48 +++++++++
+ include/exec/tlb-flags.h      |   5 +-
+ include/qemu/settings.h       |   4 +-
+ include/system/memory.h       |   2 +
+ system/main.c                 |  14 +++
+ tcg/arm/tcg-target.c.inc      |  50 +++++++++
+ tcg/tcg.c                     |   2 +
+ util/settings.c               |   1 +
+ 13 files changed, 486 insertions(+), 11 deletions(-)
+ create mode 100644 accel/tcg/io-queue.c
+ create mode 100644 include/exec/io-queue.h
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 1a316f2..d2add47 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -1163,6 +1163,10 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
+ 
+     /* Now calculate the new entry */
+     tn.addend = addend - addr_page;
++    if (full->direct && full->direct->queued && !(prot & PAGE_WRITE_INV)) {
++        tn.addend = full->direct_offset;
++        write_flags |= TLB_QUEUED;
++    }
+ 
+     tlb_set_compare(full, &tn, addr_page, read_flags,
+                     MMU_INST_FETCH, prot & PAGE_EXEC);
+diff --git a/accel/tcg/io-queue.c b/accel/tcg/io-queue.c
+new file mode 100644
+index 0000000..f14324f
+--- /dev/null
++++ b/accel/tcg/io-queue.c
+@@ -0,0 +1,198 @@
++/*
++ * A queue of register writes: see exec/io-queue.h
++ *
++ * Copyright (C) 2026 Andrew Youll
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/atomic.h"
++#include "qemu/thread.h"
++#include "qemu/memalign.h"
++#include "qemu/processor.h"
++#include "exec/io-queue.h"
++
++#define BATCH   ((1u << IO_QUEUE_BATCH_BITS) / 8)       /* entries */
++#define SIZE    (64 * BATCH)
++#define SPINS   300
++
++uint32_t *io_queue_at;
++
++static struct {
++    uint32_t *buf;              /* SIZE entries */
++    unsigned put, take;         /* counts, never wrapped to SIZE */
++    bool sleeping, waiting;     /* the thread; the CPU */
++    bool on, stop;
++    bool over;                  /* no thread any more: nothing's waited for */
++    void (*write)(uint32_t offset, uint32_t data);
++    int64_t us_waited, us_woke;         /* statistics */
++    unsigned n_woke;
++    QemuThread thread;
++    QemuMutex lock;
++    QemuCond todo, done;
++} q;
++
++static void *io_queue_thread(void *unused)
++{
++    unsigned take = 0, put, n, i;
++
++    for (;;) {
++        for (i = 0; (put = qatomic_load_acquire(&q.put)) == take && i < SPINS; i++) {
++            cpu_relax();
++        }
++        if (put == take) {
++            qemu_mutex_lock(&q.lock);
++            qatomic_set(&q.sleeping, true);
++            smp_mb();
++            while ((put = qatomic_read(&q.put)) == take && !q.stop) {
++                qemu_cond_wait(&q.todo, &q.lock);
++            }
++            qatomic_set(&q.sleeping, false);
++            qemu_mutex_unlock(&q.lock);
++            smp_rmb();
++        }
++        if (qatomic_read(&q.stop)) {
++            return NULL;
++        }
++        for (n = MIN(put - take, BATCH); n; n--, take++) {
++            uint32_t *e = q.buf + take % SIZE * 2;
++
++            q.write(e[0], e[1]);
++        }
++        qatomic_store_release(&q.take, take);
++        smp_mb();
++        if (qatomic_read(&q.waiting)) {
++            qemu_mutex_lock(&q.lock);
++            qemu_cond_signal(&q.done);
++            qemu_mutex_unlock(&q.lock);
++        }
++    }
++}
++
++/* Until no more than LEFT entries that were sent are still to be done */
++static void wait_for(unsigned left)
++{
++    int64_t t;
++    int i;
++
++    for (i = 0; i < SPINS; i++) {
++        if (q.put - qatomic_load_acquire(&q.take) <= left || qatomic_read(&q.over)) {
++            return;
++        }
++        cpu_relax();
++    }
++    t = g_get_monotonic_time();
++    qemu_mutex_lock(&q.lock);
++    qatomic_set(&q.waiting, true);
++    smp_mb();
++    while (q.put - qatomic_load_acquire(&q.take) > left && !q.over) {
++        qemu_cond_wait(&q.done, &q.lock);
++    }
++    qatomic_set(&q.waiting, false);
++    qemu_mutex_unlock(&q.lock);
++    q.us_waited += g_get_monotonic_time() - t;
++}
++
++void io_queue_send(void)
++{
++    unsigned at = (io_queue_at - q.buf) / 2, new = at - q.put % SIZE;
++
++    if (!new) {
++        return;
++    }
++    qatomic_store_release(&q.put, q.put + new);
++    smp_mb();
++    if (qatomic_read(&q.sleeping)) {
++        int64_t t = g_get_monotonic_time();
++        qemu_mutex_lock(&q.lock);
++        qemu_cond_signal(&q.todo);
++        qemu_mutex_unlock(&q.lock);
++        q.us_woke += g_get_monotonic_time() - t;
++        q.n_woke++;
++    }
++}
++
++/* The next batch's entries have to be free: generated code doesn't look. */
++void io_queue_batch_done(void)
++{
++    io_queue_send();
++    if (io_queue_at == q.buf + SIZE * 2) {
++        io_queue_at = q.buf;
++    }
++    wait_for(SIZE - BATCH);
++}
++
++void io_queue_put(uint32_t offset, uint32_t data)
++{
++    io_queue_at[0] = offset;
++    io_queue_at[1] = data;
++    io_queue_at += 2;
++    if (!((uintptr_t)io_queue_at & ((1u << IO_QUEUE_BATCH_BITS) - 1))) {
++        io_queue_batch_done();
++    }
++}
++
++void io_queue_drain(void)
++{
++    if (q.on) {
++        io_queue_send();
++        wait_for(0);
++    }
++}
++
++bool io_queue_idle(void)
++{
++    return q.put == qatomic_load_acquire(&q.take);
++}
++
++bool io_queue_unsent(void)
++{
++    return q.on && qatomic_read(&io_queue_at) != q.buf + q.put % SIZE * 2;
++}
++
++void io_queue_times(double *ms_waited, double *ms_woke, unsigned *n_woke)
++{
++    *ms_waited = q.us_waited / 1000.0;
++    *ms_woke = q.us_woke / 1000.0;
++    *n_woke = q.n_woke;
++    q.us_waited = q.us_woke = 0;
++    q.n_woke = 0;
++}
++
++bool io_queue_on(void)
++{
++    return q.on;
++}
++
++void io_queue_start(const char *name, void (*write)(uint32_t offset, uint32_t data))
++{
++    assert(!q.on);
++    if (!q.buf) {
++        q.buf = qemu_memalign(1u << IO_QUEUE_BATCH_BITS, SIZE * 8);
++        qemu_mutex_init(&q.lock);
++        qemu_cond_init(&q.todo);
++        qemu_cond_init(&q.done);
++    }
++    q.put = q.take = 0;
++    q.stop = false;
++    q.write = write;
++    io_queue_at = q.buf;
++    qemu_thread_create(&q.thread, name, io_queue_thread, NULL, QEMU_THREAD_JOINABLE);
++    q.on = true;
++}
++
++void io_queue_stop(void)
++{
++    if (!q.on || q.over) {
++        return;
++    }
++    qemu_mutex_lock(&q.lock);
++    qatomic_set(&q.stop, true);
++    qemu_cond_signal(&q.todo);
++    qemu_mutex_unlock(&q.lock);
++    qemu_thread_join(&q.thread);
++    /* The CPU may still be running, and generated code still use the queue */
++    qemu_mutex_lock(&q.lock);
++    qatomic_set(&q.over, true);
++    qemu_cond_broadcast(&q.done);
++    qemu_mutex_unlock(&q.lock);
++}
+diff --git a/accel/tcg/meson.build b/accel/tcg/meson.build
+index 002aa8f..5325db5 100644
+--- a/accel/tcg/meson.build
++++ b/accel/tcg/meson.build
+@@ -30,6 +30,7 @@ user_ss.add(files(
+ system_ss.add(files(
+   'cputlb.c',
+   'icount-common.c',
++  'io-queue.c',
+   'monitor.c',
+   'tcg-accel-ops.c',
+   'tcg-accel-ops-icount.c',
+diff --git a/hw/display/voodoo/voodoo-gl.c b/hw/display/voodoo/voodoo-gl.c
+index 4bbfe34..4be21f4 100644
+--- a/hw/display/voodoo/voodoo-gl.c
++++ b/hw/display/voodoo/voodoo-gl.c
+@@ -22,6 +22,7 @@
+ #include "qemu/timer.h"
+ #include "qemu/error-report.h"
+ #include "qemu/neon-loops.h"
++#include "exec/io-queue.h"
+ #define EGL_EGLEXT_PROTOTYPES 1
+ #include <EGL/egl.h>
+ #include <EGL/eglext.h>
+@@ -114,6 +115,7 @@ typedef struct {
+     int nv, nc;
+     int w, h;
+     bool show;
++    bool flush;                 /* let the GPU start */
+ } Arena;
+ 
+ /* ---- the CPU's side ---------------------------------------------------- */
+@@ -136,6 +138,8 @@ static struct {
+     UINT32 texgen, palgen, palsum[2], foggen, fogsum;
+     bool drawn[3], aux_drawn;   /* the GPU has something newer than fbi.ram */
+     UINT64 got[3];              /* bands of it that have been fetched */
++    UINT64 asked, asked_last;   /* bands the PC read in this picture, and the last */
++    int unflushed, cmds, cmds_last;     /* commands */
+     bool front_drawn;
+     UINT32 aux_fbz, fbz[3];      /* fbzMode of the last thing drawn */
+     UINT8 *mask[3];             /* pixels the PC wrote */
+@@ -178,7 +182,7 @@ static Arena *next_arena(void)
+     q.us_wait += g_get_monotonic_time() - t;
+     f.a = q.arena[q.put % ARENAS];
+     f.a->nv = f.a->nc = 0;
+-    f.a->show = false;
++    f.a->show = f.a->flush = false;
+     f.same = false;
+     return f.a;
+ }
+@@ -190,6 +194,23 @@ static void kick(voodoo_state *v)
+     }
+     f.a->w = MIN(v->fbi.width, MAX_W);
+     f.a->h = MIN(v->fbi.height, MAX_H);
++    /*
++     * A GPU that draws in tiles waits for the whole picture, which is best
++     * unless the PC is going to read some of it: then it would wait for all
++     * of that. If it read the last one, have it drawn in three pieces.
++     */
++    f.unflushed += f.a->nc;
++    f.cmds += f.a->nc;
++    if (f.asked_last && f.unflushed >= MAX(f.cmds_last * 2 / 5, EARLY)) {
++        f.a->flush = true;
++        f.unflushed = 0;
++    }
++    if (f.a->show) {
++        f.asked_last = f.asked;
++        f.asked = 0;
++        f.cmds_last = f.cmds;
++        f.cmds = f.unflushed = 0;
++    }
+     qemu_mutex_lock(&q.lock);
+     q.put++;
+     if (f.a->show) {
+@@ -396,11 +417,23 @@ void vgl_read_buffer(voodoo_state *v, int which, int row)
+         }
+         if (row >= 0) {
+             if (f.got[b] >> (row / BAND) & 1) {
++                f.asked |= 1ull << (row / BAND);
+                 return;
+             }
+-            f.got[b] |= 1ull << (row / BAND);
+-            y0 = row / BAND * BAND;
+-            y1 = MIN(y0 + BAND, y1);
++            /* and those beside it that it read in the last picture too */
++            y0 = y1 = row / BAND;
++            while (y0 > 0 && (f.asked_last & ~f.got[b]) >> (y0 - 1) & 1) {
++                y0--;
++            }
++            while (y1 < 63 && (f.asked_last & ~f.got[b]) >> (y1 + 1) & 1) {
++                y1++;
++            }
++            for (int i = y0; i <= y1; i++) {
++                f.got[b] |= 1ull << i;
++            }
++            f.asked |= 1ull << (row / BAND);
++            y0 *= BAND;
++            y1 = MIN((y1 + 1) * BAND, f.mh);
+         } else {
+             f.drawn[b] = false;
+             f.got[b] = 0;
+@@ -1028,6 +1061,13 @@ void vgl_statistics(char *buf, size_t size, int ms)
+              "%u reads; %.1f ms drawing, %.1f ms reading back, %.1f ms the PC waited",
+              q.n_show * 1000.0 / ms, q.n_tri / n, q.n_draw / n, q.n_tex / n, q.n_blit / n, q.n_read / n,
+              q.us_gl / 1000.0 / n, q.us_read / 1000.0 / n, q.us_wait / 1000.0 / n);
++    if (io_queue_on()) {
++        double a, b;
++        unsigned k;
++        io_queue_times(&a, &b, &k);
++        snprintf(buf + strlen(buf), size - strlen(buf), "; queue: %.2f ms the PC waited, %.2f ms waking %.1f",
++                 a / n, b / n, (double)k / n);
++    }
+     q.n_show = q.n_tri = q.n_draw = q.n_tex = q.n_blit = q.n_read = 0;
+     q.us_gl = q.us_read = q.us_wait = 0;
+ }
+@@ -1826,7 +1866,9 @@ static void run_arena(Arena *a)
+             break;
+         }
+     }
+-    /* (No glFlush: a GPU that draws in tiles would do the picture in pieces) */
++    if (a->flush) {
++        glFlush();
++    }
+     q.us_gl += g_get_monotonic_time() - t - (q.us_read - r);
+ }
+ 
+@@ -1962,6 +2004,7 @@ void vgl_quit(void)
+     if (!q.started || q.failed || q.stop) {
+         return;
+     }
++    io_queue_stop();            /* its thread may be waiting for ours */
+     qemu_mutex_lock(&q.lock);
+     q.stop = true;
+     qemu_cond_signal(&q.todo);
+diff --git a/hw/display/voodoo/voodoo.c b/hw/display/voodoo/voodoo.c
+index 4d18c0f..4ba8f17 100644
+--- a/hw/display/voodoo/voodoo.c
++++ b/hw/display/voodoo/voodoo.c
+@@ -26,7 +26,10 @@
+ #include "qemu/main-loop.h"
+ #include "migration/vmstate.h"
+ #include "system/system.h"
++#include "system/qtest.h"
++#include "qemu/settings.h"
+ #include "voodoo_emu.h"
++#include "exec/io-queue.h"
+ #include "voodoo_def.h"
+ #include "voodoo-gl.h"
+ 
+@@ -66,14 +69,17 @@ static void voodoo_show_front(CPUState *cpu, run_on_cpu_data data)
+ {
+     VoodooState *s = data.host_ptr;
+ 
+-    vgl_retrace(v);
++    io_queue_drain();
++    if (v->ogl) {
++        vgl_retrace(v);
++    }
+     s->asked = false;
+ }
+ 
+ static void voodoo_say_times(VoodooState *s)
+ {
+     int64_t t = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+-    char b[300];
++    char b[400];
+ 
+     if (qemu_setting("VoodooTimes") && t > s->said) {
+         vgl_statistics(b, sizeof b, t - s->said);
+@@ -99,7 +105,7 @@ static void voodoo_picture(void *opaque, QemuConsole *con)
+     }
+     if (v->ogl) {
+         /* only the emulated CPU's thread touches the card's state */
+-        if (vgl_front_waiting(v) && !s->asked) {
++        if ((vgl_front_waiting(v) || io_queue_unsent()) && !s->asked) {
+             s->asked = true;
+             async_run_on_cpu(first_cpu, voodoo_show_front, RUN_ON_CPU_HOST_PTR(s));
+         }
+@@ -160,16 +166,26 @@ void voodoo_output_enable(bool on)
+ 
+ static uint64_t voodoo_read(void *opaque, hwaddr a, unsigned size)
+ {
+-    uint32_t d = voodoo_r(a >> 2 & 0x3fffff) >> (a & 3) * 8;
++    uint32_t d;
++
++    io_queue_drain();
++    d = voodoo_r(a >> 2 & 0x3fffff) >> (a & 3) * 8;
+ 
+     return size == 4 ? d : size == 2 ? d & 0xffff : d & 0xff;
+ }
+ 
++static void voodoo_queued_write(void *opaque, hwaddr a, uint32_t data, unsigned size);
++
+ static void voodoo_write(void *opaque, hwaddr a, uint64_t data, unsigned size)
+ {
+     uint32_t mask = size == 4 ? ~0u : size == 2 ? 0xffff : 0xff;
+     int sh = (a & 3) * 8;
+ 
++    if (qtest_enabled() && io_queue_on()) {     /* so that the tests use it */
++        voodoo_queued_write(opaque, a, data, size);
++        return;
++    }
++    io_queue_drain();
+     voodoo_w(a >> 2 & 0x3fffff, (uint32_t)data << sh, mask << sh);
+ }
+ 
+@@ -187,6 +203,73 @@ static uint32_t voodoo_direct_read(void *opaque, hwaddr a, unsigned size)
+     return voodoo_read(opaque, a, size);
+ }
+ 
++/*
++ * With the queue. Nearly every write goes in it, most of them straight from
++ * generated code, and its thread does what the CPU's did: it works out the
++ * triangles and fills voodoo-gl.c's arenas. Whatever else touches the card's
++ * state waits until the queue is empty, and so do these:
++ */
++static bool is_swap(uint32_t a)
++{
++    return a < 0x400000 && (a >> 2 & 0xff) == swapbufferCMD;
++}
++
++static bool is_setup(uint32_t a)
++{
++    /* may turn the picture on or off, which needs the BQL */
++    return a < 0x400000 && (a >> 2 & 0xff) >= fbiInit4 && (a >> 2 & 0xff) <= fbiInit7;
++}
++
++static unsigned swaps_put, swaps_done;
++
++static void voodoo_from_queue(uint32_t a, uint32_t data)
++{
++    voodoo_w(a >> 2, data, ~0u);
++    if (is_swap(a)) {
++        qatomic_store_release(&swaps_done, swaps_done + 1);
++    }
++}
++
++static void voodoo_queued_write(void *opaque, hwaddr a, uint32_t data, unsigned size)
++{
++    if (size != 4) {
++        uint32_t mask = size == 2 ? 0xffff : 0xff;
++
++        io_queue_drain();
++        voodoo_w(a >> 2 & 0x3fffff, (data & mask) << (a & 3) * 8, mask << (a & 3) * 8);
++    } else if (is_setup(a)) {
++        io_queue_drain();
++        voodoo_direct_write(opaque, a, data, 4);
++    } else if (is_swap(a)) {
++        qatomic_set(&swaps_put, swaps_put + 1);
++        io_queue_put(a, data);
++        io_queue_send();
++    } else {
++        io_queue_put(a, data);
++    }
++}
++
++static uint32_t voodoo_queued_read(void *opaque, hwaddr a, unsigned size)
++{
++    if (a < 0x400000 && (a >> 2 & 0xff) == status) {
++        unsigned n;
++        uint32_t d;
++
++        io_queue_send();
++        n = swaps_put - qatomic_load_acquire(&swaps_done);
++        d = voodoo_r(a >> 2);
++        if (!io_queue_idle()) {
++            d |= 7 << 7;                /* busy */
++        }
++        n = MIN(n + (d >> 28 & 7), 7);
++        d = (d & ~(7u << 28)) | n << 28;
++        d >>= (a & 3) * 8;
++        return size == 4 ? d : size == 2 ? d & 0xffff : d & 0xff;
++    }
++    io_queue_drain();
++    return voodoo_read(opaque, a, size);
++}
++
+ static void voodoo_quit(Notifier *n, void *data)
+ {
+     /* before OpenGL is taken from under its thread */
+@@ -203,6 +286,7 @@ static const MemoryRegionOps voodoo_ops = {
+ 
+ static void voodoo_config_write(PCIDevice *d, uint32_t a, uint32_t val, int len)
+ {
++    io_queue_drain();
+     pci_default_write_config(d, a, val, len);
+     switch (a) {
+     case 0x40:                  /* initEnable */
+@@ -219,6 +303,17 @@ static void voodoo_config_write(PCIDevice *d, uint32_t a, uint32_t val, int len)
+     }
+ }
+ 
++/*
++ * It needs a core to itself: beside the CPU's thread, OpenGL's and the main
++ * loop's, on three cores or more besides the one RISC OS runs on.
++ */
++static bool want_queue(void)
++{
++    const char *q = qemu_setting("VoodooQueue");
++
++    return q && *q ? *q != '0' : v->ogl && qemu_host_cores >= 4;
++}
++
+ static void voodoo_realize(PCIDevice *d, Error **errp)
+ {
+     VoodooState *s = VOODOO(d);
+@@ -249,6 +344,13 @@ static void voodoo_realize(PCIDevice *d, Error **errp)
+     if (!first_cpu || !CPU_NEXT(first_cpu)) {
+         s->mem.direct_write = voodoo_direct_write;
+         s->mem.direct_read = voodoo_direct_read;
++        if (want_queue()) {
++            io_queue_start("voodoo queue", voodoo_from_queue);
++            info_report("voodoo: writes are queued for another core");
++            s->mem.queued = true;
++            s->mem.direct_write = voodoo_queued_write;
++            s->mem.direct_read = voodoo_queued_read;
++        }
+     }
+     s->quit.notify = voodoo_quit;
+     qemu_add_exit_notifier(&s->quit);
+@@ -257,6 +359,7 @@ static void voodoo_realize(PCIDevice *d, Error **errp)
+ 
+ static void voodoo_unrealize(PCIDevice *d)
+ {
++    io_queue_stop();
+     vga_set_overlay(NULL, NULL);
+     qemu_remove_exit_notifier(&VOODOO(d)->quit);
+     voodoo_shutdown();
+@@ -267,6 +370,7 @@ static void voodoo_reset(DeviceState *d)
+ {
+     PCIDevice *p = PCI_DEVICE(d);
+ 
++    io_queue_drain();
+     memset(p->config + 0x40, 0, 4);
+     v->pci.init_enable = 0;
+     v->clock_enabled = v->output_on = false;
+@@ -279,6 +383,7 @@ static int voodoo_pre_save(void *opaque)
+     fbi_state *b = &v->fbi;
+     int i, n;
+ 
++    io_queue_drain();
+     vgl_save(v);
+     memcpy(s->vm.reg, v->reg, sizeof s->vm.reg);
+     memcpy(s->vm.param, vgl_param, sizeof s->vm.param);
+@@ -305,6 +410,8 @@ static int voodoo_post_load(void *opaque, int version)
+     fbi_state *b = &v->fbi;
+     int i, n;
+ 
++    io_queue_drain();
++
+     QEMU_BUILD_BUG_ON(offsetof(ncc_table, palette) < offsetof(ncc_table, ir) + sizeof s->vm.ncc[0][0]);
+     memcpy(v->reg, s->vm.reg, sizeof s->vm.reg);
+     memcpy(vgl_param, s->vm.param, sizeof s->vm.param);
+diff --git a/include/exec/io-queue.h b/include/exec/io-queue.h
+new file mode 100644
+index 0000000..07938fe
+--- /dev/null
++++ b/include/exec/io-queue.h
+@@ -0,0 +1,48 @@
++/*
++ * A queue of register writes, from the emulated CPU to a device's own thread
++ *
++ * For a device written to millions of times a second (hw/display/voodoo).
++ * Generated code may put an aligned 32-bit store to a page of a region with
++ * MemoryRegion.queued straight in here (tcg/arm), if its offset in the region
++ * is below IO_QUEUE_LOW in its page or at least IO_QUEUE_HIGH in the region;
++ * others come to the region's direct_write. After an entry that ends a batch
++ * it calls io_queue_batch_done().
++ *
++ * Copyright (C) 2026 Andrew Youll
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#ifndef EXEC_IO_QUEUE_H
++#define EXEC_IO_QUEUE_H
++
++#define IO_QUEUE_LOW    0x104
++#define IO_QUEUE_HIGH   0x400000
++#define IO_QUEUE_BATCH_BITS 13          /* bytes */
++
++/* The next free entry: offset, data. Batches are aligned to their size. */
++extern uint32_t *io_queue_at;
++
++void io_queue_batch_done(void);
++
++/*
++ * There's one queue. WRITE is called for each entry, by a thread of the
++ * queue's own that has no lock and mustn't take the BQL. All the rest is for
++ * the emulated CPU's thread, or any other while no CPU runs.
++ */
++void io_queue_start(const char *name, void (*write)(uint32_t offset, uint32_t data));
++/* For good, by any thread. What isn't done yet never is. */
++void io_queue_stop(void);
++bool io_queue_on(void);
++/* What the CPU spent waiting for the thread and waking it, since last asked */
++void io_queue_times(double *ms_waited, double *ms_woke, unsigned *n_woke);
++
++void io_queue_put(uint32_t offset, uint32_t data);
++/* Let the thread see what's there without waiting for a whole batch */
++void io_queue_send(void);
++/* Wait until all of it is done: the device is the caller's until the next put */
++void io_queue_drain(void);
++/* All that was sent is done */
++bool io_queue_idle(void);
++/* Is there something that hasn't been sent? For any thread. */
++bool io_queue_unsent(void);
++
++#endif
+diff --git a/include/exec/tlb-flags.h b/include/exec/tlb-flags.h
+index 357e790..67c832c 100644
+--- a/include/exec/tlb-flags.h
++++ b/include/exec/tlb-flags.h
+@@ -70,13 +70,16 @@
+ #define TLB_NOTDIRTY         (1 << 7)
+ /* Set if the slow path must be used; more flags in CPUTLBEntryFull. */
+ #define TLB_FORCE_SLOW       (1 << 8)
++/* With TLB_FORCE_SLOW alone: a store may go in the queue (exec/io-queue.h),
++   and the entry's addend gives the offset in the region. */
++#define TLB_QUEUED           (1 << 9)
+ 
+ /*
+  * Use this mask to check interception with an alignment mask
+  * in a TCG backend.
+  */
+ #define TLB_FLAGS_MASK \
+-    (TLB_INVALID_MASK | TLB_NOTDIRTY | TLB_FORCE_SLOW)
++    (TLB_INVALID_MASK | TLB_NOTDIRTY | TLB_FORCE_SLOW | TLB_QUEUED)
+ 
+ /* The two sets of flags must not overlap. */
+ QEMU_BUILD_BUG_ON(TLB_FLAGS_MASK & TLB_SLOW_FLAGS_MASK);
+diff --git a/include/qemu/settings.h b/include/qemu/settings.h
+index beca094..1257e6c 100644
+--- a/include/qemu/settings.h
++++ b/include/qemu/settings.h
+@@ -19,6 +19,8 @@ void qemu_set_setting(const char *name, const char *value);
+  * goes from one to the next 100 times a second at best. So a thread that
+  * has given another something to do had better not keep the core.
+  */
+-extern bool qemu_one_core;
++extern bool qemu_one_core;      /* (set with MWC too: see system/main.c) */
++/* RISC OS's own and MWC's workers; 0 if not known */
++extern int qemu_host_cores;
+ 
+ #endif
+diff --git a/include/system/memory.h b/include/system/memory.h
+index 340c645..4654bf2 100644
+--- a/include/system/memory.h
++++ b/include/system/memory.h
+@@ -874,6 +874,8 @@ struct MemoryRegion {
+      */
+     void (*direct_write)(void *opaque, hwaddr a, uint32_t data, unsigned size);
+     uint32_t (*direct_read)(void *opaque, hwaddr a, unsigned size);
++    /* And some of the writes may go in exec/io-queue.h's queue instead. */
++    bool queued;
+ };
+ 
+ struct IOMMUMemoryRegion {
+diff --git a/system/main.c b/system/main.c
+index fb211ca..52db82b 100644
+--- a/system/main.c
++++ b/system/main.c
+@@ -139,6 +139,20 @@ int main(int argc, char **argv)
+ 
+         qemu_one_core = (mwc && *mwc == '0') ||
+                         sysconf(_SC_NPROCESSORS_ONLN) <= 1;
++#ifdef __riscos__
++        /*
++         * UnixLib only counts the workers while threads go there by default,
++         * so qemu_one_core is always set. Clearing it with MWC made no
++         * difference to Windows 95's start or to games, so it's been left.
++         */
++        if (!(mwc && *mwc == '0')) {
++            pthread_mwc_default_np(1);
++            qemu_host_cores = sysconf(_SC_NPROCESSORS_ONLN);
++            pthread_mwc_default_np(0);
++        }
++#else
++        qemu_host_cores = sysconf(_SC_NPROCESSORS_ONLN);
++#endif
+     }
+ #endif
+     qemu_init(argc, argv);
+diff --git a/tcg/arm/tcg-target.c.inc b/tcg/arm/tcg-target.c.inc
+index d96ba5b..fcf7669 100644
+--- a/tcg/arm/tcg-target.c.inc
++++ b/tcg/arm/tcg-target.c.inc
+@@ -1410,6 +1410,53 @@ static void tcg_out_tlb_drop(TCGContext *s)
+ 
+ #define LDST_STUB_LR  12
+ 
++/*
++ * A store to a device with a queue (exec/io-queue.h) goes straight in it.
++ * On entry: R0 the address, R1 the data, R2 the addend; TMP the flags of the
++ * TLB's entry, if that and nothing else is why the store came here. Goes on
++ * to what follows if it isn't one, with R0 and R1 as they were.
++ */
++static void tcg_out_queue_store(TCGContext *s)
++{
++    tcg_insn_unit *no[2];
++
++    tcg_out_dat_imm(s, COND_AL, ARITH_CMP, 0, TCG_REG_TMP,
++                    encode_imm_nofail(TLB_FORCE_SLOW | TLB_QUEUED));
++    no[0] = s->code_ptr;
++    tcg_out_b_imm(s, COND_NE, 0);
++    tcg_out_dat_reg(s, COND_AL, ARITH_ADD, TCG_REG_TMP, TCG_REG_R0,
++                    TCG_REG_R2, 0);
++    /* which ones: carry set if so */
++    tcg_out_dat_imm(s, COND_AL, ARITH_MOV, TCG_REG_R3, 0,
++                    encode_imm_nofail((IO_QUEUE_LOW - 4) << (32 - TARGET_PAGE_BITS)));
++    tcg_out_dat_reg(s, COND_AL, ARITH_CMP, 0, TCG_REG_R3, TCG_REG_TMP,
++                    SHIFT_IMM_LSL(32 - TARGET_PAGE_BITS));
++    tcg_out_dat_imm(s, COND_CC, ARITH_CMP, 0, TCG_REG_TMP,
++                    encode_imm_nofail(IO_QUEUE_HIGH));
++    no[1] = s->code_ptr;
++    tcg_out_b_imm(s, COND_CC, 0);
++
++    tcg_out_movi32(s, COND_AL, TCG_REG_R2, (uintptr_t)&io_queue_at);
++    tcg_out_ld32_12(s, COND_AL, TCG_REG_R3, TCG_REG_R2, 0);
++    tcg_out_st32_12(s, COND_AL, TCG_REG_TMP, TCG_REG_R3, 0);
++    tcg_out_st32_12(s, COND_AL, TCG_REG_R1, TCG_REG_R3, 4);
++    tcg_out_dat_imm(s, COND_AL, ARITH_ADD, TCG_REG_R3, TCG_REG_R3, 8);
++    tcg_out_st32_12(s, COND_AL, TCG_REG_R3, TCG_REG_R2, 0);
++    /* the end of a batch? */
++    tcg_out_dat_reg(s, COND_AL, ARITH_MOV | TO_CPSR, TCG_REG_TMP, 0, TCG_REG_R3,
++                    SHIFT_IMM_LSL(32 - IO_QUEUE_BATCH_BITS));
++    tcg_out_tlb_drop(s);
++    tcg_out_b_reg(s, COND_NE, TCG_REG_R14);
++    tcg_out_st32_12(s, COND_AL, TCG_REG_R14, TCG_REG_CALL_STACK, LDST_STUB_LR);
++    tcg_out_call_int(s, (const tcg_insn_unit *)io_queue_batch_done);
++    tcg_out_tlb_drop(s);
++    tcg_out_ld32_12(s, COND_AL, TCG_REG_PC, TCG_REG_CALL_STACK, LDST_STUB_LR);
++
++    reloc_pc24(no[0], tcg_splitwx_to_rx(s->code_ptr));
++    reloc_pc24(no[1], tcg_splitwx_to_rx(s->code_ptr));
++}
++
++
+ static const tcg_insn_unit *tcg_out_ldst_stub(TCGContext *s, bool is_ld,
+                                               MemOp op, bool bytes)
+ {
+@@ -1469,6 +1516,9 @@ static const tcg_insn_unit *tcg_out_ldst_stub(TCGContext *s, bool is_ld,
+         tcg_out_tlb_drop(s);
+         tcg_out_b_reg(s, COND_AL, TCG_REG_R14);
+         reloc_pc24(miss, tcg_splitwx_to_rx(s->code_ptr));
++        if (!is_ld && size == MO_32) {
++            tcg_out_queue_store(s);
++        }
+     }
+ 
+     /*
+diff --git a/tcg/tcg.c b/tcg/tcg.c
+index 57cdf39..4568483 100644
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -38,6 +38,8 @@
+ #include "exec/target_page.h"
+ #include "exec/translation-block.h"
+ #include "exec/tlb-common.h"
++#include "exec/io-queue.h"
++#include "exec/tlb-flags.h"
+ #include "tcg/startup.h"
+ #include "tcg/tcg-op-common.h"
+ 
+diff --git a/util/settings.c b/util/settings.c
+index 1703ad1..b2af038 100644
+--- a/util/settings.c
++++ b/util/settings.c
+@@ -12,6 +12,7 @@
+ #include "qemu/settings.h"
+ 
+ bool qemu_one_core;
++int qemu_host_cores;
+ 
+ static struct {
+     char name[16], value[16];
+-- 
+2.43.0
+
