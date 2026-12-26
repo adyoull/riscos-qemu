@@ -13,6 +13,8 @@ All the changes made to QEMU 10.2.0 and its libraries for RISC OS. The numbers i
 - **The 3dfx card is about 10% faster** (41): Populous's Direct3D version draws 17 frames a second on a Raspberry Pi 4, from 15.4.
   - With four cores or more, the card's registers are written to a queue and another core works out the triangles. `QEMU$VoodooQueue 0` turns it off.
   - A game that reads the picture under its pointer waits less for the graphics processor.
+- **Floating point takes less code** (42): a multiply from memory went from 28 ARM instructions to 20, a load from 26 to 14. Populous's Direct3D version, whose music is decoded in floating point, now draws 18 frames a second on a Raspberry Pi 4 (17 before this change) and about 3 on the ARMX6 (2.4 before).
+- **Built with UnixLib 5.0.3.19,** which QEMU asks how many other cores there are.
 - **A new icon,** with a soft edge, and a sharp one for high resolution screens.
 
 Two faults found by running beta 1 on RISC OS on Linux (RISC OS 5.31-50), in an emulator with no graphics processor:

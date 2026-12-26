@@ -1,0 +1,459 @@
+From 732ac9b35ebab5464aa447656de017bb243b0e9a Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 13:51:30 +0000
+Subject: [PATCH] tcg/i386: shorter code for x87 instructions
+
+The stack top, the tags and the last instruction's and operand's addresses
+are written once, when something may look at them, not by every x87
+instruction. An instruction that faults gets the top and tags back from the
+block's restore words. The check on a single precision operand is one
+instruction shorter.
+
+system/main.c asks UnixLib 5.0.3.19 how many worker cores there are.
+---
+ system/main.c                 |  4 +-
+ target/i386/cpu-param.h       |  2 +-
+ target/i386/tcg/fpu_helper.c  | 11 ++++++
+ target/i386/tcg/tcg-cpu.c     | 14 +++++++
+ target/i386/tcg/translate.c   | 54 +++++++++++++++++++++-----
+ target/i386/tcg/x87-vfp.c.inc | 73 +++++++++++++++++++++++++----------
+ tcg/arm/x87.c.inc             | 25 +++++++++---
+ 7 files changed, 143 insertions(+), 40 deletions(-)
+
+diff --git a/system/main.c b/system/main.c
+index 52db82b..b5ec096 100644
+--- a/system/main.c
++++ b/system/main.c
+@@ -146,9 +146,7 @@ int main(int argc, char **argv)
+          * difference to Windows 95's start or to games, so it's been left.
+          */
+         if (!(mwc && *mwc == '0')) {
+-            pthread_mwc_default_np(1);
+-            qemu_host_cores = sysconf(_SC_NPROCESSORS_ONLN);
+-            pthread_mwc_default_np(0);
++            qemu_host_cores = 1 + pthread_mwc_workers_np();
+         }
+ #else
+         qemu_host_cores = sysconf(_SC_NPROCESSORS_ONLN);
+diff --git a/target/i386/cpu-param.h b/target/i386/cpu-param.h
+index ebb844b..e720cce 100644
+--- a/target/i386/cpu-param.h
++++ b/target/i386/cpu-param.h
+@@ -22,6 +22,6 @@
+ #endif
+ #define TARGET_PAGE_BITS 12
+ 
+-#define TARGET_INSN_START_EXTRA_WORDS 1
++#define TARGET_INSN_START_EXTRA_WORDS 2
+ 
+ #endif
+diff --git a/target/i386/tcg/fpu_helper.c b/target/i386/tcg/fpu_helper.c
+index a25316b..0376543 100644
+--- a/target/i386/tcg/fpu_helper.c
++++ b/target/i386/tcg/fpu_helper.c
+@@ -2811,12 +2811,22 @@ static void x87_slow(void *opaque, uint32_t desc)
+ {
+     CPUX86State *env = opaque;
+     X87Fast *f = &env->x87_fast;
++    unsigned top = env->fpstt;
+     int a = X87F_A(desc), b = X87F_B(desc), d = X87F_D(desc);
+     int old_flags;
+     int64_t v;
+     uint32_t cc;
+     floatx80 t;
+ 
++    if (X87F_OP(desc) == X87F_SQRT ||
++        (X87F_OP(desc) >= X87F_ST32 && X87F_OP(desc) <= X87F_UCMPI)) {
++        /*
++         * These work on ST(0), and the block may not have stored the top.
++         * It's put back after, as TCG knows what the block did store.
++         */
++        env->fpstt = a;
++    }
++
+     switch (X87F_OP(desc)) {
+     case X87F_ADD:
+         x87_put(env, d, do_fadd(env, x87_get(env, a), x87_get(env, b), 0));
+@@ -2931,6 +2941,7 @@ static void x87_slow(void *opaque, uint32_t desc)
+     default:
+         g_assert_not_reached();
+     }
++    env->fpstt = top;
+ }
+ 
+ void helper_x87_op(CPUX86State *env, uint32_t desc)
+diff --git a/target/i386/tcg/tcg-cpu.c b/target/i386/tcg/tcg-cpu.c
+index 77937b2..4537041 100644
+--- a/target/i386/tcg/tcg-cpu.c
++++ b/target/i386/tcg/tcg-cpu.c
+@@ -127,6 +127,20 @@ static void x86_restore_state_to_opc(CPUState *cs,
+     if (cc_op != CC_OP_DYNAMIC) {
+         env->cc_op = cc_op;
+     }
++
++    /* The x87's top and tags, where the block hasn't stored them yet */
++    if (data[2]) {
++        uint32_t x = data[2];
++
++        if (x & 8) {
++            env->fpstt = x & 7;
++        }
++        for (int i = 0; i < 8; i++) {
++            if (x >> (8 + i) & 1) {
++                env->fptags[i] = x >> (16 + i) & 1;
++            }
++        }
++    }
+ }
+ 
+ int x86_mmu_index_pl(CPUX86State *env, unsigned pl)
+diff --git a/target/i386/tcg/translate.c b/target/i386/tcg/translate.c
+index 65f4ebd..dade779 100644
+--- a/target/i386/tcg/translate.c
++++ b/target/i386/tcg/translate.c
+@@ -179,8 +179,14 @@ typedef struct DisasContext {
+     bool x87_unsure;        /* x87_top is a guess */
+     bool x87_live;          /* have set x87_fast.live */
+     bool x87_fetch;
+-    bool x87_ip_due;        /* fpip, fpcs are yet to be stored */
+-    target_ulong x87_ip;
++    /* What's yet to be stored: gen_x87_flush() */
++    struct {
++        bool ip, dp, top;
++        uint8_t tags, empty;    /* for these registers; and the value */
++        uint8_t dp_seg;
++        target_ulong at;        /* the last x87 instruction */
++    } x87_due;
++    TCGv x87_dp;                /* its operand's address */
+ #endif
+ 
+     /* TCG local temps */
+@@ -314,7 +320,7 @@ static void gen_jmp_rel(DisasContext *s, MemOp ot, int diff, int tb_num);
+ static void gen_jmp_rel_csize(DisasContext *s, int diff, int tb_num);
+ static void gen_exception_gpf(DisasContext *s);
+ #ifdef X87_FAST
+-static void gen_x87_flush_ip(DisasContext *s);
++static void gen_x87_flush(DisasContext *s);
+ #endif
+ 
+ /* i386 shift ops */
+@@ -1719,6 +1725,9 @@ static void gen_helper_fp_arith_STN_ST0(int op, int opreg)
+ 
+ static void gen_exception(DisasContext *s, int trapno)
+ {
++#ifdef X87_FAST
++    gen_x87_flush(s);
++#endif
+     gen_update_cc_op(s);
+     gen_update_eip_cur(s);
+     gen_helper_raise_exception(tcg_env, tcg_constant_i32(trapno));
+@@ -2191,7 +2200,7 @@ static bool gen_side_exit(DisasContext *s, int b, target_long diff)
+     if (s->x87_unsure || s->x87_round == X87_ROUND_UNKNOWN) {
+         return false;           /* it matters to the block jumped to */
+     }
+-    gen_x87_flush_ip(s);
++    gen_x87_flush(s);
+ #endif
+     s->side_label = gen_new_label();
+     s->side_pc = new_pc;
+@@ -2983,6 +2992,17 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
+         if (update_fdp) {
+             int last_seg = s->override >= 0 ? s->override : decode->mem.def_seg;
+ 
++#ifdef X87_FAST
++            if (s->x87 & X87M_FAST) {
++                if (!s->x87_dp) {
++                    s->x87_dp = tcg_temp_new();
++                }
++                tcg_gen_mov_tl(s->x87_dp, last_addr);
++                s->x87_due.dp = true;
++                s->x87_due.dp_seg = last_seg;
++                goto last_ip;
++            }
++#endif
+             tcg_gen_ld_i32(s->tmp2_i32, tcg_env,
+                            offsetof(CPUX86State,
+                                     segs[last_seg].selector));
+@@ -3329,8 +3349,8 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
+  last_ip:
+     if (s->x87 & X87M_FAST) {
+         if (update_fip) {
+-            s->x87_ip = s->base.pc_next;
+-            s->x87_ip_due = true;
++            s->x87_due.at = s->base.pc_next;
++            s->x87_due.ip = true;
+         }
+         update_fip = false;
+     }
+@@ -4136,7 +4156,9 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
+                   & (X87M_ELSEWHERE | X87M_ONE);
+     dc->x87_top = (dc->base.tb->cs_base >> (32 + X87M_TOP_SHIFT)) & 7;
+     dc->x87_round = X87M_ROUND(dc->x87);
+-    dc->x87_unsure = dc->x87_live = dc->x87_ip_due = false;
++    dc->x87_unsure = dc->x87_live = false;
++    memset(&dc->x87_due, 0, sizeof(dc->x87_due));
++    dc->x87_dp = NULL;
+ #endif
+     dc->in_mmx = false;
+     dc->pc_save = dc->base.pc_next;
+@@ -4206,7 +4228,15 @@ static void i386_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu)
+     if (tb_cflags(dcbase->tb) & CF_PCREL) {
+         pc_arg &= ~TARGET_PAGE_MASK;
+     }
+-    tcg_gen_insn_start(pc_arg, dc->cc_op);
++    tcg_gen_insn_start(pc_arg, dc->cc_op,
++#ifdef X87_FAST
++                       /* for x86_restore_state_to_opc() */
++                       (dc->x87_due.top ? 8 | dc->x87_top : 0) |
++                       dc->x87_due.tags << 8 | dc->x87_due.empty << 16
++#else
++                       0
++#endif
++                       );
+ }
+ 
+ static void i386_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
+@@ -4215,6 +4245,9 @@ static void i386_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
+     bool orig_cc_op_dirty = dc->cc_op_dirty;
+     CCOp orig_cc_op = dc->cc_op;
+     target_ulong orig_pc_save = dc->pc_save;
++#ifdef X87_FAST
++    typeof(dc->x87_due) orig_x87_due = dc->x87_due;
++#endif
+ 
+ #ifdef TARGET_VSYSCALL_PAGE
+     /*
+@@ -4242,6 +4275,9 @@ static void i386_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
+         assert(dc->cc_op_dirty == orig_cc_op_dirty);
+         assert(dc->cc_op == orig_cc_op);
+         assert(dc->pc_save == orig_pc_save);
++#ifdef X87_FAST
++        dc->x87_due = orig_x87_due;     /* gen_x87_other() may have seen to it */
++#endif
+         dc->base.num_insns--;
+         tcg_remove_ops_after(dc->prev_insn_end);
+         dc->base.insn_start = dc->prev_insn_start;
+@@ -4278,7 +4314,7 @@ static void i386_tr_tb_stop_1(DisasContextBase *dcbase, CPUState *cpu)
+ 
+ #ifdef X87_FAST
+     if (dc->base.is_jmp != DISAS_NORETURN) {
+-        gen_x87_flush_ip(dc);
++        gen_x87_flush(dc);
+     }
+ #endif
+     switch (dc->base.is_jmp) {
+diff --git a/target/i386/tcg/x87-vfp.c.inc b/target/i386/tcg/x87-vfp.c.inc
+index 284fc46..a47ef87 100644
+--- a/target/i386/tcg/x87-vfp.c.inc
++++ b/target/i386/tcg/x87-vfp.c.inc
+@@ -4,10 +4,12 @@
+  * and x87_update_mode() for when.
+  *
+  * A TB's flags say how the x87 rounds and which register is on top, so that
+- * the code can name the registers outright. The whole state in env is right
+- * after each instruction, except for the address of the last one, which can
+- * wait (gen_x87_flush_ip). TCG keeps what it has stored in host registers for
+- * later loads.
++ * the code can name the registers outright. The registers in env are right
++ * after each instruction. The rest can wait until something may look at it
++ * (gen_x87_flush): the top and the tags, which a fault on the way finds with
++ * the block's list of addresses (x86_restore_state_to_opc), and the addresses
++ * of the last instruction and its operand, which it leaves as they were.
++ * TCG keeps what it has stored in host registers for later loads.
+  */
+ 
+ #include "tcg/tcg-x87.h"
+@@ -35,51 +37,80 @@ static void gen_x87_put(DisasContext *s, int reg, TCGv_vec v)
+     tcg_gen_st_vec(v, tcg_env, X87_OFS(val) + 8 * reg);
+ }
+ 
+-static void gen_x87_tag(int reg, int empty)
++static void gen_x87_tag(DisasContext *s, int reg, int empty)
+ {
+-    tcg_gen_st8_i32(tcg_constant_i32(empty), tcg_env,
+-                    offsetof(CPUX86State, fptags[reg]));
++    s->x87_due.tags |= 1 << reg;
++    s->x87_due.empty = (s->x87_due.empty & ~(1 << reg)) | empty << reg;
+ }
+ 
+ static void gen_x87_top(DisasContext *s, int by)
+ {
+     s->x87_top = (s->x87_top + by) & 7;
+-    tcg_gen_st_i32(tcg_constant_i32(s->x87_top), tcg_env,
+-                   offsetof(CPUX86State, fpstt));
++    s->x87_due.top = true;
+ }
+ 
+ static void gen_x87_push(DisasContext *s, TCGv_vec v)
+ {
+     gen_x87_put(s, x87_st(s, -1), v);
+     gen_x87_top(s, -1);
+-    gen_x87_tag(s->x87_top, 0);
++    gen_x87_tag(s, s->x87_top, 0);
+ }
+ 
+ static void gen_x87_pop(DisasContext *s)
+ {
+-    gen_x87_tag(s->x87_top, 1);
++    gen_x87_tag(s, s->x87_top, 1);
+     gen_x87_top(s, 1);
+ }
+ 
+-/* The address of the last x87 instruction, once others may look at it. */
+-static void gen_x87_flush_ip(DisasContext *s)
++/* What was put off, before others may look at it. */
++static void gen_x87_flush(DisasContext *s)
+ {
+-    if (s->x87_ip_due) {
++    if (s->x87_due.top) {
++        s->x87_due.top = false;
++        tcg_gen_st_i32(tcg_constant_i32(s->x87_top), tcg_env,
++                       offsetof(CPUX86State, fpstt));
++    }
++    for (int i = 0; i < 8; i++) {
++        if (s->x87_due.tags >> i & 1) {
++            tcg_gen_st8_i32(tcg_constant_i32(s->x87_due.empty >> i & 1),
++                            tcg_env, offsetof(CPUX86State, fptags[i]));
++        }
++    }
++    s->x87_due.tags = s->x87_due.empty = 0;
++    if (s->x87_due.ip) {
+         TCGv_i32 sel = tcg_temp_new_i32();
+         TCGv ip;
+ 
+-        s->x87_ip_due = false;
++        s->x87_due.ip = false;
+         tcg_gen_ld_i32(sel, tcg_env,
+                        offsetof(CPUX86State, segs[R_CS].selector));
+         tcg_gen_st16_i32(sel, tcg_env, offsetof(CPUX86State, fpcs));
+         if (tb_cflags(s->base.tb) & CF_PCREL) {
+             ip = tcg_temp_new();
+-            tcg_gen_addi_tl(ip, cpu_eip, s->x87_ip - s->pc_save);
++            tcg_gen_addi_tl(ip, cpu_eip, s->x87_due.at - s->pc_save);
+         } else {
+-            ip = tcg_constant_tl((uint32_t)(s->x87_ip - s->cs_base));
++            ip = tcg_constant_tl((uint32_t)(s->x87_due.at - s->cs_base));
+         }
+         tcg_gen_st_tl(ip, tcg_env, offsetof(CPUX86State, fpip));
+     }
++    if (s->x87_due.dp) {
++        TCGv_i32 sel = tcg_temp_new_i32();
++
++        s->x87_due.dp = false;
++        tcg_gen_ld_i32(sel, tcg_env,
++                       offsetof(CPUX86State,
++                                segs[s->x87_due.dp_seg].selector));
++        tcg_gen_st16_i32(sel, tcg_env, offsetof(CPUX86State, fpds));
++        tcg_gen_st_tl(s->x87_dp, tcg_env, offsetof(CPUX86State, fpdp));
++    }
++}
++
++/* The same before anything else that the instruction does. */
++static void gen_x87_flush_first(DisasContext *s)
++{
++    gen_x87_flush(s);
++    /* It may go on to change them, and then find a fault. */
++    tcg_set_insn_start_param(s->base.insn_start, 2, 0);
+ }
+ 
+ /* Leave the block, unless V is WANT. */
+@@ -89,7 +120,7 @@ static void gen_x87_leave_unless(DisasContext *s, TCGv_i32 v, uint32_t want,
+     TCGLabel *stay = gen_new_label();
+     target_ulong pc_save = s->pc_save;
+ 
+-    gen_x87_flush_ip(s);
++    gen_x87_flush(s);
+     gen_update_cc_op(s);
+     tcg_gen_brcondi_i32(TCG_COND_EQ, v, want, stay);
+     if (next) {
+@@ -289,7 +320,7 @@ static void gen_x87_before_helper(DisasContext *s, int op, int mod, int rm)
+             break;
+         }
+     }
+-    gen_x87_flush_ip(s);
++    gen_x87_flush_first(s);
+     if (mask) {
+         gen_helper_x87_out(tcg_env, tcg_constant_i32(mask));
+     }
+@@ -511,7 +542,7 @@ static bool gen_x87_fast(DisasContext *s, int op, int mod, int rm)
+         }
+         return true;
+     case 0x28: /* ffree */
+-        gen_x87_tag(sti, 1);
++        gen_x87_tag(s, sti, 1);
+         return true;
+     case 0x2a: /* fst sti */
+         gen_x87_copy(s, top, sti);
+@@ -553,7 +584,7 @@ static void gen_x87_other(DisasContext *s, int b)
+         (b >= 0xd0 && b < 0xd4)) {      /* shl ... sar */
+         return;
+     }
+-    gen_x87_flush_ip(s);
++    gen_x87_flush_first(s);
+     s->x87_live = false;
+ }
+ 
+diff --git a/tcg/arm/x87.c.inc b/tcg/arm/x87.c.inc
+index 85cd323..ae453e4 100644
+--- a/tcg/arm/x87.c.inc
++++ b/tcg/arm/x87.c.inc
+@@ -90,6 +90,18 @@ static void x87_exponent(TCGContext *s, TCGReg rn, int pos, int len,
+                     encode_imm_nofail(span));
+ }
+ 
++/*
++ * EQ if a single's exponent is 0 or 255; or 1 or 254 either, with WIDE.
++ * One instruction less than x87_exponent().
++ */
++static void x87_exponent_single(TCGContext *s, TCGReg rn, bool wide)
++{
++    tcg_out_dat_imm(s, COND_AL, ARITH_ADD, TCG_REG_TMP, rn,
++                    encode_imm_nofail(wide ? 0x01000000 : 0x00800000));
++    tcg_out_dat_imm(s, COND_AL, ARITH_TST, 0, TCG_REG_TMP,
++                    encode_imm_nofail(wide ? 0x7e000000 : 0x7f000000));
++}
++
+ /* CC if a value is in 80-bit form, given its top word in RN. */
+ static void x87_is_wide(TCGContext *s, TCGReg rn)
+ {
+@@ -173,21 +185,22 @@ static void tcg_out_x87(TCGContext *s, TCGOpcode opc, const TCGArg *args)
+             vfp_out(s, COND_AL, VFP_VCVT_SD | encode_vm(a0));
+             vfp_out(s, COND_AL, VFP_VMOV_RS | TCG_REG_TMP << 12);
+             vfp_out(s, COND_AL, VFP_VCVT_DS | encode_vd(a0));
+-            x87_exponent(s, TCG_REG_TMP, 23, 8, 2, 252);
++            x87_exponent_single(s, TCG_REG_TMP, true);
++            l->odd = x87_branch(s, COND_EQ);
+         } else {
+             vfp_out(s, COND_AL, VFP_VMOV_RD1 | encode_vn(a0) |
+                     TCG_REG_TMP << 12);
+             x87_exponent(s, TCG_REG_TMP, 20, 11, 2, 2032);
++            l->odd = x87_branch(s, COND_HI);
+         }
+-        l->odd = x87_branch(s, COND_HI);
+         break;
+ 
+     case INDEX_op_x87_ld32:
+         desc = a2;
+         vfp_out(s, COND_AL, VFP_VMOV_SR | a1 << 12);
+-        x87_exponent(s, a1, 23, 8, 1, 253);
++        x87_exponent_single(s, a1, false);
+         vfp_out(s, COND_AL, VFP_VCVT_DS | encode_vd(a0));
+-        l->odd = x87_branch(s, COND_HI);
++        l->odd = x87_branch(s, COND_EQ);
+         break;
+ 
+     case INDEX_op_x87_ld64:
+@@ -202,8 +215,8 @@ static void tcg_out_x87(TCGContext *s, TCGOpcode opc, const TCGArg *args)
+         desc = a2;
+         vfp_out(s, COND_AL, VFP_VCVT_SD | encode_vm(a1));
+         vfp_out(s, COND_AL, VFP_VMOV_RS | a0 << 12);
+-        x87_exponent(s, a0, 23, 8, 2, 252);
+-        l->odd = x87_branch(s, COND_HI);
++        x87_exponent_single(s, a0, true);
++        l->odd = x87_branch(s, COND_EQ);
+         break;
+ 
+     case INDEX_op_x87_st64:
+-- 
+2.43.0
+
