@@ -1,5 +1,5 @@
 import re
-g=open('/tmp/g.html').read(); css=g[g.index('<style>'):g.index('</style>')+8].replace('#2b2140','#13353a').replace('#e9e3f5','#d9ecec').replace('#d6cdea','#c3dcdc').replace('#c0392b','#b8562b')
+g=open('docs/guide/index.html').read(); css=g[g.index('<style>'):g.index('</style>')+8]
 def box(k,t): return '<div class="box %s"><b class="label">%s</b>%s</div>'%(k,dict(tip='TIP',rem='REMEMBER',warn='WARNING',tech='TECHNICAL STUFF')[k] if k!='try' else 'TRY IT',t)
 def fig(n,alt,cap): return '<figure><img src="images/%s.png" alt="%s"><figcaption>%s</figcaption></figure>'%(n,alt,cap)
 def table(h,rows): return '<table>\n<tr>'+''.join('<th>%s</th>'%x for x in h)+'</tr>\n'+'\n'.join('<tr>'+''.join('<td>%s</td>'%c for c in r)+'</tr>' for r in rows)+'\n</table>'
@@ -18,7 +18,7 @@ ch('What QEMU does',
  p('QEMU is a PC made of software. It has a processor, memory, discs, a graphics card, a sound card and a network card, all pretend, and it shows its screen in a window on the RISC OS desktop. You put a disc image in it, switch it on, and whatever is on the disc starts up as it would on a real PC of the 1990s.',
    'This guide calls that pretend PC <b>a computer</b>, as QEMU\'s own windows do. You can set up as many as you like, each with its own settings and discs.'),
  h('What you can do with it'),
- ul('<b>Run Windows 95</b> and its programs in a window or on the full screen.','<b>Play games</b> of that time, including Direct3D games through an emulated 3dfx Voodoo card.','<b>Hear them:</b> there\'s a Sound Blaster 16.','<b>Go online:</b> the computer shares your machine\'s network connection.','<b>Keep working:</b> with MWC, the computer runs on your machine\'s other processor cores and leaves the desktop\'s core free.'),
+ ul('<b>Run Windows 95</b> and its programs in a window or on the full screen.','<b>Play games</b> of that time, including Direct3D games.','<b>Hear them:</b> there\'s a Sound Blaster 16.','<b>Go online:</b> the computer shares your machine\'s network connection.','<b>Keep working:</b> with MWC, the computer runs on your machine\'s other processor cores and leaves the desktop\'s core free.'),
  h('What you need'),
  table(['You need','Because'],[
   ['RISC OS 5 on a Raspberry Pi 4 or an ARMX6','They are the machines it has been tried on. The Pi 4 is much the faster (%s).'%C(15)],
@@ -63,9 +63,9 @@ ch('Finding your way round Choices',
   ['Processor','What the computer believes it has: a 486, Pentium, Pentium II or Pentium III. It doesn\'t change the speed. Pentium suits Windows 95.'],
   ['Memory','64 MB is plenty for Windows 95. It comes out of your machine\'s free memory while the computer is on.'],
   ['Start from','Hard disc, CD or floppy: which one is tried first.'],
-  ['Card','Cirrus Logic 5446, which Windows 95 has a driver for, or a plain VGA card.'],
+  ['Card','Cirrus Logic 5446, which Windows 95 has a driver for, a plain VGA card, or RISC3D GFX, for 3D games (%s).'%C(11)],
   ['Size, Full screen','How large the screen is shown (%s).'%C(7)],
-  ['3dfx Voodoo card','A second graphics card, for 3D games only (%s).'%C(11)],
+  ['3dfx Voodoo card','A second graphics card, for 3D games only (%s). Not needed with RISC3D GFX.'%C(11)],
   ['Draw 3D with the GPU','Lets your machine\'s graphics processor draw for the 3dfx card. Leave it on.'],
   ['Sound Blaster 16, Queue','The sound card, and how much sound is kept ready (%s).'%C(9)],
   ['Network card','The network card (%s).'%C(10)],
@@ -180,17 +180,31 @@ ch('The network',
  box('rem','Browsers from the 1990s can\'t open most of today\'s web sites, which are secured in ways they don\'t know. <code>http://frogfind.com</code> is made for them.'),
  box('warn','Windows 95 has had no security fixes for a very long time. Don\'t type passwords into it, or use it for anything private.'),
  box('tech','The computer\'s address is 10.0.2.15, and 10.0.2.2 is your own machine. Addresses are given out by QEMU, and connections leave through RISC OS\'s own sockets, so nothing needs setting up. <code>ping</code> may not work beyond your machine.')),
-ch('Games and the 3dfx card',
+ch('Games and 3D cards',
  p('Most games of the time draw everything with the processor, and need nothing special. Age of Empires and Age of Empires II are like that.'),
  fig('age','Age of Empires in a window','Age of Empires: up to about 65 frames a second on a Raspberry Pi 4.'),
  fig('age2','Age of Empires II in a window','Age of Empires II, at 1024x768.'),
- p('Others can use a 3D card. Tick <b>3dfx Voodoo card</b> in Choices to add one. It works beside the ordinary graphics card, as the real ones did: Windows uses the ordinary card, and a game takes over the screen with the 3dfx when it starts.'),
- h('Setting it up'),
+ p('Others can use a 3D card. There are two to choose from, and one is enough:'),
+ table(['','RISC3D GFX','3dfx Voodoo'],[
+  ['For','Direct3D games, up to DirectX 7','Direct3D games, and those made for 3dfx (Glide)'],
+  ['Its driver','Supplied, for Windows 95','3dfx\'s own, which isn\'t supplied'],
+  ['The desktop','It draws that too, in up to 16 million colours','The ordinary card still draws it'],
+  ['Speed','The faster one','Slower: the computer\'s processor does more of the work']]),
+ h('RISC3D GFX'),
+ p('This card isn\'t a copy of a real one. Its driver hands a game\'s triangles straight to QEMU, which draws them with your machine\'s graphics processor.'),
+ steps('Shut the computer down. In Choices, set <b>Card</b> to <b>RISC3D GFX</b> and start it again.','Windows finds a <b>Standard PCI Graphics Adapter</b>. Press <b>Next</b>: the driver\'s disc is already in the floppy drive, unless you\'ve put another there.','When it has found <b>RISC3D GFX</b>, press <b>Finish</b>. If it asks for the disc, press <b>OK</b>, type <code>a:\\</code> and press <b>OK</b> again.','Say <b>Yes</b> to restarting.','Install DirectX 7 or the version that came with the game. Then choose Direct3D in the game\'s own settings.'),
+ fig('choices-card','The Card menu in Choices','Choosing the card.'),
+ fig('gfx-found','Windows has found the RISC3D GFX driver','Windows has found the driver.'),
+ fig('populous-gfx','Populous drawn by RISC3D GFX','Populous: The Beginning, drawn by RISC3D GFX.'),
+ box('rem','A game has to use Direct3D for the card to help it. Choose 65,536 colours or more: 3D doesn\'t work in 256.'),
+ box('tech','The driver works in Windows 95; it should in Windows 98, but hasn\'t been tried there. Transforming and lighting are left to Direct3D, in the computer. There are no compressed textures, stencils or bump maps.'),
+ h('The 3dfx Voodoo card'),
+ p('Tick <b>3dfx Voodoo card</b> in Choices to add it. It works beside the ordinary graphics card, as the real ones did: Windows uses the ordinary card, and a game takes over the screen with the 3dfx when it starts.'),
  steps('Shut the computer down, tick <b>3dfx Voodoo card</b> and start it again. Windows finds new hardware.','Give it 3dfx\'s own driver for a Voodoo 1. It isn\'t supplied. Version 3.01.00 works in Windows 95.','Install DirectX if the game needs it. Most come with it.','Choose the 3dfx or Direct3D version in the game\'s own settings.'),
  box('rem','Windows goes on naming the Cirrus Logic card as its display. That\'s right: the 3dfx card only does 3D.'),
  fig('populous','Populous drawn by the processor','Populous: The Beginning, drawn by the computer\'s processor.'),
  fig('populous-3dfx','Populous drawn by the 3dfx card','The same place drawn by the 3dfx card, with smoother textures.'),
- box('tip','The 3dfx version looks better, but it isn\'t always faster. Populous runs at about 27 frames a second drawn by the processor and 19 with the card, because working out the 3D shapes costs more than drawing them. Try both.')),
+ box('tip','A game\'s 3D version looks better, but it isn\'t always faster. On a Raspberry Pi 4, Populous draws about 27 frames a second by the processor, 27 with RISC3D GFX and 20 with the 3dfx card. Try both.')),
 ch('Several computers',
  p('You can have more than one computer on at a time, if you have the memory. Each is a program of its own, with its own window and icon.',
    'Two computers can\'t have the same hard disc at once. To have two alike, make a copy of the disc image and use <b>Copy</b> in Choices.'),
@@ -212,7 +226,8 @@ ch('How fast is it?',
   ['Age of Empires, battle, 800x600','48-65 frames a second','5-9'],
   ['Age of Empires II, town, 1024x768','39-47','about 5'],
   ['Populous, village, 640x480','27','4-5'],
-  ['The same, with the 3dfx card','19','3']]),
+  ['The same, with RISC3D GFX','27-28','4'],
+  ['The same, with the 3dfx card','20','3']]),
  p('So a Pi 4 plays games of about 1997 to 1999 well. The ARMX6 runs Windows and ordinary programs, but is too slow for games like these.'),
  h('Making it faster'),
  ul('Use <b>MWC</b> and <b>RISC3D</b>. MWC doesn\'t make the computer itself much faster, but it keeps it from holding up your desktop, and the other way round.','Leave <b>Fast floating point</b> ticked.','Choose a smaller screen or fewer details in the game.','Turn off the game\'s music: working it out can take a quarter of the processor\'s time.'))])
@@ -237,7 +252,7 @@ ch('Ten things for experienced users',
   '<b>Options:</b> the box takes QEMU\'s own options, as described at <code>www.qemu.org/docs</code>. They\'re added after the ones from the window.',
   '<b>A whole command line:</b> <code>!QEMU -m 64 ...</code> in an Obey file uses only what you give it. File names are in Unix form there: <code>/SDFS::Name.$/PC/disc.qcow2</code>.',
   '<b>Settings</b> are one text file for each computer in <code>&lt;Choices$Write&gt;.QEMU.Machines</code>.',
-  '<b>What runs where:</b> the emulated processor, the devices and discs, and the 3dfx card each have a thread. MWC runs them on the other cores; only the window and the operating system\'s own calls need core 0.',
+  '<b>What runs where:</b> the emulated processor, the devices and discs, and the 3D card each have a thread. MWC runs them on the other cores; only the window and the operating system\'s own calls need core 0.',
   '<b>Floating point:</b> sums in single and double precision go straight to the ARM\'s VFP. Anything unusual (infinities, extended precision, odd rounding) is done exactly, in software.',
   '<b>The Windows 95 delay loop:</b> QEMU makes an empty <code>LOOP</code> take 20 billionths of a second a turn at first. <code>QEMU$LoopTime</code> changes that; 0 turns it off.',
   '<b>Disc writes:</b> <code>QEMU$DiscDelay</code> is how long small ones may wait, in thousandths of a second. 1000 if not set, 0 for none.',
@@ -248,7 +263,7 @@ ch('Ten things for experienced users',
 appendix='''<h2 class="part" id="appA">Appendix: keys, mouse and menus</h2>
 
 '''+h('In a computer\'s window')+table(['Do this','And'],[['Select','Gives the computer the pointer'],['Menu','Takes the pointer back and opens the menu'],['<kbd>Shift</kbd>+<kbd>F11</kbd>','Full screen and back'],['Drop an ISO or floppy image on it','Puts it in the drive'],['Close','Hides the window; the computer keeps running']])+h('On the icon bar')+table(['Do this','And'],[['Select on the plain QEMU icon','Opens Choices'],['Select on a computer\'s icon','Shows its window'],['Menu on either','Opens its menu']])+h('Menus')+table(['Menu','Items'],[['QEMU\'s icon','Info, Help..., User guide, Start, Choices..., Quit'],['A computer\'s icon','Info, Help..., User guide, Choices..., Quit'],['A computer\'s window','Full screen, Size, Eject, Send Ctrl-Alt-Delete, Pause, Press power button, Reset..., Switch off...']])+h('In Choices')+table(['Key','Does'],[['<kbd>Return</kbd>','Start'],['<kbd>Escape</kbd>','Cancel']])+'''
-<p class="small">QEMU is by Fabrice Bellard and the QEMU team. The RISC OS port, the Choices window and the 3dfx card\'s OpenGL drawing are &copy; 2026 Andrew Youll; written with Claude as a coding assistant. Windows, Internet Explorer and Age of Empires are Microsoft\'s, Populous is Electronic Arts\', and 3dfx and Voodoo were 3dfx Interactive\'s. They\'re shown here running on QEMU, and none is supplied with it.</p>'''
+<p class="small">QEMU is by Fabrice Bellard and the QEMU team. The RISC OS port, the Choices window the RISC3D GFX card and the 3dfx card\'s OpenGL drawing are &copy; 2026 Andrew Youll; written with Claude as a coding assistant. Windows, Internet Explorer and Age of Empires are Microsoft\'s, Populous is Electronic Arts\', and 3dfx and Voodoo were 3dfx Interactive\'s. They\'re shown here running on QEMU, and none is supplied with it.</p>'''
 
 intro=p('QEMU lets your RISC OS computer be a PC as well. Windows 95 and the games and programs of its time run in a window on your desktop, beside everything else.','You don\'t need to know how PCs work inside. If you can drag a file and follow a set-up program, you can use it.')+h('About this guide')+p('The guide comes with QEMU: choose <b>User guide</b> from the menu on its icon bar icon, and it opens in your web browser. The file is <code>!QEMU.Guide.index/html</code>, if you\'d rather open it yourself.','You don\'t need to read it in order. If you already have a disc image with Windows on it, read %s and then go to %s.'%(C(3),C(5)),'The pictures are of QEMU on a Raspberry Pi 4 and an ARMX6.')+h('This is a beta')+p('This is the second public version, beta 2. It has only been used in earnest with Windows 95, on those two machines. Where something hasn\'t been tried, this guide says so.')+h('What we assume you know')+p('The three mouse buttons (<b>Select</b> on the left, <b>Menu</b> in the middle, <b>Adjust</b> on the right), how to drag files, and that you have your own copy of the system you want to run.')+h('The boxes in this guide')+box('tip','A quicker or easier way to do something.')+box('rem','Worth keeping in mind.')+box('warn','Get this wrong and you could lose work.')+box('tech','How it works underneath. You can skip these.')+box('try','A short exercise to do as you read.')
 
@@ -286,7 +301,7 @@ html='''<!DOCTYPE html>
 </body>
 </html>
 '''%(css,toc,intro,body,appendix)
-open('/work/guide/index.html','w').write(html)
+open('docs/guide/index.html','w').write(html)
 ids=set(re.findall(r'id="([^"]+)"',html)); print('bad links',[x for x in re.findall(r'href="#([^"]+)"',html) if x not in ids]); print(len(html), [ (k,ct) for _,_,_,cs in parts for k,ct,_ in cs])
 import os
-im=set(re.findall(r'images/([a-z0-9-]+\.png)',html)); print('missing',im-set(os.listdir('images')),'unused',set(os.listdir('images'))-im)
+im=set(re.findall(r'images/([a-z0-9-]+\.png)',html)); print('missing',im-set(os.listdir('docs/guide/images')),'unused',set(os.listdir('docs/guide/images'))-im)

@@ -11,7 +11,7 @@
 - **PCs from a 486 to a Pentium III,** as many as you like, set up in a Choices window.
 - **Windows 95 unchanged:** no "Windows protection error" on a fast processor, and no patch needed.
 - **Uses the other cores:** with [MWC](https://github.com/adyoull/riscos-mwc) the PC runs beside the desktop. It works on one core too.
-- **Graphics** through [RISC3D](https://github.com/adyoull/riscos-risc3d), with an emulated 3dfx Voodoo card for Direct3D.
+- **Graphics** through [RISC3D](https://github.com/adyoull/riscos-risc3d), and a graphics card of our own for Direct3D games, RISC3D GFX, with its Windows 95 driver. There's an emulated 3dfx Voodoo card too.
 - **Sound** (Sound Blaster 16), **networking,** and CDs and floppies dropped on the window.
 
 No operating system is supplied: you need your own.
@@ -26,6 +26,7 @@ Beta 2 with Windows 95, MWC 1.24 and RISC3D. Games are in frames a second, with 
 | Age of Empires, battle, 800x600 | 48-65 (50-54) | 5-9 |
 | Age of Empires II, town, 1024x768 | 39-47 (35-39) | 5 |
 | Populous: The Beginning, 640x480 | 27 (20) | 4-5 (3) |
+| Populous, Direct3D on RISC3D GFX (since beta 2) | 27-28 | 4 |
 | Populous, Direct3D on the 3dfx card | 19 (15) | 3 (2) |
 
 ## Requirements
@@ -51,9 +52,10 @@ It installs from its own CD: see Chapter 5 of the user guide. Most Windows 95 CD
 
 | | |
 |---|---|
-| `patches/` | the port: 47 patches on QEMU v10.2.0 |
+| `patches/` | the port: 49 patches on QEMU v10.2.0 |
 | `app/!QEMU` | the application, without its two programs and the guide |
 | `docs/guide/` | the user guide; `art/guide.py` makes it |
+| `windows/risc3d-gfx/` | the RISC3D GFX card's Windows driver |
 | `seabios/` | one correction to SeaBIOS 1.17.0 (the clock was wrong after 21:51), and the configuration |
 | `slirp/`, `glib-patches/` | changes to libslirp 4.7.0, GLib 2.80.0, pixman 0.42.2 and zlib 1.3.1 |
 | `build/`, `tests/`, `art/` | build scripts, tests and profiling tools, icons |
@@ -70,6 +72,8 @@ cd q-v10.2.0
 git am ../riscos-qemu/patches/*.patch
 ```
 
+The RISC3D GFX driver's disc is already in `app/!QEMU/Drivers`; `windows/risc3d-gfx/mk.sh` makes it.
+
 Then run `build/cfgm.sh`, `ninja qemu-system-i386`, and `build/front.sh` for the Choices window. Strip the program and name it `qemu-i386`, type &E1F.
 
 ## Problems
@@ -78,6 +82,6 @@ Please open an issue, and attach `<Wimp$ScrapDir>.qemulog`.
 
 ## Licence and credits
 
-GPL version 2, as QEMU: see `LICENSE`, and `app/!QEMU/Licences` for the rest. QEMU is by Fabrice Bellard and the QEMU team. The 3dfx card's emulation is based on Aaron Giles's, from MAME by way of DOSBox-X.
+GPL version 2, as QEMU: see `LICENSE`, and `app/!QEMU/Licences` for the rest. QEMU is by Fabrice Bellard and the QEMU team. The 3dfx card's emulation is based on Aaron Giles's, from MAME by way of DOSBox-X. The RISC3D GFX driver has Jaroslav Hensl's VMDISP9x and Michal Necasek's BOXV9x in it.
 
 I've used AI to help with this. The code, build scripts and documentation were written with Anthropic's Claude as a coding assistant. I set the direction and made the decisions, and I review what goes into the repository.

@@ -29,7 +29,7 @@ Set QEMU$Args %*0
 | --- Memory -----------------------------------------------------------
 | The program is in the WimpSlot; the emulated computer's memory goes in a
 | dynamic area, "QEMU Heap".
-WimpSlot -min 21700K -max 21700K
+WimpSlot -min 22300K -max 22300K
 
 | A log in <Wimp$ScrapDir>.qemulog; "off" for none.
 Set QEMU$Log /|<Wimp$ScrapDir>/qemulog

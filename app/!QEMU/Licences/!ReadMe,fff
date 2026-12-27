@@ -10,6 +10,7 @@ The RISC OS port      GPL 2 or later. (C) 2026 Andrew Youll
 The 3D card           GPL 2 or later, (C) 2026 Andrew Youll; its registers
                       and software drawing are Aaron Giles's, BSD 3-clause:
                       Voodoo
+The RISC3D GFX card   GPL 2 or later, (C) 2026 Andrew Youll
 GLib 2.80, libintl    LGPL 2.1 or later: LGPL2-1
 libslirp 4.7.0        BSD 3-clause: libslirp
 pixman 0.42.2         MIT: pixman
@@ -27,6 +28,11 @@ bios-256k             SeaBIOS 1.17.0 with one correction, LGPL 3: LGPL3 and
                       GPL3
 vgabios-...           SeaVGABIOS, from SeaBIOS: the same
 kvmvapic, linuxboot   parts of QEMU, GPL 2
+
+Drivers.RISC3DGFX is a floppy disc with the RISC3D GFX card's driver for
+Windows 95 and 98: GPL 2 or later, (C) 2026 Andrew Youll, with VMDISP9x in it
+(MIT; Jaroslav Hensl, Michal Necasek and others). Its licences are on the
+disc.
 
 The source of all this, with the changes made for RISC OS, is given out
 wherever this program is: qemu-src-... beside QEMU-....zip.

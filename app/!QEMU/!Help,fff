@@ -60,11 +60,14 @@ While a PC is on
 Windows 95 and 98
   Windows 95 needs no changes for a fast processor. 64 MB suits it.
   Graphics     Cirrus Logic 5446: Windows 95 has a driver for it.
+               RISC3D GFX: for Direct3D games. Windows finds its driver on
+               the disc that's already in the floppy drive.
   Sound        Sound Blaster 16.
   Network      AMD PCnet. Set TCP/IP to get its address by itself. The PC can
                reach the internet and your network; nothing can reach it from
                outside. "ping" beyond this computer may not work.
-  3D games     tick the 3dfx Voodoo card. It works beside the Cirrus, which
+  3D games     choose the RISC3D GFX card. Or tick the 3dfx Voodoo card, for
+               games that need one. It works beside the Cirrus, which
                still draws the desktop, so Windows goes on naming the Cirrus
                as its display. The PC needs 3dfx's own driver, which isn't
                supplied: version 3.01.00 works in Windows 95.
@@ -81,7 +84,8 @@ Speed, with MWC 1.24 and RISC3D. Games in frames a second.
   Age of Empires, battle, 800x600             48-65            5-9
   Age of Empires II, town, 1024x768           39-47            5
   Populous: The Beginning, village            27               4-5
-  The same, Direct3D on the 3dfx card         19               3
+  The same, Direct3D on RISC3D GFX            27-28            4
+  The same, Direct3D on the 3dfx card         20               3
 
 Known problems
   - The ARMX6 is too slow for these games.

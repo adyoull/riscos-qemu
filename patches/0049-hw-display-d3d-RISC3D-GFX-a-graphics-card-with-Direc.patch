@@ -1,0 +1,3715 @@
+From c91f73e63b5bbd1aed7e75d033cfec93553cbec9 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 12:28:37 +0000
+Subject: [PATCH 49/49] hw/display/d3d: RISC3D GFX, a graphics card with
+ Direct3D for Windows 95
+
+With our own display driver in the guest (windows/risc3d-gfx beside the
+patches), each of Direct3D's command buffers arrives with one OUT, and a
+thread of its own draws it with OpenGL. DirectDraw's copies and fills are done
+here too. A program that locks the picture gets a window on it, so that
+reading or writing a few pixels doesn't fetch all of it.
+
+It's in Choices as a card, with its driver's disc in the floppy drive unless
+another is there.
+---
+ hw/display/Kconfig             |    5 +
+ hw/display/d3d/d3d-gl.c        | 1736 ++++++++++++++++++++++++++++++++
+ hw/display/d3d/d3d.c           | 1671 ++++++++++++++++++++++++++++++
+ hw/display/d3d/d3d.h           |   67 ++
+ hw/display/d3d/meson.build     |    5 +
+ hw/display/meson.build         |    1 +
+ hw/display/vga.c               |    5 +
+ hw/display/vga_int.h           |    1 +
+ ui/riscos-front/front.c        |    7 +-
+ ui/riscos-front/machine.c      |   32 +-
+ ui/riscos-front/test-machine.c |    2 +
+ 11 files changed, 3527 insertions(+), 5 deletions(-)
+ create mode 100644 hw/display/d3d/d3d-gl.c
+ create mode 100644 hw/display/d3d/d3d.c
+ create mode 100644 hw/display/d3d/d3d.h
+ create mode 100644 hw/display/d3d/meson.build
+
+diff --git a/hw/display/Kconfig b/hw/display/Kconfig
+index 78ab9d8..cfee5e6 100644
+--- a/hw/display/Kconfig
++++ b/hw/display/Kconfig
+@@ -43,6 +43,11 @@ config VOODOO
+     depends on PCI
+     select VGA
+ 
++config D3D
++    bool
++    default y
++    depends on ISA_BUS && VOODOO
++
+ config VGA_PCI
+     bool
+     default y if PCI_DEVICES
+diff --git a/hw/display/d3d/d3d-gl.c b/hw/display/d3d/d3d-gl.c
+new file mode 100644
+index 0000000..47dd82f
+--- /dev/null
++++ b/hw/display/d3d/d3d-gl.c
+@@ -0,0 +1,1736 @@
++/*
++ * Direct3D for a Windows 95 or 98 guest: drawing with OpenGL.
++ *
++ * A thread of its own goes through Direct3D's command buffers (the DirectX 7
++ * driver interface's DrawPrimitives2) and turns them into OpenGL, with a
++ * shader made for each way of blending textures that's met.
++ *
++ * Pictures have their first row first, as in the guest's memory, so OpenGL's
++ * idea of up is the screen's down, and of front the other side.
++ *
++ * Needs OpenGL 2.0 with framebuffer objects.
++ *
++ * Copyright (C) 2026 Andrew Youll
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/host-utils.h"
++#include "qemu/settings.h"
++#include "qemu/thread.h"
++#include "qemu/error-report.h"
++#include "qemu/bswap.h"
++#include "qemu/neon-loops.h"
++#define EGL_EGLEXT_PROTOTYPES 1
++#include <EGL/egl.h>
++#include <EGL/eglext.h>
++#include <GL/gl.h>
++#include <GL/glext.h>
++#include <math.h>
++#include "d3d.h"
++
++#ifdef __riscos__
++extern void (*rop_before_quit)(void);   /* ui/riscos-present.c */
++static void (*quit_before)(void);
++#endif
++
++#define JOBS 256
++
++/* Render states */
++enum {
++    RS_TEXTURE = 1, RS_ADDRESS = 3, RS_ZENABLE = 7, RS_SHADE = 9, RS_ZWRITE = 14, RS_ALPHATEST = 15,
++    RS_FILL = 8, RS_MAG = 17, RS_MIN = 18, RS_SRC = 19, RS_DEST = 20, RS_MAPBLEND = 21, RS_CULL = 22, RS_ZFUNC = 23,
++    RS_REF = 24, RS_AFUNC = 25, RS_BLEND = 27, RS_FOG = 28, RS_SPECULAR = 29, RS_FOGCOLOUR = 34,
++    RS_FOGTABLE = 35, RS_FOGSTART = 36, RS_FOGEND = 37, RS_FOGDENSITY = 38, RS_KEYED = 41, RS_ADDRESSU = 44,
++    RS_ADDRESSV = 45, RS_ZBIAS = 47, RS_FACTOR = 60
++};
++/* Texture stage states */
++enum {
++    TS_MAP = 0, TS_COP, TS_CARG1, TS_CARG2, TS_AOP, TS_AARG1, TS_AARG2, TS_COORD = 11, TS_ADDRESS,
++    TS_ADDRESSU, TS_ADDRESSV, TS_MAG = 16, TS_MIN, TS_MIP, TS_BIAS, TS_MAXLEVEL,
++    TS_OLD_BLEND = 31           /* ours: DirectX 5's D3DTBLEND, or 0 */
++};
++
++D3DContext d3g_ctx[MAX_CTX];
++int64_t d3g_us_wait;
++
++static struct {
++    QemuThread thread;
++    QemuMutex lock;
++    QemuCond todo, done;
++    Job job[JOBS];
++    unsigned put, take, shows, shown;
++    bool started, stop, failed, ready;
++    uint32_t *pic[2];
++    int newest, pw, ph;
++    unsigned serial;
++    unsigned n_flat, n_tri, n_draw, n_tex, n_write, n_over, n_read, n_show, n_job;
++    int64_t us_gl, us_read;
++} q;
++
++/* ---- the emulated CPU's side --------------------------------------------- */
++
++static void wait_until(unsigned take)
++{
++    int64_t t;
++
++    qemu_mutex_lock(&q.lock);
++    if ((int)(q.take - take) < 0 && !q.failed) {
++        t = g_get_monotonic_time();
++        while ((int)(q.take - take) < 0) {
++            qemu_cond_wait(&q.done, &q.lock);
++        }
++        d3g_us_wait += g_get_monotonic_time() - t;
++    }
++    qemu_mutex_unlock(&q.lock);
++}
++
++Job *d3g_new(int op)
++{
++    Job *j;
++
++    wait_until(q.put - (JOBS - 1));
++    j = &q.job[q.put % JOBS];
++    memset(j, 0, sizeof *j);
++    j->op = op;
++    return j;
++}
++
++void d3g_send(Job *j)
++{
++    qemu_mutex_lock(&q.lock);
++    q.put++;
++    if (j->op == C_SHOW) {
++        q.shows++;
++    }
++    qemu_cond_signal(&q.todo);
++    qemu_mutex_unlock(&q.lock);
++}
++
++void d3g_finish(void)
++{
++    wait_until(q.put);
++}
++
++void d3g_limit_shows(int n)
++{
++    int64_t t = g_get_monotonic_time();
++
++    qemu_mutex_lock(&q.lock);
++    while ((int)(q.shows - q.shown) > n && !q.failed) {
++        qemu_cond_wait(&q.done, &q.lock);
++    }
++    qemu_mutex_unlock(&q.lock);
++    d3g_us_wait += g_get_monotonic_time() - t;
++}
++
++bool d3g_frame(unsigned *serial, int w, int h, void *dest, int pitch)
++{
++    int y;
++    bool ok = false;
++
++    qemu_mutex_lock(&q.lock);
++    if (q.serial != *serial && q.pw == w && q.ph == h) {
++        for (y = 0; y < h; y++) {
++            memcpy((char *)dest + y * pitch, q.pic[q.newest] + y * w, w * 4);
++        }
++        *serial = q.serial;
++        ok = true;
++    }
++    qemu_mutex_unlock(&q.lock);
++    return ok;
++}
++
++unsigned d3g_flips;
++
++void d3g_statistics(char *buf, size_t size, int ms)
++{
++    unsigned n = MAX(d3g_flips, 1);
++
++    snprintf(buf, size, "%.1f pictures a second; each %u triangles in %u draws (%u flat), %u batches, %u textures, "
++             "%u boxes written, %u over, %u read; %.1f ms drawing, %.1f ms reading back, %.1f ms the PC waited",
++             d3g_flips * 1000.0 / ms, q.n_tri / n, q.n_draw / n, q.n_flat / n, q.n_job / n, q.n_tex / n, q.n_write / n, q.n_over / n,
++             q.n_read / n, q.us_gl / 1000.0 / n, q.us_read / 1000.0 / n, d3g_us_wait / 1000.0 / n);
++    d3g_flips = q.n_flat = q.n_tri = q.n_draw = q.n_job = q.n_tex = q.n_write = q.n_over = q.n_read = q.n_show = 0;
++    q.us_gl = q.us_read = d3g_us_wait = 0;
++}
++
++/* ---- the drawing thread -------------------------------------------------- */
++
++#define GL_FUNCS(X)                                                     \
++    X(PFNGLCREATESHADERPROC, CreateShader)                              \
++    X(PFNGLSHADERSOURCEPROC, ShaderSource)                              \
++    X(PFNGLCOMPILESHADERPROC, CompileShader)                            \
++    X(PFNGLGETSHADERIVPROC, GetShaderiv)                                \
++    X(PFNGLGETSHADERINFOLOGPROC, GetShaderInfoLog)                      \
++    X(PFNGLCREATEPROGRAMPROC, CreateProgram)                            \
++    X(PFNGLATTACHSHADERPROC, AttachShader)                              \
++    X(PFNGLDELETESHADERPROC, DeleteShader)                              \
++    X(PFNGLBINDATTRIBLOCATIONPROC, BindAttribLocation)                  \
++    X(PFNGLLINKPROGRAMPROC, LinkProgram)                                \
++    X(PFNGLGETPROGRAMIVPROC, GetProgramiv)                              \
++    X(PFNGLGETPROGRAMINFOLOGPROC, GetProgramInfoLog)                    \
++    X(PFNGLUSEPROGRAMPROC, UseProgram)                                  \
++    X(PFNGLGETUNIFORMLOCATIONPROC, GetUniformLocation)                  \
++    X(PFNGLUNIFORM1IPROC, Uniform1i)                                    \
++    X(PFNGLUNIFORM4FPROC, Uniform4f)                                    \
++    X(PFNGLVERTEXATTRIBPOINTERPROC, VertexAttribPointer)                \
++    X(PFNGLVERTEXATTRIB4FPROC, VertexAttrib4f)                          \
++    X(PFNGLENABLEVERTEXATTRIBARRAYPROC, EnableVertexAttribArray)        \
++    X(PFNGLDISABLEVERTEXATTRIBARRAYPROC, DisableVertexAttribArray)      \
++    X(PFNGLACTIVETEXTUREPROC, ActiveTexture)                            \
++    X(PFNGLBLENDFUNCSEPARATEPROC, BlendFuncSeparate)                    \
++    X(PFNGLGENBUFFERSPROC, GenBuffers)                                  \
++    X(PFNGLBINDBUFFERPROC, BindBuffer)                                  \
++    X(PFNGLBUFFERDATAPROC, BufferData)                                  \
++    X(PFNGLGENFRAMEBUFFERSPROC, GenFramebuffers)                        \
++    X(PFNGLDELETEFRAMEBUFFERSPROC, DeleteFramebuffers)                  \
++    X(PFNGLBINDFRAMEBUFFERPROC, BindFramebuffer)                        \
++    X(PFNGLFRAMEBUFFERTEXTURE2DPROC, FramebufferTexture2D)              \
++    X(PFNGLGENRENDERBUFFERSPROC, GenRenderbuffers)                      \
++    X(PFNGLDELETERENDERBUFFERSPROC, DeleteRenderbuffers)                \
++    X(PFNGLBINDRENDERBUFFERPROC, BindRenderbuffer)                      \
++    X(PFNGLRENDERBUFFERSTORAGEPROC, RenderbufferStorage)                \
++    X(PFNGLFRAMEBUFFERRENDERBUFFERPROC, FramebufferRenderbuffer)        \
++    X(PFNGLCHECKFRAMEBUFFERSTATUSPROC, CheckFramebufferStatus)
++
++#define X(t, n) static t p##n;
++GL_FUNCS(X)
++#undef X
++
++typedef struct {
++    GLuint tex, fbo, depth;
++    int w, h, levels, fmt;
++    int z;                      /* attached to its fbo; -1 none */
++    bool target, keyed, alpha;
++    uint32_t key_rgb;
++    uint32_t par[6];
++    bool par_set;
++} Obj;
++
++typedef struct {
++    uint32_t op[2][6];          /* a stage's six, and whether it's on */
++    uint32_t on, flags, afunc, fog;
++} Key;
++#define K_SPECULAR  1
++#define K_KEYED     2
++#define K_UNKEYED   4           /* it has a key that isn't to be used, and no other alpha */
++#define K_WHOLE     8           /* no alpha but the key's */
++
++enum { U_SIZE, U_FACTOR, U_FOG, U_FOGP, U_REF, U_KEY, U_N };
++static const char *const u_names[U_N] = { "size", "factor", "fogc", "fogp", "ref", "key" };
++
++typedef struct {
++    Key key;
++    GLuint prog;
++    GLint u[U_N];
++    unsigned lru;
++} Shader;
++#define SHADERS 128
++
++static struct {
++    EGLDisplay dpy;
++    EGLContext ctx;
++    EGLSurface surf;
++    Obj o[MAX_SURFS];
++    Shader sh[SHADERS];
++    int nsh;
++    unsigned lru;
++    GLuint prog, vbo;
++    int bound;                  /* the surface drawn on */
++    uint16_t by_handle[65536];  /* the guest's names for them: the number + 1 */
++    float clear_z[MAX_SURFS];   /* a depth buffer's fill, from before it was used; or -1 */
++    const uint8_t *all;         /* this job's vertices */
++    uint32_t nall;
++    GByteArray *flat;           /* vertices for flat shading */
++    uint32_t *rd;
++    size_t rd_size;
++    int since;                  /* draws since the GPU was started */
++    size_t new_tex;             /* bytes of textures since it was last idle */
++    uint16_t *idx;
++    int nidx, max;
++    int prim;                   /* 3 triangles, 2 lines, 1 points */
++    uint32_t attr;              /* arrays that are on */
++} g;
++
++static GLuint compile(GLenum type, const char *src)
++{
++    GLuint s = pCreateShader(type);
++    GLint ok = 0;
++
++    pShaderSource(s, 1, &src, NULL);
++    pCompileShader(s);
++    pGetShaderiv(s, GL_COMPILE_STATUS, &ok);
++    if (!ok) {
++        char log[1000] = "";
++        pGetShaderInfoLog(s, sizeof log, NULL, log);
++        error_report("d3d: shader: %s\n%s", log, src);
++    }
++    return s;
++}
++
++#define VAR_DECLS "varying vec4 col;\nvarying vec4 spec;\nvarying vec2 t0;\nvarying vec2 t1;\nvarying float dep;\n"
++
++static const char vertex_source[] =
++    "#version 120\n"
++    "attribute vec4 a_pos;\nattribute vec4 a_col;\nattribute vec4 a_spec;\nattribute vec2 a_t0;\nattribute vec2 a_t1;\n"
++    "uniform vec4 size;\n"
++    VAR_DECLS
++    "void main() {\n"
++    "  float w = a_pos.w > 0.0 ? 1.0 / a_pos.w : 1.0;\n"
++    "  float z = clamp(a_pos.z - size.z, 0.0, 1.0);\n"
++    "  gl_Position = vec4((a_pos.xy + 0.5) * size.xy - 1.0, z * 2.0 - 1.0, 1.0) * w;\n"
++    "  col = a_col.bgra; spec = a_spec.bgra; t0 = a_t0; t1 = a_t1; dep = z;\n"
++    "}\n";
++
++static void argument(GString *s, const char *name, uint32_t a, int stage)
++{
++    static const char *const from[] = { "dif", "cur", NULL, "factor", "spe" };
++
++    g_string_append_printf(s, "  %s = %s;\n", name, (a & 15) == 2 ? (stage ? "tx1" : "tx0") :
++                           (a & 15) < 5 ? from[a & 15] : "vec4(1.0)");
++    if (a & 0x20) {
++        g_string_append_printf(s, "  %s = vec4(%s.a);\n", name, name);
++    }
++    if (a & 0x10) {
++        g_string_append_printf(s, "  %s = vec4(1.0) - %s;\n", name, name);
++    }
++}
++
++/* What a stage's operation makes of a and b, all four of it */
++static const char *operation(uint32_t op, int stage)
++{
++    switch (op) {
++    case 2: return "a";
++    case 3: return "b";
++    case 4: return "a * b";
++    case 5: return "a * b * 2.0";
++    case 6: return "a * b * 4.0";
++    case 7: return "a + b";
++    case 8: return "a + b - 0.5";
++    case 9: return "(a + b - 0.5) * 2.0";
++    case 10: return "a - b";
++    case 11: return "a + b - a * b";
++    case 12: return "mix(b, a, dif.a)";
++    case 13: return stage ? "mix(b, a, tx1.a)" : "mix(b, a, tx0.a)";
++    case 14: return "mix(b, a, factor.a)";
++    case 15: return stage ? "a + b * (1.0 - tx1.a)" : "a + b * (1.0 - tx0.a)";
++    case 16: return "mix(b, a, cur.a)";
++    case 18: return "a + a.a * b";
++    case 19: return "a * b + a.a";
++    case 20: return "(1.0 - a.a) * b + a";
++    case 21: return "(1.0 - a) * b + a.a";
++    case 24: return "vec4(dot(a.rgb - 0.5, b.rgb - 0.5) * 4.0)";
++    default: return "cur";
++    }
++}
++
++static char *fragment_source(const Key *k)
++{
++    static const char *const drop[9] = {
++        NULL, "true", "c.a >= ref.x", "abs(c.a - ref.x) > 0.002", "c.a > ref.x + 0.002", "c.a <= ref.x + 0.002",
++        "abs(c.a - ref.x) < 0.002", "c.a < ref.x - 0.002", NULL
++    };
++    GString *s = g_string_new("#version 120\n" VAR_DECLS
++        "uniform sampler2D tex0, tex1;\nuniform vec4 factor, fogc, fogp, ref, key;\n"
++        "void main() {\n  vec4 dif = clamp(col, 0.0, 1.0), spe = clamp(spec, 0.0, 1.0);\n"
++        "  vec4 cur = dif, tx0 = vec4(1.0), tx1 = vec4(1.0), a, b, c;\n");
++    int i;
++
++    for (i = 0; i < 2; i++) {
++        const uint32_t *o = k->op[i];
++
++        if (!(k->on >> i & 1)) {
++            break;
++        }
++        if (k->on >> (i + 2) & 1) {
++            g_string_append_printf(s, "  tx%d = texture2D(tex%d, t%d);\n", i, i, i);
++            if (k->flags & K_KEYED && i == 0) {
++                g_string_append(s, "  if (tx0.a < 0.5) discard;\n");
++                if (k->flags & K_WHOLE) {       /* nothing of the key at the edges */
++                    g_string_append(s, "  tx0 = vec4(tx0.rgb / tx0.a, 1.0);\n");
++                }
++            } else if (k->flags & K_UNKEYED && i == 0) {
++                g_string_append(s, "  tx0 = vec4(tx0.rgb + key.rgb * (1.0 - tx0.a), 1.0);\n");
++            }
++        }
++        argument(s, "a", o[1], i);
++        argument(s, "b", o[2], i);
++        g_string_append_printf(s, "  c = %s;\n", operation(o[0], i));
++        if (o[3] != 1) {
++            argument(s, "a", o[4], i);
++            argument(s, "b", o[5], i);
++            g_string_append_printf(s, "  c.a = (%s).a;\n", operation(o[3], i));
++        } else {
++            g_string_append(s, "  c.a = cur.a;\n");
++        }
++        g_string_append(s, "  cur = clamp(c, 0.0, 1.0);\n");
++    }
++    g_string_append(s, "  c = cur;\n");
++    if (k->afunc && k->afunc < 9 && drop[k->afunc]) {
++        g_string_append_printf(s, "  if (%s) discard;\n", drop[k->afunc]);
++    }
++    if (k->flags & K_SPECULAR) {
++        g_string_append(s, "  c.rgb = min(c.rgb + spe.rgb, 1.0);\n");
++    }
++    switch (k->fog) {
++    case 0:
++        break;
++    case 1:                     /* the vertices' own, in specular's alpha */
++        g_string_append(s, "  c.rgb = mix(fogc.rgb, c.rgb, spe.a);\n");
++        break;
++    case 2:                     /* D3DFOG_EXP and EXP2, by depth, then linear */
++        g_string_append(s, "  c.rgb = mix(fogc.rgb, c.rgb, clamp(exp(-fogp.z * dep), 0.0, 1.0));\n");
++        break;
++    case 3:
++        g_string_append(s, "  a.x = fogp.z * dep;\n  c.rgb = mix(fogc.rgb, c.rgb, clamp(exp(-a.x * a.x), 0.0, 1.0));\n");
++        break;
++    default:
++        g_string_append(s, "  c.rgb = mix(fogc.rgb, c.rgb, clamp((fogp.y - dep) * fogp.w, 0.0, 1.0));\n");
++        break;
++    }
++    g_string_append(s, "  gl_FragColor = c;\n}\n");
++    return g_string_free(s, FALSE);
++}
++
++static void use_program(GLuint p)
++{
++    if (g.prog != p) {
++        pUseProgram(p);
++        g.prog = p;
++    }
++}
++
++static Shader *find_shader(const Key *k)
++{
++    static const char *const names[5] = { "a_pos", "a_col", "a_spec", "a_t0", "a_t1" };
++    Shader *s;
++    GLuint a, b;
++    GLint ok = 0;
++    char *src;
++    int i, old = 0;
++
++    for (i = 0; i < g.nsh; i++) {
++        if (!memcmp(&g.sh[i].key, k, sizeof *k)) {
++            g.sh[i].lru = ++g.lru;
++            return &g.sh[i];
++        }
++        if ((int)(g.sh[i].lru - g.sh[old].lru) < 0) {
++            old = i;
++        }
++    }
++    s = &g.sh[g.nsh < SHADERS ? g.nsh++ : old];
++    s->key = *k;
++    s->lru = ++g.lru;
++    src = fragment_source(k);
++    if (qemu_setting("D3DShaders")) {
++        fprintf(stderr, "----\n%s", src);
++    }
++    s->prog = pCreateProgram();
++    a = compile(GL_VERTEX_SHADER, vertex_source);
++    b = compile(GL_FRAGMENT_SHADER, src);
++    g_free(src);
++    pAttachShader(s->prog, a);
++    pAttachShader(s->prog, b);
++    for (i = 0; i < 5; i++) {
++        pBindAttribLocation(s->prog, i, names[i]);
++    }
++    pLinkProgram(s->prog);
++    pDeleteShader(a);
++    pDeleteShader(b);
++    pGetProgramiv(s->prog, GL_LINK_STATUS, &ok);
++    if (!ok) {
++        char log[1000] = "";
++        pGetProgramInfoLog(s->prog, sizeof log, NULL, log);
++        error_report("d3d: link: %s", log);
++    }
++    use_program(s->prog);
++    for (i = 0; i < U_N; i++) {
++        s->u[i] = pGetUniformLocation(s->prog, u_names[i]);
++    }
++    pUniform1i(pGetUniformLocation(s->prog, "tex0"), 0);
++    pUniform1i(pGetUniformLocation(s->prog, "tex1"), 1);
++    return s;
++}
++
++/* ---- surfaces ---- */
++
++static void forget(Obj *o)
++{
++    if (o->fbo) {
++        pDeleteFramebuffers(1, &o->fbo);
++    }
++    if (o->tex) {
++        glDeleteTextures(1, &o->tex);
++    }
++    if (o->depth) {
++        pDeleteRenderbuffers(1, &o->depth);
++    }
++    memset(o, 0, sizeof *o);
++    o->z = -1;
++    g.bound = -1;
++}
++
++static void clear(int flags, uint32_t colour, float depth, int x0, int y0, int x1, int y1);
++
++/* Draw on surface I, with depth Z */
++static bool to_target(int i, int z, int w, int h)
++{
++    Obj *o, *d;
++
++    if (i < 0) {
++        return false;
++    }
++    o = &g.o[i];
++    if (!o->fbo || o->w != w || o->h != h) {
++        forget(o);
++        o->w = w;
++        o->h = h;
++        o->levels = 1;
++        o->target = true;
++        pActiveTexture(GL_TEXTURE0);
++        glGenTextures(1, &o->tex);
++        glBindTexture(GL_TEXTURE_2D, o->tex);
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, NULL);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++        pGenFramebuffers(1, &o->fbo);
++        pBindFramebuffer(GL_FRAMEBUFFER, o->fbo);
++        pFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, o->tex, 0);
++        g.bound = -1;
++    }
++    if (g.bound != i) {
++        pBindFramebuffer(GL_FRAMEBUFFER, o->fbo);
++        glViewport(0, 0, w, h);
++        g.bound = i;
++    }
++    if (z >= 0 && o->z != z) {
++        d = &g.o[z];
++        if (!d->depth || d->w != w || d->h != h) {
++            forget(d);
++            g.bound = i;
++            d->w = w;
++            d->h = h;
++            pGenRenderbuffers(1, &d->depth);
++            pBindRenderbuffer(GL_RENDERBUFFER, d->depth);
++            pRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
++        }
++        pFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, d->depth);
++        o->z = z;
++        if (g.clear_z[z] >= 0) {
++            clear(2, 0, g.clear_z[z], 0, 0, w, h);
++            g.clear_z[z] = -1;
++        }
++        if (pCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
++            warn_report_once("d3d: framebuffer %dx%d: 0x%x", w, h, pCheckFramebufferStatus(GL_FRAMEBUFFER));
++        }
++    }
++    return true;
++}
++
++static uint32_t *room(size_t n)
++{
++    if (g.rd_size < n) {
++        g_free(g.rd);
++        g.rd = g_malloc(n);
++        g.rd_size = n;
++    }
++    return g.rd;
++}
++
++/* N pixels of format FMT to A, R, G, B */
++static void widen(uint32_t *d, const void *p, int fmt, int n, bool keyed, uint32_t key)
++{
++    const uint16_t *h = p;
++    const uint32_t *w = p;
++    const uint8_t *b = p;
++    uint32_t c;
++    int i;
++
++    for (i = 0; i < n; i++) {
++        switch (fmt) {
++        case F_565:
++            c = h[i];
++            d[i] = 0xff000000 | (c & 0xf800) << 8 | (c & 0xe000) << 3 | (c & 0x7e0) << 5 | (c & 0x600) >> 1 |
++                   (c & 0x1f) << 3 | (c & 0x1c) >> 2;
++            break;
++        case F_1555:
++        case F_X555:
++            c = h[i];
++            d[i] = (fmt == F_X555 || c & 0x8000 ? 0xff000000 : 0) | (c & 0x7c00) << 9 | (c & 0x7000) << 4 |
++                   (c & 0x3e0) << 6 | (c & 0x380) << 1 | (c & 0x1f) << 3 | (c & 0x1c) >> 2;
++            break;
++        case F_4444:
++        case F_X444:
++            c = h[i];
++            d[i] = ((c & 0xf000) << 12 | (c & 0xf00) << 8 | (c & 0xf0) << 4 | (c & 0xf)) * 17;
++            if (fmt == F_X444) {
++                d[i] |= 0xff000000;
++            }
++            break;
++        case F_8888:
++            c = d[i] = w[i];
++            break;
++        case F_X888:
++            c = w[i] & 0xffffff;
++            d[i] = c | 0xff000000;
++            break;
++        case F_888:
++            c = b[3 * i] | b[3 * i + 1] << 8 | b[3 * i + 2] << 16;
++            d[i] = c | 0xff000000;
++            break;
++        case F_L8:
++            c = b[i];
++            d[i] = c * 0x10101 | 0xff000000;
++            break;
++        default:
++            c = b[i];
++            d[i] = c << 24 | 0xffffff;
++            break;
++        }
++        if (keyed && c == key) {
++            d[i] = 0;
++        }
++    }
++}
++
++void d3g_widen(uint32_t *d, const void *p, int fmt, int n)
++{
++    widen(d, p, fmt, n, false, 0);
++}
++
++static int bytes_of(int fmt)
++{
++    return fmt == F_8888 || fmt == F_X888 ? 4 : fmt == F_888 ? 3 : fmt == F_L8 || fmt == F_A8 ? 1 : 2;
++}
++
++static void gl_texture(Job *j)
++{
++    Obj *o = &g.o[j->surf];
++    const char *p = j->data;
++    int i, w = j->w, h = j->h, levels = 1;
++
++    if (o->target) {
++        forget(o);              /* it was drawn on; now the guest has written it */
++    }
++    if (o->tex && (o->w != w || o->h != h || o->levels != j->levels)) {
++        forget(o);
++    }
++    pActiveTexture(GL_TEXTURE0);
++    if (!o->tex) {
++        glGenTextures(1, &o->tex);
++        o->z = -1;
++    }
++    glBindTexture(GL_TEXTURE_2D, o->tex);
++    o->w = w;
++    o->h = h;
++    o->levels = j->levels;
++    o->fmt = j->fmt;
++    o->keyed = j->keyed;
++    o->key_rgb = j->key_rgb;
++    o->alpha = j->fmt == F_1555 || j->fmt == F_4444 || j->fmt == F_8888 || j->fmt == F_A8;
++    o->alpha &= !j->opaque;
++    o->par_set = false;
++    g.by_handle[j->handle] = j->surf + 1;
++    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
++    /* A game's first picture can bring a thousand of them. OpenGL keeps a copy
++       of each until the GPU has it, and the GPU's memory isn't large. */
++    g.new_tex += w * h * 4;
++    if (g.new_tex > 4 << 20) {
++        glFinish();
++        g.new_tex = 0;
++    }
++    for (i = 0; i < j->levels; i++) {
++        uint32_t *d = room(w * h * 4);
++
++        widen(d, p, j->fmt, w * h, j->keyed, j->key);
++        glTexImage2D(GL_TEXTURE_2D, i, GL_RGBA8, w, h, 0, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, d);
++        p += w * h * bytes_of(j->fmt);
++        levels = i + 1;
++        w = MAX(w / 2, 1);
++        h = MAX(h / 2, 1);
++    }
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, levels - 1);
++    g_free(j->data);
++    q.n_tex++;
++}
++
++static void gl_write(Job *j)
++{
++    int w = j->x1 - j->x0, h = j->y1 - j->y0;
++    uint32_t *d = room(w * h * 4);
++
++    if (to_target(j->surf, -1, j->w, j->h)) {
++        widen(d, j->data, j->fmt, w * h, false, 0);
++        pActiveTexture(GL_TEXTURE0);
++        glBindTexture(GL_TEXTURE_2D, g.o[j->surf].tex);
++        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
++        glTexSubImage2D(GL_TEXTURE_2D, 0, j->x0, j->y0, w, h, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, d);
++        q.n_write++;
++    }
++    g_free(j->data);
++}
++
++static void gl_read(Job *j)
++{
++    int64_t t = g_get_monotonic_time();
++    int w = j->x1 - j->x0, h = j->y1 - j->y0, x, y;
++    uint32_t *s = room(w * h * 4);
++
++    if (!to_target(j->surf, -1, j->w, j->h)) {
++        return;
++    }
++    glPixelStorei(GL_PACK_ALIGNMENT, 4);
++    glReadPixels(j->x0, j->y0, w, h, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, s);
++    for (y = 0; y < h; y++, s += w) {
++        uint8_t *d = j->to + (j->y0 + y) * j->pitch + j->x0 * bytes_of(j->fmt);
++        uint16_t *d16 = (uint16_t *)d;
++
++        if (bytes_of(j->fmt) == 4) {
++            memcpy(d, s, w * 4);
++        } else if (j->fmt == F_565) {
++#ifdef __arm__
++            if (neon_loops()) {
++                neon_8888_to_565(d16, s, w);
++                continue;
++            }
++#endif
++            for (x = 0; x < w; x++) {
++                d16[x] = (s[x] >> 8 & 0xf800) | (s[x] >> 5 & 0x7e0) | (s[x] >> 3 & 0x1f);
++            }
++        } else if (j->fmt == F_1555 || j->fmt == F_X555) {
++            for (x = 0; x < w; x++) {
++                d16[x] = (s[x] >> 16 & 0x8000) | (s[x] >> 9 & 0x7c00) | (s[x] >> 6 & 0x3e0) | (s[x] >> 3 & 0x1f);
++            }
++        }
++    }
++    q.n_read++;
++    q.us_read += g_get_monotonic_time() - t;
++}
++
++static void gl_show(Job *j)
++{
++    int64_t t = g_get_monotonic_time();
++    int i = !q.newest;
++
++    if (!to_target(j->surf, -1, j->w, j->h)) {
++        return;
++    }
++    if (q.pw != j->w || q.ph != j->h) {
++        qemu_mutex_lock(&q.lock);
++        g_free(q.pic[0]);
++        g_free(q.pic[1]);
++        q.pic[0] = g_malloc0(j->w * j->h * 4);
++        q.pic[1] = g_malloc0(j->w * j->h * 4);
++        q.pw = j->w;
++        q.ph = j->h;
++        qemu_mutex_unlock(&q.lock);
++    }
++    glPixelStorei(GL_PACK_ALIGNMENT, 4);
++    glReadPixels(0, 0, j->w, j->h, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, q.pic[i]);
++    qemu_mutex_lock(&q.lock);
++    q.newest = i;
++    q.serial++;
++    qemu_mutex_unlock(&q.lock);
++    g.since = 0;
++    g.new_tex = 0;
++    q.us_read += g_get_monotonic_time() - t;
++    q.n_show++;
++}
++
++static void clear(int flags, uint32_t colour, float depth, int x0, int y0, int x1, int y1)
++{
++    glEnable(GL_SCISSOR_TEST);
++    glScissor(x0, y0, MAX(x1 - x0, 0), MAX(y1 - y0, 0));
++    glColorMask(1, 1, 1, 1);
++    glDepthMask(1);
++    glClearColor((colour >> 16 & 255) / 255.0f, (colour >> 8 & 255) / 255.0f, (colour & 255) / 255.0f,
++                 (colour >> 24) / 255.0f);
++    glClearDepth(CLAMP(depth, 0.0f, 1.0f));
++    glClear((flags & 1 ? GL_COLOR_BUFFER_BIT : 0) | (flags & 2 ? GL_DEPTH_BUFFER_BIT : 0));
++    glDisable(GL_SCISSOR_TEST);
++}
++
++static void gl_clear(Job *j)
++{
++    uint32_t c;
++
++    if (j->flags & 2) {
++        int i;
++
++        /* a depth surface by itself: through what it's attached to */
++        for (i = 0; i < MAX_SURFS; i++) {
++            if (g.o[i].fbo && g.o[i].z == j->z && g.o[i].w == j->w && g.o[i].h == j->h) {
++                to_target(i, j->z, j->w, j->h);
++                clear(2, 0, j->depth, j->x0, j->y0, j->x1, j->y1);
++                return;
++            }
++        }
++        g.clear_z[j->z] = j->depth;     /* when there's something to draw on */
++        return;
++    }
++    if (to_target(j->surf, -1, j->w, j->h)) {
++        widen(&c, &j->colour, j->fmt, 1, false, 0);
++        clear(1, c, 0, j->x0, j->y0, j->x1, j->y1);
++    }
++}
++
++/* ---- drawing ---- */
++
++static void new_context(D3DContext *c)
++{
++    int i;
++
++    memset(c, 0, sizeof *c);
++    c->rt = c->z = -1;
++    c->rs[RS_ZENABLE] = 1;
++    c->rs[RS_SHADE] = 2;
++    c->rs[RS_ZWRITE] = 1;
++    c->rs[RS_SRC] = 2;
++    c->rs[RS_DEST] = 1;
++    c->rs[RS_CULL] = 3;
++    c->rs[RS_ZFUNC] = 4;
++    c->rs[RS_AFUNC] = 8;
++    c->rs[RS_FACTOR] = 0xffffffff;
++    for (i = 0; i < 8; i++) {
++        c->tss[i][TS_COP] = i ? 1 : 4;
++        c->tss[i][TS_AOP] = i ? 1 : 2;
++        c->tss[i][TS_CARG1] = c->tss[i][TS_AARG1] = 2;
++        c->tss[i][TS_CARG2] = c->tss[i][TS_AARG2] = 1;
++        c->tss[i][TS_COORD] = i;
++        c->tss[i][TS_ADDRESSU] = c->tss[i][TS_ADDRESSV] = 1;
++        c->tss[i][TS_MAG] = c->tss[i][TS_MIN] = c->tss[i][TS_MIP] = 1;
++    }
++}
++
++/* DirectX 5's states for the one texture, as stage 0's */
++static void set_render_state(D3DContext *c, uint32_t n, uint32_t v)
++{
++    uint32_t *t = c->tss[0];
++
++    if (n >= 256) {
++        return;
++    }
++    c->rs[n] = v;
++    switch (n) {
++    case RS_TEXTURE:
++        t[TS_MAP] = v;
++        break;
++    case RS_ADDRESS:
++        t[TS_ADDRESSU] = t[TS_ADDRESSV] = v;
++        break;
++    case RS_ADDRESSU:
++        t[TS_ADDRESSU] = v;
++        break;
++    case RS_ADDRESSV:
++        t[TS_ADDRESSV] = v;
++        break;
++    case RS_MAG:
++        t[TS_MAG] = v == 1 ? 1 : 2;
++        break;
++    case RS_MIN:
++        t[TS_MIN] = v == 1 || v == 3 || v == 5 ? 1 : 2;
++        t[TS_MIP] = v < 3 ? 1 : v < 5 ? 2 : 3;
++        break;
++    case RS_MAPBLEND:
++        t[TS_OLD_BLEND] = v;
++        c->tss[1][TS_COP] = 1;
++        break;
++    }
++}
++
++static void set_stage_state(D3DContext *c, uint32_t s, uint32_t n, uint32_t v)
++{
++    if (s < 8 && n < 31) {
++        c->tss[s][n] = v;
++        if (n == TS_ADDRESS) {
++            c->tss[s][TS_ADDRESSU] = c->tss[s][TS_ADDRESSV] = v;
++        } else if (n >= TS_COP && n <= TS_AARG2) {
++            c->tss[s][TS_OLD_BLEND] = 0;
++        }
++    }
++}
++
++static void old_blend(uint32_t mode, bool tex, bool alpha, uint32_t *o)
++{
++    static const uint8_t as[9][6] = {
++        /* colour op, a, b, alpha op, a, b: 2 texture, 1 current */
++        { 4, 2, 1, 2, 2, 1 }, { 2, 2, 1, 2, 2, 1 }, { 4, 2, 1, 2, 2, 1 }, { 13, 2, 1, 3, 2, 1 },
++        { 4, 2, 1, 4, 2, 1 }, { 13, 2, 1, 3, 2, 1 }, { 4, 2, 1, 2, 2, 1 }, { 2, 2, 1, 2, 2, 1 },
++        { 7, 2, 1, 3, 2, 1 }
++    };
++    int i;
++
++    for (i = 0; i < 6; i++) {
++        o[i] = as[mode < 9 ? mode : 2][i];
++    }
++    if (!tex) {
++        o[0] = o[3] = 3;        /* the vertices' colour */
++    } else if (!alpha && o[3] == 2) {
++        o[3] = 3;
++    }
++}
++
++static GLenum factor(uint32_t f)
++{
++    switch (f) {
++    case 1: return GL_ZERO;
++    case 3: return GL_SRC_COLOR;
++    case 4: return GL_ONE_MINUS_SRC_COLOR;
++    case 5: case 12: return GL_SRC_ALPHA;
++    case 6: case 13: return GL_ONE_MINUS_SRC_ALPHA;
++    case 7: return GL_DST_ALPHA;
++    case 8: return GL_ONE_MINUS_DST_ALPHA;
++    case 9: return GL_DST_COLOR;
++    case 10: return GL_ONE_MINUS_DST_COLOR;
++    case 11: return GL_SRC_ALPHA_SATURATE;
++    default: return GL_ONE;
++    }
++}
++
++static GLenum wrap(uint32_t a)
++{
++    return a == 2 ? GL_MIRRORED_REPEAT : a == 3 || a == 4 ? GL_CLAMP_TO_EDGE : GL_REPEAT;
++}
++
++static void bind_texture(int unit, Obj *o, const uint32_t *t)
++{
++    float bias = ldl_le_p(&t[TS_BIAS]) ? *(const float *)&t[TS_BIAS] : 0;
++    uint32_t par[6] = { t[TS_ADDRESSU], t[TS_ADDRESSV], t[TS_MAG], t[TS_MIN], t[TS_MIP], t[TS_BIAS] };
++    bool lin = t[TS_MIN] >= 2, mip = t[TS_MIP] >= 2 && o->levels > 1;
++
++    pActiveTexture(GL_TEXTURE0 + unit);
++    glBindTexture(GL_TEXTURE_2D, o->tex);
++    if (o->par_set && !memcmp(par, o->par, sizeof par)) {
++        return;
++    }
++    memcpy(o->par, par, sizeof par);
++    o->par_set = true;
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap(par[0]));
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap(par[1]));
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, par[2] >= 2 ? GL_LINEAR : GL_NEAREST);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, !mip ? (lin ? GL_LINEAR : GL_NEAREST) :
++                    par[4] == 2 ? (lin ? GL_LINEAR_MIPMAP_NEAREST : GL_NEAREST_MIPMAP_NEAREST) :
++                    (lin ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_LINEAR));
++    if (mip) {
++        glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, bias);
++    }
++}
++
++static float float_of(uint32_t v)
++{
++    union { uint32_t u; float f; } x = { v };
++
++    return x.f;
++}
++
++static void colour_uniform(GLint u, uint32_t c)
++{
++    if (u >= 0) {
++        pUniform4f(u, (c >> 16 & 255) / 255.0f, (c >> 8 & 255) / 255.0f, (c & 255) / 255.0f, (c >> 24) / 255.0f);
++    }
++}
++
++static void set_up(D3DContext *c, const Job *j, uint32_t fvf)
++{
++    const uint32_t *rs = c->rs;
++    Key k = { 0 };
++    Shader *s;
++    int i, w = g.o[g.bound].w, h = g.o[g.bound].h;
++    uint32_t src = rs[RS_SRC], dst = rs[RS_DEST], key = 0;
++
++    for (i = 0; i < 2; i++) {
++        const uint32_t *t = c->tss[i];
++        int n = t[TS_MAP] < ARRAY_SIZE(g.by_handle) ? g.by_handle[t[TS_MAP]] - 1 : -1;
++        Obj *o = n >= 0 && g.o[n].tex ? &g.o[n] : NULL;
++
++        if (i == 0 && t[TS_OLD_BLEND]) {
++            old_blend(t[TS_OLD_BLEND], o, o && o->alpha, k.op[0]);
++        } else {
++            memcpy(k.op[i], &t[TS_COP], sizeof k.op[i]);
++            if (k.op[i][0] <= 1) {
++                memset(k.op[i], 0, sizeof k.op[i]);
++                break;
++            }
++            if (!o && i == 0 && k.op[0][1] == 2) {
++                /* no texture: the vertices' colour */
++                k.op[0][0] = 3;
++                k.op[0][3] = 3;
++            }
++        }
++        k.on |= 1 << i;
++        if (o) {
++            k.on |= 4 << i;
++            bind_texture(i, o, t);
++            if (i == 0 && o->keyed && rs[RS_KEYED]) {
++                k.flags |= K_KEYED | (o->alpha ? 0 : K_WHOLE);
++            } else if (i == 0 && o->keyed && !o->alpha) {
++                k.flags |= K_UNKEYED;
++                key = o->key_rgb;
++            }
++        }
++    }
++    if (rs[RS_SPECULAR] && fvf & 0x80) {
++        k.flags |= K_SPECULAR;
++    }
++    if (rs[RS_ALPHATEST]) {
++        k.afunc = rs[RS_AFUNC];
++    }
++    if (rs[RS_FOG]) {
++        k.fog = rs[RS_FOGTABLE] ? 1 + rs[RS_FOGTABLE] : fvf & 0x80 ? 1 : 0;
++    }
++    s = find_shader(&k);
++    use_program(s->prog);
++    pUniform4f(s->u[U_SIZE], 2.0f / w, 2.0f / h, rs[RS_ZBIAS] * (1.0f / 65536), 0);
++    colour_uniform(s->u[U_FACTOR], rs[RS_FACTOR]);
++    colour_uniform(s->u[U_FOG], rs[RS_FOGCOLOUR]);
++    colour_uniform(s->u[U_KEY], key);
++    if (s->u[U_FOGP] >= 0) {
++        float a = float_of(rs[RS_FOGSTART]), b = float_of(rs[RS_FOGEND]);
++        pUniform4f(s->u[U_FOGP], a, b, float_of(rs[RS_FOGDENSITY]), b != a ? 1 / (b - a) : 0);
++    }
++    if (s->u[U_REF] >= 0) {
++        pUniform4f(s->u[U_REF], (rs[RS_REF] & 255) / 255.0f, 0, 0, 0);
++    }
++    glColorMask(1, 1, 1, 0);
++    if (rs[RS_ZENABLE] && g.o[g.bound].z >= 0) {
++        glEnable(GL_DEPTH_TEST);
++        glDepthFunc(GL_NEVER + ((rs[RS_ZFUNC] - 1) & 7));
++        glDepthMask(!!rs[RS_ZWRITE]);
++    } else {
++        glDisable(GL_DEPTH_TEST);
++    }
++    if (rs[RS_BLEND]) {
++        glEnable(GL_BLEND);
++        if (src == 12 || src == 13) {
++            dst = src == 12 ? 6 : 5;
++        }
++        pBlendFuncSeparate(factor(src), factor(dst), GL_ZERO, GL_ONE);
++    } else {
++        glDisable(GL_BLEND);
++    }
++    if (rs[RS_CULL] >= 2) {
++        glEnable(GL_CULL_FACE);
++        glCullFace(rs[RS_CULL] == 2 ? GL_FRONT : GL_BACK);
++    } else {
++        glDisable(GL_CULL_FACE);
++    }
++}
++
++static void array(int i, int n, GLenum type, bool norm, uint32_t stride, uint32_t o)
++{
++    if (!(g.attr >> i & 1)) {
++        pEnableVertexAttribArray(i);
++        g.attr |= 1 << i;
++    }
++    pVertexAttribPointer(i, n, type, norm, stride, (void *)(uintptr_t)o);
++}
++
++static void no_array(int i, float a, float b, float c, float d)
++{
++    if (g.attr >> i & 1) {
++        pDisableVertexAttribArray(i);
++        g.attr &= ~(1 << i);
++    }
++    pVertexAttrib4f(i, a, b, c, d);
++}
++
++/* Where things are in a vertex: only those already transformed */
++static bool layout(const D3DContext *c, uint32_t fvf, uint32_t stride, uint32_t base)
++{
++    uint32_t o = base + 16, tex = fvf >> 8 & 15, i;
++
++    if ((fvf & 0xe) != 4) {
++        warn_report_once("d3d: vertices of type %x aren't done", fvf);
++        return false;
++    }
++    array(0, 4, GL_FLOAT, false, stride, base);
++    if (fvf & 0x20) {
++        o += 4;
++    }
++    if (fvf & 0x40) {
++        array(1, 4, GL_UNSIGNED_BYTE, true, stride, o);
++        o += 4;
++    } else {
++        no_array(1, 1, 1, 1, 1);
++    }
++    if (fvf & 0x80) {
++        array(2, 4, GL_UNSIGNED_BYTE, true, stride, o);
++        o += 4;
++    } else {
++        no_array(2, 0, 0, 0, 0);
++    }
++    for (i = 0; i < 2; i++) {
++        uint32_t n = c->tss[i][TS_COORD] & 0xffff;
++
++        if (tex) {
++            array(3 + i, 2, GL_FLOAT, false, stride, o + 8 * MIN(n, tex - 1));
++        } else {
++            no_array(3 + i, 0, 0, 0, 1);
++        }
++    }
++    return true;
++}
++
++/* Where the colours are in a vertex; and how many bytes of them */
++static uint32_t colours(uint32_t fvf, uint32_t *n)
++{
++    *n = (fvf & 0x40 ? 4 : 0) + (fvf & 0x80 ? 4 : 0);
++    return 16 + (fvf & 0x20 ? 4 : 0);
++}
++
++/* Do any of these triangles have corners of different colours? Most games that
++   ask for flat shading give all three the same. */
++static bool uneven(const Job *j)
++{
++    uint32_t n, at = colours(j->fvf, &n), stride = j->stride;
++    const uint8_t *v = g.all + at;
++    int i;
++
++    for (i = 0; i + 2 < g.nidx; i += 3) {
++        const uint8_t *a = v + MIN(g.idx[i], g.nall - 1) * stride;
++
++        if (memcmp(a, v + MIN(g.idx[i + 1], g.nall - 1) * stride, n) ||
++            memcmp(a, v + MIN(g.idx[i + 2], g.nall - 1) * stride, n)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++/*
++ * Flat shading: all of a triangle has its first vertex's colours. So each gets
++ * three vertices of its own.
++ */
++static void draw_flat(D3DContext *c, const Job *j)
++{
++    uint32_t stride = j->stride, n, at = colours(j->fvf, &n);
++    static GLuint vbo;
++    uint8_t *d;
++    int i;
++
++    if (!g.flat) {
++        g.flat = g_byte_array_new();
++        pGenBuffers(1, &vbo);
++    }
++    g_byte_array_set_size(g.flat, g.nidx * stride);
++    for (i = 0, d = g.flat->data; i < g.nidx; i++, d += stride) {
++        memcpy(d, g.all + MIN(g.idx[i], g.nall - 1) * stride, stride);
++        if (i % 3) {
++            memcpy(d + at, d + at - (i % 3) * stride, n);
++        }
++    }
++    pBindBuffer(GL_ARRAY_BUFFER, vbo);
++    pBufferData(GL_ARRAY_BUFFER, g.nidx * stride, g.flat->data, GL_STREAM_DRAW);
++    layout(c, j->fvf, stride, 0);
++    glDrawArrays(GL_TRIANGLES, 0, g.nidx);
++    pBindBuffer(GL_ARRAY_BUFFER, g.vbo);
++    layout(c, j->fvf, stride, 0);
++}
++
++/* The triangles' sides or corners alone. (Not glPolygonMode: the ARMX6's GPU
++   doesn't have it, and Mesa fills them.) */
++static void outline(int fill)
++{
++    uint16_t *d;
++    int i, k, n = g.nidx / 3;
++
++    g.prim = fill;
++    if (fill == 2) {
++        if (n * 6 > g.max) {
++            g.max = n * 6;
++            g.idx = g_realloc(g.idx, g.max * 2);
++        }
++        for (i = n - 1; i >= 0; i--) {
++            uint16_t v[3] = { g.idx[3 * i], g.idx[3 * i + 1], g.idx[3 * i + 2] };
++
++            for (k = 0, d = g.idx + 6 * i; k < 3; k++) {
++                *d++ = v[k];
++                *d++ = v[(k + 1) % 3];
++            }
++        }
++        g.nidx = n * 6;
++    }
++}
++
++static void flush(D3DContext *c, const Job *j)
++{
++    if (g.nidx && g.prim == 3 && (c->rs[RS_FILL] == 1 || c->rs[RS_FILL] == 2)) {
++        outline(c->rs[RS_FILL]);
++    }
++    if (g.nidx) {
++        set_up(c, j, j->fvf);
++        if (c->rs[RS_SHADE] == 1 && g.prim == 3 && j->fvf & 0xc0 && uneven(j)) {
++            q.n_flat++;
++            draw_flat(c, j);
++        } else {
++            glDrawElements(g.prim == 3 ? GL_TRIANGLES : g.prim == 2 ? GL_LINES : GL_POINTS, g.nidx,
++                           GL_UNSIGNED_SHORT, g.idx);
++        }
++        q.n_draw++;
++        g.since++;
++        if (g.prim == 3) {
++            q.n_tri += g.nidx / 3;
++        }
++        g.nidx = 0;
++    }
++}
++
++static uint16_t *indices(D3DContext *c, const Job *j, int prim, int n)
++{
++    if (g.nidx && g.prim != prim) {
++        flush(c, j);
++    }
++    g.prim = prim;
++    if (g.nidx + n > g.max) {
++        g.max = MAX(g.max * 2, g.nidx + n + 1024);
++        g.idx = g_realloc(g.idx, g.max * 2);
++    }
++    g.nidx += n;
++    return g.idx + g.nidx - n;
++}
++
++/* A strip's or a fan's triangles, their vertices from AT or in order. The one
++   that flat shading goes by is first. */
++static void strip_or_fan(D3DContext *c, const Job *j, bool fan, int n, int base, const uint8_t *at)
++{
++    uint16_t *d = indices(c, j, 3, n * 3);
++    int i, k;
++
++    for (i = 0; i < n; i++, d += 3) {
++        int v[3] = { fan ? i + 1 : i, i + 1, i + 2 };
++
++        if (fan) {
++            v[1] = i + 2;
++            v[2] = 0;
++        } else if (i & 1) {
++            v[1] = i + 2;
++            v[2] = i + 1;
++        }
++        for (k = 0; k < 3; k++) {
++            d[k] = base + (at ? lduw_le_p(at + 2 * v[k]) : v[k]);
++        }
++    }
++}
++
++/* ---- sets of states: Direct3D records some, and later names them ---- */
++
++typedef struct {
++    uint32_t stage, n, v;               /* stage 8: a render state */
++} State;
++
++static GHashTable *sets;                /* of GArrays of State */
++static GArray *recording;
++static uint32_t recording_as;
++
++static uint32_t set_name(const D3DContext *c, uint32_t handle)
++{
++    return (c - d3g_ctx) << 24 | (handle & 0xffffff);
++}
++
++static void put_state(D3DContext *c, const Job *j, uint32_t stage, uint32_t n, uint32_t v)
++{
++    if (stage == 8) {
++        if (n < 256 && c->rs[n] != v) {
++            flush(c, j);
++        }
++        set_render_state(c, n, v);
++    } else if (stage < 8 && n < 31 && (c->tss[stage][n] != v || c->tss[stage][TS_OLD_BLEND])) {
++        flush(c, j);
++        set_stage_state(c, stage, n, v);
++        if (n == TS_COORD && g.nall) {
++            layout(c, j->fvf, j->stride, 0);
++        }
++    }
++}
++
++static void state(D3DContext *c, const Job *j, uint32_t stage, uint32_t n, uint32_t v)
++{
++    if (recording) {
++        State s = { stage, n, v };
++
++        g_array_append_val(recording, s);
++    } else {
++        put_state(c, j, stage, n, v);
++    }
++}
++
++static void state_set(D3DContext *c, const Job *j, uint32_t op, uint32_t handle, uint32_t type)
++{
++    gpointer name = GUINT_TO_POINTER(set_name(c, handle));
++    GArray *a;
++    State *s;
++    int i, k;
++
++    if (!sets) {
++        sets = g_hash_table_new_full(NULL, NULL, NULL, (GDestroyNotify)g_array_unref);
++    }
++    a = g_hash_table_lookup(sets, name);
++    switch (op) {
++    case 0:                             /* begin */
++        if (recording) {
++            g_array_unref(recording);
++        }
++        recording = g_array_new(false, false, sizeof(State));
++        recording_as = set_name(c, handle);
++        break;
++    case 1:                             /* end */
++        if (recording) {
++            g_hash_table_insert(sets, GUINT_TO_POINTER(recording_as), recording);
++            recording = NULL;
++        }
++        break;
++    case 2:                             /* delete */
++        g_hash_table_remove(sets, name);
++        break;
++    case 3:                             /* execute */
++        for (i = 0; a && i < a->len; i++) {
++            s = &g_array_index(a, State, i);
++            put_state(c, j, s->stage, s->n, s->v);
++        }
++        break;
++    case 4:                             /* capture: the same ones, as they are now */
++        for (i = 0; a && i < a->len; i++) {
++            s = &g_array_index(a, State, i);
++            if (s->stage == 8 ? s->n < 256 : s->stage < 8 && s->n < 31) {
++                s->v = s->stage == 8 ? c->rs[s->n] : c->tss[s->stage][s->n];
++            }
++        }
++        break;
++    case 5:                             /* create: all of them */
++        a = g_array_new(false, false, sizeof(State));
++        for (i = RS_ZENABLE; i < 256; i++) {
++            State t = { 8, i, c->rs[i] };
++
++            /* (not DirectX 5's, which stage 0's states are) */
++            if (i != RS_MAG && i != RS_MIN && i != RS_MAPBLEND && i != RS_ADDRESSU && i != RS_ADDRESSV) {
++                g_array_append_val(a, t);
++            }
++        }
++        for (k = 0; k < 2; k++) {
++            for (i = 0; i < 31; i++) {
++                State t = { k, i, c->tss[k][i] };
++
++                if (i != TS_ADDRESS && (i != TS_MAP || type == 1)) {
++                    g_array_append_val(a, t);
++                }
++            }
++        }
++        g_hash_table_insert(sets, name, a);
++        break;
++    }
++}
++
++static void gl_dp2(Job *j)
++{
++    D3DContext *c = &d3g_ctx[j->ctx];
++    const uint8_t *p, *end = j->cmd + j->ncmd, *a;
++    int n, i, k, size, limit = j->nvert;
++    GByteArray *extra = NULL;
++    g_autofree uint8_t *all = NULL;
++    uint32_t imm = j->nvert;
++    int rt = c->rt, z = c->z;
++    bool ok;
++
++    /* Vertices in the command buffer go after the others */
++    for (p = j->cmd; p < end; p += size) {
++        size = d3d_command_size(p, end, j->stride);
++        if (p[0] == 23 || p[0] == 24) {
++            uint32_t o = p - j->cmd + (p[0] == 23 ? 8 : 4), pad = -(j->pitch + o) & 3;
++
++            n = lduw_le_p(p + 2);
++            n = p[0] == 23 ? n + 2 : n * 2;
++            if (!extra) {
++                extra = g_byte_array_new();
++            }
++            g_byte_array_append(extra, j->cmd + o + pad, n * j->stride);
++            limit += n;
++            size += pad;
++        }
++    }
++    if (limit > 65536) {
++        warn_report_once("d3d: %d vertices at once", limit);
++    }
++    /* a change of target is only ever at the start (do_draw) */
++    rt = j->surf;
++    z = j->z;
++    ok = to_target(rt, z, j->w, j->h);
++    if (ok) {
++        g.by_handle[j->handle] = rt + 1;        /* it can be a texture later */
++    }
++    if (limit) {
++        pBindBuffer(GL_ARRAY_BUFFER, g.vbo);
++        if (!extra) {
++            pBufferData(GL_ARRAY_BUFFER, limit * j->stride, j->vert, GL_STREAM_DRAW);
++        } else {
++            all = g_malloc(limit * j->stride);
++            if (j->nvert) {
++                memcpy(all, j->vert, j->nvert * j->stride);
++            }
++            memcpy(all + j->nvert * j->stride, extra->data, extra->len);
++            pBufferData(GL_ARRAY_BUFFER, limit * j->stride, all, GL_STREAM_DRAW);
++            g_byte_array_free(extra, true);
++        }
++        ok = layout(c, j->fvf, j->stride, 0) && ok;
++        g.all = all ? all : j->vert;
++    } else {
++        ok = false;
++    }
++    g.nall = limit;
++    g.nidx = 0;
++    for (p = j->cmd; p < end; p += size) {
++        uint16_t *d;
++
++        size = d3d_command_size(p, end, j->stride);
++        n = lduw_le_p(p + 2);
++        a = p + 4;
++        switch (p[0]) {
++        case 8:
++            for (i = 0; i < n; i++) {
++                state(c, j, 8, ldl_le_p(a + 8 * i), ldl_le_p(a + 8 * i + 4));
++            }
++            continue;
++        case 25:
++            for (i = 0; i < n; i++) {
++                state(c, j, MIN(lduw_le_p(a + 8 * i), 7), lduw_le_p(a + 8 * i + 2), ldl_le_p(a + 8 * i + 4));
++            }
++            continue;
++        case 39:
++            for (i = 0; i < n; i++) {
++                state_set(c, j, ldl_le_p(a + 12 * i), ldl_le_p(a + 12 * i + 4), ldl_le_p(a + 12 * i + 8));
++            }
++            continue;
++        case 28:
++            memcpy(c->vp, a, 16);
++            continue;
++        case 41:
++            flush(c, j);
++            continue;
++        case 42: {
++            int fl = ldl_le_p(a);
++            flush(c, j);
++            if (!to_target(rt, z, j->w, j->h)) {
++                continue;
++            }
++            for (i = 0; i < n; i++) {
++                const uint8_t *r = a + 16 + 16 * i;
++                clear(fl, ldl_le_p(a + 4), float_of(ldl_le_p(a + 8)), ldl_le_p(r), ldl_le_p(r + 4),
++                      ldl_le_p(r + 8), ldl_le_p(r + 12));
++            }
++            if (n == 0) {
++                clear(fl, ldl_le_p(a + 4), float_of(ldl_le_p(a + 8)), 0, 0, j->w, j->h);
++            }
++            continue;
++        }
++        }
++        if (p[0] == 23 || p[0] == 24) {
++            size += -(j->pitch + (uint32_t)(p - j->cmd) + (p[0] == 23 ? 8 : 4)) & 3;
++        }
++        if (!ok) {
++            continue;
++        }
++        switch (p[0]) {
++        case 1:
++            for (i = 0; i < n; i++) {
++                int m = lduw_le_p(a + 4 * i), v = lduw_le_p(a + 4 * i + 2);
++                d = indices(c, j, 1, m);
++                for (k = 0; k < m; k++) {
++                    d[k] = v + k;
++                }
++            }
++            break;
++        case 2:
++            d = indices(c, j, 2, n * 2);
++            memcpy(d, a, n * 4);
++            break;
++        case 27:
++            d = indices(c, j, 2, n * 2);
++            for (i = 0; i < n * 2; i++) {
++                d[i] = lduw_le_p(a) + lduw_le_p(a + 2 + 2 * i);
++            }
++            break;
++        case 15:
++            d = indices(c, j, 2, n * 2);
++            for (i = 0; i < n * 2; i++) {
++                d[i] = lduw_le_p(a) + i;
++            }
++            break;
++        case 24:
++            d = indices(c, j, 2, n * 2);
++            for (i = 0; i < n * 2; i++) {
++                d[i] = imm++;
++            }
++            break;
++        case 16:
++        case 17:
++            d = indices(c, j, 2, n * 2);
++            for (i = 0; i < n; i++) {
++                for (k = 0; k < 2; k++) {
++                    *d++ = lduw_le_p(a) + (p[0] == 17 ? lduw_le_p(a + 2 + 2 * (i + k)) : i + k);
++                }
++            }
++            break;
++        case 3:
++            d = indices(c, j, 3, n * 3);
++            for (i = 0; i < n; i++, d += 3) {
++                memcpy(d, a + 8 * i, 6);
++            }
++            break;
++        case 26: {
++            int base = lduw_le_p(a);
++            d = indices(c, j, 3, n * 3);
++            if (base) {
++                for (i = 0; i < n * 3; i++) {
++                    d[i] = base + lduw_le_p(a + 2 + 2 * i);
++                }
++            } else {
++                memcpy(d, a + 2, n * 6);
++            }
++            break;
++        }
++        case 18:
++            d = indices(c, j, 3, n * 3);
++            for (i = 0; i < n * 3; i++) {
++                d[i] = lduw_le_p(a) + i;
++            }
++            break;
++        case 19:
++        case 21:
++            strip_or_fan(c, j, p[0] == 21, n, lduw_le_p(a), NULL);
++            break;
++        case 20:
++        case 22:
++            strip_or_fan(c, j, p[0] == 22, n, lduw_le_p(a), a + 2);
++            break;
++        case 23:
++            strip_or_fan(c, j, true, n, imm, NULL);
++            imm += n + 2;
++            break;
++        }
++    }
++    flush(c, j);
++    g.nall = 0;
++    g_free(j->cmd);
++    if (j->vert) {
++        g_atomic_rc_box_release(j->vert);
++    }
++    q.n_job++;
++}
++
++/* Pixels the guest's program wrote, over the picture. Drawn, not put in the
++   texture: that would have the GPU finish what's there first. */
++static void gl_over(Job *j)
++{
++    static const Key k = { .op = { { 2, 2, 0, 2, 2, 0 } }, .on = 1 | 4, .afunc = 5 };
++    static GLuint tex;
++    static int tw, th;
++    int w = j->x1 - j->x0, h = j->y1 - j->y0;
++    float x0 = j->x0 - 0.5f, y0 = j->y0 - 0.5f, x1 = j->x1 - 0.5f, y1 = j->y1 - 0.5f;
++    Shader *s;
++
++    if (to_target(j->surf, -1, j->w, j->h)) {
++        pActiveTexture(GL_TEXTURE0);
++        if (!tex) {
++            glGenTextures(1, &tex);
++            glBindTexture(GL_TEXTURE_2D, tex);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++        }
++        glBindTexture(GL_TEXTURE_2D, tex);
++        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
++        if (w > tw || h > th || w * h * 4 < tw * th) {
++            tw = pow2ceil(w);
++            th = pow2ceil(h);
++            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, tw, th, 0, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, NULL);
++        }
++        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, j->data);
++        {
++            float u = (float)w / tw, v = (float)h / th;
++            const float at[4][6] = {
++                { x0, y0, 0, 1, 0, 0 }, { x1, y0, 0, 1, u, 0 }, { x0, y1, 0, 1, 0, v }, { x1, y1, 0, 1, u, v }
++            };
++
++            s = find_shader(&k);
++            use_program(s->prog);
++            pUniform4f(s->u[U_SIZE], 2.0f / j->w, 2.0f / j->h, 0, 0);
++            pUniform4f(s->u[U_REF], 0.5f, 0, 0, 0);
++            pBindBuffer(GL_ARRAY_BUFFER, g.vbo);
++            pBufferData(GL_ARRAY_BUFFER, sizeof at, at, GL_STREAM_DRAW);
++            array(0, 4, GL_FLOAT, false, 24, 0);
++            no_array(1, 1, 1, 1, 1);
++            no_array(2, 0, 0, 0, 0);
++            array(3, 2, GL_FLOAT, false, 24, 16);
++            no_array(4, 0, 0, 0, 1);
++            glColorMask(1, 1, 1, 0);
++            glDisable(GL_DEPTH_TEST);
++            glDisable(GL_BLEND);
++            glDisable(GL_CULL_FACE);
++            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
++        }
++        q.n_over++;
++    }
++    g_free(j->data);
++}
++
++static void run(Job *j)
++{
++    int64_t t = g_get_monotonic_time(), r = q.us_read;
++
++    switch (j->op) {
++    case C_DP2:
++        gl_dp2(j);
++        break;
++    case C_TEXTURE:
++        gl_texture(j);
++        break;
++    case C_WRITE:
++        gl_write(j);
++        break;
++    case C_OVER:
++        gl_over(j);
++        break;
++    case C_READ:
++        gl_read(j);
++        break;
++    case C_CLEAR:
++        gl_clear(j);
++        break;
++    case C_SHOW:
++        gl_show(j);
++        break;
++    case C_GONE:
++        for (int i = 0; i < MAX_SURFS; i++) {
++            if (g.o[i].fbo && g.o[i].z == j->surf) {
++                g.o[i].z = -1;
++            }
++        }
++        forget(&g.o[j->surf]);
++        g.clear_z[j->surf] = -1;
++        if (g.by_handle[j->handle] == j->surf + 1) {
++            g.by_handle[j->handle] = 0;
++        }
++        break;
++    case C_NEWCTX:
++        new_context(&d3g_ctx[j->ctx]);
++        break;
++    }
++    q.us_gl += g_get_monotonic_time() - t - (q.us_read - r);
++}
++
++static bool start_gl(void)
++{
++    static const EGLint want[] = {
++        EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT, EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
++        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_NONE
++    };
++    static const EGLint small[] = { EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE };
++    EGLConfig cfg = NULL;
++    EGLint n = 0;
++    int i;
++
++    g.dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
++    if (g.dpy == EGL_NO_DISPLAY || !eglInitialize(g.dpy, NULL, NULL) || !eglBindAPI(EGL_OPENGL_API) ||
++        !eglChooseConfig(g.dpy, want, &cfg, 1, &n) || n < 1) {
++        error_report("d3d: no EGL configuration (0x%x)", eglGetError());
++        return false;
++    }
++    g.ctx = eglCreateContext(g.dpy, cfg, EGL_NO_CONTEXT, NULL);
++    g.surf = eglCreatePbufferSurface(g.dpy, cfg, small);
++    if (g.ctx == EGL_NO_CONTEXT || !eglMakeCurrent(g.dpy, g.surf, g.surf, g.ctx)) {
++        error_report("d3d: no OpenGL context (0x%x)", eglGetError());
++        return false;
++    }
++#define X(t, n) p##n = (t)eglGetProcAddress("gl" #n);                   \
++    if (!p##n) {                                                        \
++        error_report("d3d: OpenGL has no gl" #n);                       \
++        return false;                                                   \
++    }
++    GL_FUNCS(X)
++#undef X
++    info_report("d3d: OpenGL %s on %s", glGetString(GL_VERSION), glGetString(GL_RENDERER));
++    pGenBuffers(1, &g.vbo);
++    glDisable(GL_DITHER);
++    glFrontFace(GL_CCW);
++    g.bound = -1;
++    for (i = 0; i < MAX_SURFS; i++) {
++        g.o[i].z = -1;
++        g.clear_z[i] = -1;
++    }
++    return true;
++}
++
++static void *gl_thread(void *unused)
++{
++    bool ok = start_gl();
++
++    qemu_mutex_lock(&q.lock);
++    q.failed = !ok;
++    q.ready = true;
++    qemu_cond_broadcast(&q.done);
++    while (ok) {
++        Job *j;
++
++        while (q.put == q.take && !q.stop) {
++            qemu_cond_wait(&q.todo, &q.lock);
++        }
++        if (q.put == q.take) {
++            break;
++        }
++        j = &q.job[q.take % JOBS];
++        qemu_mutex_unlock(&q.lock);
++        run(j);
++        qemu_mutex_lock(&q.lock);
++        q.take++;
++        if (j->op == C_SHOW) {
++            q.shown++;
++        }
++        qemu_cond_broadcast(&q.done);
++    }
++    qemu_mutex_unlock(&q.lock);
++    if (g.ctx != EGL_NO_CONTEXT) {
++        eglMakeCurrent(g.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
++        eglDestroySurface(g.dpy, g.surf);
++        eglDestroyContext(g.dpy, g.ctx);
++    }
++    eglReleaseThread();
++    return NULL;
++}
++
++bool d3g_start(void)
++{
++    qemu_mutex_init(&q.lock);
++    qemu_cond_init(&q.todo);
++    qemu_cond_init(&q.done);
++    qemu_thread_create(&q.thread, "d3d", gl_thread, NULL, QEMU_THREAD_JOINABLE);
++    qemu_mutex_lock(&q.lock);
++    while (!q.ready) {
++        qemu_cond_wait(&q.done, &q.lock);
++    }
++    qemu_mutex_unlock(&q.lock);
++    if (q.failed) {
++        qemu_thread_join(&q.thread);
++        return false;
++    }
++    q.started = true;
++#ifdef __riscos__
++    quit_before = rop_before_quit;
++    rop_before_quit = d3g_stop;
++#endif
++    return true;
++}
++
++void d3g_stop(void)
++{
++    if (!q.started || q.stop) {
++        return;
++    }
++    qemu_mutex_lock(&q.lock);
++    q.stop = true;
++    qemu_cond_signal(&q.todo);
++    qemu_mutex_unlock(&q.lock);
++    qemu_thread_join(&q.thread);
++#ifdef __riscos__
++    if (quit_before) {
++        quit_before();
++    }
++#endif
++}
+diff --git a/hw/display/d3d/d3d.c b/hw/display/d3d/d3d.c
+new file mode 100644
+index 0000000..441c721
+--- /dev/null
++++ b/hw/display/d3d/d3d.c
+@@ -0,0 +1,1671 @@
++/*
++ * Direct3D for a Windows 95 or 98 guest: the device.
++ *
++ * Our display driver in the guest gives Microsoft's Direct3D its drawing
++ * calls. It passes each on with one OUT: the address of a request in the
++ * guest's memory. Direct3D hands over a few thousand triangles at a time, as
++ * a buffer of commands and one of vertices, which are copied here and drawn
++ * by a thread of its own (d3d-gl.c), while the guest goes on.
++ *
++ * The surfaces are in the VGA's memory, where the guest can read and write
++ * them. A picture that's being drawn lives with the GPU, and only comes to
++ * that memory if the guest locks it.
++ *
++ * Copyright (C) 2026 Andrew Youll
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/settings.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "qemu/units.h"
++#include "qemu/error-report.h"
++#include "qemu/main-loop.h"
++#include "qemu/neon-loops.h"
++#include "qapi/error.h"
++#include "hw/isa/isa.h"
++#include "hw/qdev-properties.h"
++#include "hw/core/cpu.h"
++#include "exec/cpu-common.h"
++#include "migration/vmstate.h"
++#include "system/system.h"
++#include "ui/console.h"
++#include "../vga_int.h"
++#include "d3d.h"
++
++#define TYPE_D3D "risc3d-gfx"
++OBJECT_DECLARE_SIMPLE_TYPE(D3DState, D3D)
++
++#define PORT    0x5d30
++#define MAGIC   0x44334451              /* "QD3D" */
++
++enum {
++    Q_HELLO = 1, Q_SURFACE, Q_GONE, Q_ALL_GONE, Q_CONTEXT, Q_CONTEXT_GONE, Q_DRAW, Q_LOCK, Q_CHANGED,
++    Q_FLIP, Q_FILL, Q_WINDOW, Q_COPY
++};
++#define R_DONE  1
++#define R_TOUCH 2                       /* read those pages and ask again */
++
++typedef struct {
++    uint32_t op, a[15];
++} Request;
++
++#define CAP_TEXTURE 0x1000
++#define CAP_3D      0x2000
++#define CAP_Z       0x20000
++#define CAP_MIPMAP  0x400000
++
++#define MAX_PALETTES 2048
++#define PAL_ALPHA 0x2000                /* DDRAWIPAL_ALPHA */
++
++typedef struct {
++    uint32_t handle;                    /* 0: not in use */
++    uint32_t lin;
++    int32_t off;                        /* in the VGA's memory, or -1 */
++    uint32_t w, h, pitch, caps, fmt, keyed, key;
++    uint32_t pal, pal_flags;            /* the palette's handle, 0 none */
++    uint32_t levels, level_lin[MAX_LEVELS], level_pitch[MAX_LEVELS];
++    /* which has the newest picture */
++    uint32_t gpu_newer, tex_dirty;
++    int32_t x0, y0, x1, y1;             /* what the guest changed since */
++} Surface;
++
++struct D3DState {
++    ISADevice dev;
++    MemoryRegion io, win_io;
++    Notifier quit;
++    VGACommonState *vga;
++    uint32_t vram, vram_size;           /* where the guest has it */
++    Surface surf[MAX_SURFS];
++    uint32_t nsurf;
++    uint8_t used[MAX_CTX];
++    int32_t front;                      /* a surface: the display's */
++    uint32_t front_gpu;                 /* its picture is d3d-gl.c's */
++    uint32_t on;
++    unsigned serial, seen;
++    int64_t said;
++    int32_t win;                        /* the surface that's in the window, or -1 */
++    uint32_t vm_ctx[MAX_CTX * (sizeof(D3DContext) / 4)];
++    uint32_t *pal[MAX_PALETTES];        /* 256 each, made when first set */
++    uint32_t *vm_pal;
++    uint32_t vm_npal;
++    uint16_t by_handle[65536];          /* a surface's number + 1; DirectDraw counts from 1 */
++};
++
++static D3DState *the_one;
++static bool any_dirty;
++
++static bool guest_read(uint32_t a, void *p, uint32_t n)
++{
++    return cpu_memory_rw_debug(current_cpu, a, p, n, false) == 0;
++}
++
++static bool guest_write(uint32_t a, const void *p, uint32_t n)
++{
++    return cpu_memory_rw_debug(current_cpu, a, (void *)p, n, true) == 0;
++}
++
++static int bytes_of(int fmt)
++{
++    return fmt == F_8888 || fmt == F_X888 || fmt == F_Z32 ? 4 : fmt == F_888 ? 3 :
++           fmt == F_L8 || fmt == F_A8 || fmt == F_P8 ? 1 : 2;
++}
++
++static int vram_offset(D3DState *s, uint32_t lin)
++{
++    uint32_t o = lin - s->vram;
++
++    return s->vram && o < s->vram_size ? (int)o : -1;
++}
++
++static uint8_t *vram_ptr(D3DState *s, uint32_t lin, uint32_t n)
++{
++    uint32_t o = lin - s->vram;
++
++    return s->vram && o < s->vga->vram_size && n <= s->vga->vram_size - o ? s->vga->vram_ptr + o : NULL;
++}
++
++static int find_handle(uint32_t h)
++{
++    D3DState *s = the_one;
++
++    return h < ARRAY_SIZE(s->by_handle) ? s->by_handle[h] - 1 : -1;
++}
++
++static int find_address(D3DState *s, uint32_t lin)
++{
++    int i, l;
++
++    for (i = 0; i < s->nsurf; i++) {
++        Surface *f = &s->surf[i];
++        if (!f->handle) {
++            continue;
++        }
++        for (l = 0; l < f->levels; l++) {
++            if (f->level_lin[l] == lin) {
++                return i;
++            }
++        }
++    }
++    return -1;
++}
++
++static bool drawable(const Surface *f)
++{
++    return f->off >= 0 && (f->caps & CAP_3D) && !(f->caps & CAP_Z) && bytes_of(f->fmt) > 1;
++}
++
++static void nothing_changed(Surface *f)
++{
++    f->x0 = f->y0 = INT_MAX;
++    f->x1 = f->y1 = 0;
++}
++
++static void changed(Surface *f, int x0, int y0, int x1, int y1)
++{
++    f->x0 = MIN(f->x0, MAX(x0, 0));
++    f->y0 = MIN(f->y0, MAX(y0, 0));
++    f->x1 = MAX(f->x1, MIN(x1, (int)f->w));
++    f->y1 = MAX(f->y1, MIN(y1, (int)f->h));
++}
++
++/* ---- pictures between the VGA's memory and the GPU ---------------------- */
++
++static void dirty_rows(D3DState *s, const Surface *f, int y0, int y1)
++{
++    memory_region_set_dirty(&s->vga->vram, f->off + y0 * f->pitch, (y1 - y0) * f->pitch);
++}
++
++/* These rows of it are about to be read or written by the guest */
++static void to_vram(D3DState *s, int i, int x0, int y0, int x1, int y1)
++{
++    Surface *f = &s->surf[i];
++    Job *j;
++    bool all;
++
++    if (!f->gpu_newer || !drawable(f)) {
++        return;
++    }
++    x0 = CLAMP(x0, 0, (int)f->w);
++    x1 = CLAMP(x1, 0, (int)f->w);
++    y0 = CLAMP(y0, 0, (int)f->h);
++    y1 = CLAMP(y1, 0, (int)f->h);
++    if (x1 <= x0 || y1 <= y0 || !vram_ptr(s, f->lin, f->pitch * f->h)) {
++        return;
++    }
++    all = y0 == 0 && y1 == f->h && x0 == 0 && x1 == f->w;
++    j = d3g_new(C_READ);
++    j->surf = i;
++    j->w = f->w;
++    j->h = f->h;
++    j->x0 = x0;
++    j->y0 = y0;
++    j->x1 = x1;
++    j->y1 = y1;
++    j->fmt = f->fmt;
++    j->to = vram_ptr(s, f->lin, 1);
++    j->pitch = f->pitch;
++    d3g_send(j);
++    d3g_finish();
++    dirty_rows(s, f, y0, y1);
++    if (all) {
++        f->gpu_newer = false;
++    }
++}
++
++/* It's about to be drawn on; ALL of it, if so */
++static void to_gpu(D3DState *s, int i, bool all)
++{
++    Surface *f = &s->surf[i];
++    Job *j;
++    const uint8_t *p;
++    uint8_t *d;
++    int y, b = bytes_of(f->fmt), w, h;
++
++    if (f->x1 > f->x0 && f->y1 > f->y0 && !all) {
++        w = f->x1 - f->x0;
++        h = f->y1 - f->y0;
++        p = vram_ptr(s, f->lin, f->pitch * f->h);
++        if (p) {
++            j = d3g_new(C_WRITE);
++            j->surf = i;
++            j->w = f->w;
++            j->h = f->h;
++            j->x0 = f->x0;
++            j->y0 = f->y0;
++            j->x1 = f->x1;
++            j->y1 = f->y1;
++            j->fmt = f->fmt;
++            j->data = d = g_malloc(w * h * b);
++            for (y = 0; y < h; y++) {
++                memcpy(d + y * w * b, p + (f->y0 + y) * f->pitch + f->x0 * b, w * b);
++            }
++            d3g_send(j);
++        }
++    }
++    nothing_changed(f);
++}
++
++static void send_texture(D3DState *s, int i)
++{
++    Surface *f = &s->surf[i];
++    int l, b = bytes_of(f->fmt), n = 0;
++    uint8_t *d;
++    Job *j;
++
++    f->tex_dirty = false;
++    if (!f->fmt || f->fmt >= F_Z16) {
++        return;
++    }
++    for (l = 0; l < f->levels; l++) {
++        n += MAX(f->w >> l, 1) * MAX(f->h >> l, 1) * b;
++    }
++    d = g_malloc0(n);
++    j = d3g_new(C_TEXTURE);
++    j->surf = i;
++    j->handle = f->handle;
++    j->w = f->w;
++    j->h = f->h;
++    j->fmt = f->fmt;
++    j->levels = f->levels;
++    j->keyed = f->keyed;
++    j->key = f->key;
++    d3g_widen(&j->key_rgb, &f->key, f->fmt, 1);
++    j->data = d;
++    for (l = 0; l < f->levels; l++) {
++        int w = MAX(f->w >> l, 1), h = MAX(f->h >> l, 1), y;
++        const uint8_t *p = vram_ptr(s, f->level_lin[l], f->level_pitch[l] * (h - 1) + w * b);
++
++        for (y = 0; y < h; y++, d += w * b) {
++            if (p) {
++                memcpy(d, p + y * f->level_pitch[l], w * b);
++            } else {
++                guest_read(f->level_lin[l] + y * f->level_pitch[l], d, w * b);
++            }
++        }
++    }
++    if (f->fmt == F_P8) {
++        const uint32_t *pal = f->pal < MAX_PALETTES ? s->pal[f->pal] : NULL;
++        const uint8_t *p = j->data;
++        uint32_t *o = g_malloc(n * 4);
++        bool alpha = f->pal_flags & PAL_ALPHA;
++
++        for (i = 0; i < n; i++) {
++            uint32_t c = pal ? pal[p[i]] : p[i] * 0x10101;
++
++            o[i] = f->keyed && p[i] == f->key ? 0 : alpha ? c : c | 0xff000000;
++        }
++        g_free(j->data);
++        j->data = o;
++        j->key = 0;
++        j->key_rgb = pal ? pal[f->key & 255] : 0;
++        j->fmt = F_8888;
++        j->opaque = !alpha;
++    }
++    d3g_send(j);
++}
++
++static void send_textures(D3DState *s)
++{
++    int i;
++
++    if (any_dirty) {
++        any_dirty = false;
++        for (i = 0; i < s->nsurf; i++) {
++            if (s->surf[i].handle && s->surf[i].tex_dirty) {
++                send_texture(s, i);
++            }
++        }
++    }
++}
++
++/* ---- the window ----------------------------------------------------------
++
++   A program that locks a picture the GPU has often writes just a pointer or a
++   few letters. Fetching all of it first, and sending all of it back, takes
++   longer than the triangles. So our driver gives the program an address in
++   this window, the last of the VGA's memory, where each access comes here: a
++   write is noted, and drawn over the picture when it's unlocked, and a read
++   fetches the few pixels around it. Programs that do a lot get the picture
++   itself, the next time. */
++
++#define WINDOW      (4 * MiB)
++#define MANY        20000               /* accesses for one lock */
++#define AGAIN       100                 /* locks until it's tried again */
++#define BLOCKS      8                   /* fetched for one lock, before all of it is */
++#define BLOCK_W     64
++#define BLOCK_H     32
++
++enum { M_NONE, M_WRITTEN, M_FETCHED };  /* win.mask */
++
++static struct {
++    uint8_t *data, *mask;
++    uint32_t size;
++    int n, blocks;
++    bool fetched;                       /* the VGA's memory has it all */
++    uint32_t lo, hi;                    /* the bytes with a mask */
++    int x0, y0, x1, y1;
++    uint8_t busy[MAX_SURFS];
++} win;
++
++static void window_fetch(D3DState *s)
++{
++    Surface *f = &s->surf[s->win];
++    uint8_t *v = vram_ptr(s, f->lin, win.size);
++    uint32_t i;
++
++    if (!win.fetched && v) {
++        to_vram(s, s->win, 0, 0, INT_MAX, INT_MAX);
++        for (i = win.lo; i < win.hi; i++) {
++            if (win.mask[i] == M_WRITTEN) {
++                v[i] = win.data[i];
++            }
++        }
++        win.fetched = true;
++    }
++}
++
++static void window_block(D3DState *s, uint32_t a)
++{
++    Surface *f = &s->surf[s->win];
++    int b = bytes_of(f->fmt), x0 = (a % f->pitch / b) & -BLOCK_W, y0 = a / f->pitch;
++    int x1 = MIN(x0 + BLOCK_W, (int)f->w), y1 = MIN(y0 + BLOCK_H, (int)f->h), y, i;
++    uint8_t *t;
++    Job *j;
++
++    if (++win.blocks > BLOCKS || x0 >= x1) {
++        window_fetch(s);
++        return;
++    }
++    t = g_malloc0(f->pitch * BLOCK_H);
++    j = d3g_new(C_READ);
++    j->surf = s->win;
++    j->w = f->w;
++    j->h = f->h;
++    j->x0 = x0;
++    j->y0 = y0;
++    j->x1 = x1;
++    j->y1 = y1;
++    j->fmt = f->fmt;
++    j->to = t - y0 * f->pitch;
++    j->pitch = f->pitch;
++    d3g_send(j);
++    d3g_finish();
++    for (y = y0; y < y1; y++) {
++        uint32_t at = y * f->pitch;
++        for (i = x0 * b; i < x1 * b; i++) {
++            if (!win.mask[at + i]) {
++                win.data[at + i] = t[at + i - y0 * f->pitch];
++                win.mask[at + i] = M_FETCHED;
++            }
++        }
++    }
++    win.lo = MIN(win.lo, y0 * f->pitch + x0 * b);
++    win.hi = MAX(win.hi, (y1 - 1) * f->pitch + x1 * b);
++    g_free(t);
++}
++
++static uint64_t window_read(void *opaque, hwaddr a, unsigned size)
++{
++    D3DState *s = opaque;
++    uint8_t *v;
++    bool known = true;
++
++    if (s->win < 0 || a + size > win.size) {
++        return 0;
++    }
++    win.n++;
++    if (!win.fetched) {
++        for (unsigned i = 0; i < size; i++) {
++            known &= win.mask[a + i] != M_NONE;
++        }
++        if (!known) {
++            BQL_LOCK_GUARD();
++            window_block(s, a);
++            for (unsigned i = 0; i < size && !win.fetched; i++) {
++                if (win.mask[a + i] == M_NONE) {        /* over a block's edge */
++                    window_fetch(s);
++                }
++            }
++        }
++        if (!win.fetched) {
++            return ldn_le_p(win.data + a, size);
++        }
++    }
++    v = vram_ptr(s, s->surf[s->win].lin, win.size);
++    return v ? ldn_le_p(v + a, size) : 0;
++}
++
++static void window_write(void *opaque, hwaddr a, uint64_t data, unsigned size)
++{
++    D3DState *s = opaque;
++    Surface *f;
++    uint8_t *v;
++    int x, y, b;
++
++    if (s->win < 0 || a + size > win.size) {
++        return;
++    }
++    f = &s->surf[s->win];
++    win.n++;
++    b = bytes_of(f->fmt);
++    y = a / f->pitch;
++    x = a % f->pitch / b;
++    win.x0 = MIN(win.x0, x);
++    win.y0 = MIN(win.y0, y);
++    win.x1 = MAX(win.x1, x + (int)DIV_ROUND_UP(a % b + size, b));
++    win.y1 = MAX(win.y1, y + 1);
++    win.lo = MIN(win.lo, a);
++    win.hi = MAX(win.hi, a + size);
++    memset(win.mask + a, M_WRITTEN, size);
++    if (!win.fetched) {
++        stn_le_p(win.data + a, size, data);
++    } else {
++        v = vram_ptr(s, f->lin, win.size);
++        if (v) {
++            stn_le_p(v + a, size, data);
++        }
++    }
++}
++
++static const MemoryRegionOps window_ops = {
++    .read = window_read,
++    .write = window_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4, .unaligned = true },
++    .impl = { .min_access_size = 1, .max_access_size = 4, .unaligned = true },
++};
++
++/* The address to use for surface I, or 0 for its own */
++static uint32_t window_open(D3DState *s, int i)
++{
++    Surface *f = &s->surf[i];
++    uint32_t n = f->pitch * f->h;
++
++    if (s->win >= 0 || !f->gpu_newer || !drawable(f) || n > WINDOW ||
++        s->vga->vram_size < 4 * WINDOW || s->vram_size != s->vga->vram_size) {
++        return 0;
++    }
++    if (win.busy[i]) {
++        win.busy[i]--;
++        return 0;
++    }
++    if (!win.data) {
++        win.data = g_malloc(WINDOW);
++        win.mask = g_malloc0(WINDOW);
++        win.lo = UINT_MAX;
++    }
++    win.size = n;
++    win.n = win.blocks = 0;
++    win.fetched = false;
++    win.x0 = win.y0 = INT_MAX;
++    win.x1 = win.y1 = 0;
++    s->win = i;
++    return s->vram + s->vga->vram_size - WINDOW;
++}
++
++static void window_close(D3DState *s)
++{
++    int i = s->win, x, y, b, k, w, h;
++    Surface *f = &s->surf[i];
++
++    if (i < 0) {
++        return;
++    }
++    win.x1 = MIN(win.x1, (int)f->w);
++    if (win.n > MANY) {
++        win.busy[i] = AGAIN;
++    }
++    b = bytes_of(f->fmt);
++    w = win.x1 - win.x0;
++    h = win.y1 - win.y0;
++    if (w > 0 && h > 0 && !win.fetched) {
++        uint8_t *d = g_malloc(w * h * b), *m = g_malloc(w * h);
++        uint32_t *o;
++        bool part = false;
++
++        for (y = 0; y < h; y++) {
++            uint32_t at = (win.y0 + y) * f->pitch + win.x0 * b;
++
++            memcpy(d + y * w * b, win.data + at, w * b);
++            for (x = 0; x < w; x++, at += b) {
++                for (k = 1; k < b; k++) {
++                    part |= (win.mask[at + k] == M_WRITTEN) != (win.mask[at] == M_WRITTEN);
++                }
++                m[y * w + x] = win.mask[at] == M_WRITTEN;
++            }
++        }
++        if (part) {
++            window_fetch(s);
++        } else {
++            Job *j = d3g_new(C_OVER);
++
++            o = g_malloc(w * h * 4);
++            d3g_widen(o, d, f->fmt, w * h);
++            for (k = 0; k < w * h; k++) {
++                o[k] = m[k] ? o[k] | 0xff000000 : 0;
++            }
++            j->surf = i;
++            j->w = f->w;
++            j->h = f->h;
++            j->x0 = win.x0;
++            j->y0 = win.y0;
++            j->x1 = win.x1;
++            j->y1 = win.y1;
++            j->data = o;
++            d3g_send(j);
++        }
++        g_free(d);
++        g_free(m);
++    }
++    if (win.fetched && w > 0 && h > 0) {
++        changed(f, win.x0, win.y0, win.x1, win.y1);
++        dirty_rows(s, f, win.y0, win.y1);
++    }
++    if (win.hi > win.lo) {
++        memset(win.mask + win.lo, 0, win.hi - win.lo);
++    }
++    win.lo = UINT_MAX;
++    win.hi = 0;
++    s->win = -1;
++}
++
++/* ---- the display --------------------------------------------------------- */
++
++static void d3d_say_times(D3DState *s)
++{
++    int64_t t = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
++    char b[400];
++
++    if (qemu_setting("VoodooTimes") && t > s->said) {
++        d3g_statistics(b, sizeof b, t - s->said);
++        info_report("d3d: %s", b);
++    }
++    s->said = t;
++}
++
++static void d3d_picture(void *opaque, QemuConsole *con)
++{
++    D3DState *s = opaque;
++    int i = qatomic_read(&s->front), x, y;
++    Surface *f;
++    DisplaySurface *surface;
++
++    if (i < 0) {
++        return;
++    }
++    f = &s->surf[i];
++    if (s->vga->vbe_regs[VBE_DISPI_INDEX_XRES] != f->w || s->vga->vbe_regs[VBE_DISPI_INDEX_YRES] != f->h) {
++        s->on = false;
++        vga_set_overlay(NULL, NULL);
++        return;
++    }
++    qemu_console_resize(con, f->w, f->h);
++    surface = qemu_console_surface(con);
++    if (surface_width(surface) != f->w || surface_height(surface) != f->h ||
++        surface_bits_per_pixel(surface) != 32) {
++        return;
++    }
++    if (qatomic_read(&s->front_gpu)) {
++        if (!d3g_frame(&s->seen, f->w, f->h, surface_data(surface), surface_stride(surface))) {
++            return;
++        }
++    } else {
++        const uint8_t *p = vram_ptr(s, f->lin, f->pitch * f->h);
++
++        if (!p) {
++            return;
++        }
++        for (y = 0; y < f->h; y++, p += f->pitch) {
++            uint32_t *d = (uint32_t *)((char *)surface_data(surface) + y * surface_stride(surface));
++            const uint16_t *q = (const uint16_t *)p;
++
++            if (f->fmt == F_565) {
++                for (x = 0; x < f->w; x++) {
++                    uint32_t c = q[x];
++                    d[x] = (c & 0xf800) << 8 | (c & 0xe000) << 3 | (c & 0x7e0) << 5 | (c & 0x600) >> 1 |
++                           (c & 0x1f) << 3 | (c & 0x1c) >> 2;
++                }
++            } else if (bytes_of(f->fmt) == 4) {
++                memcpy(d, p, f->w * 4);
++            } else {
++                for (x = 0; x < f->w; x++) {
++                    uint32_t c = q[x];
++                    d[x] = (c & 0x7c00) << 9 | (c & 0x3e0) << 6 | (c & 0x1f) << 3;
++                }
++            }
++        }
++    }
++    dpy_gfx_update_full(con);
++    if (qemu_clock_get_ms(QEMU_CLOCK_REALTIME) - s->said >= 10000) {
++        d3d_say_times(s);
++    }
++}
++
++static void show(D3DState *s, int i)
++{
++    Surface *f = &s->surf[i];
++
++    if (f->gpu_newer) {
++        Job *j = d3g_new(C_SHOW);
++        j->surf = i;
++        j->w = f->w;
++        j->h = f->h;
++        d3g_send(j);
++        d3g_limit_shows(2);
++        qatomic_set(&s->front_gpu, true);
++    } else {
++        d3g_limit_shows(0);
++        qatomic_set(&s->front_gpu, false);
++    }
++    qatomic_set(&s->front, i);
++    if (!s->on) {
++        s->on = true;
++        s->said = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
++        vga_set_overlay(d3d_picture, s);
++        info_report("d3d: has the screen, %ux%u", f->w, f->h);
++    }
++}
++
++static void off(D3DState *s)
++{
++    if (s->on) {
++        d3d_say_times(s);
++        info_report("d3d: gives back the screen");
++    }
++    s->on = false;
++    s->front = -1;
++    vga_set_overlay(NULL, NULL);
++}
++
++/* ---- requests ------------------------------------------------------------ */
++
++static int format_of(uint32_t pf, uint32_t bits, const uint32_t *m)
++{
++    if (pf & 0x400) {                   /* DDPF_ZBUFFER */
++        return bits == 16 ? F_Z16 : F_Z32;
++    }
++    if (pf & 0x20000) {                 /* DDPF_LUMINANCE */
++        return bits == 8 ? F_L8 : F_NONE;
++    }
++    if (pf & 2) {                       /* DDPF_ALPHA: that alone */
++        return bits == 8 ? F_A8 : F_NONE;
++    }
++    if (!(pf & 0x40)) {                 /* DDPF_RGB */
++        return F_NONE;
++    }
++    switch (bits) {
++    case 8:
++        return pf & 0x20 ? F_P8 : F_NONE;       /* DDPF_PALETTEINDEXED8 */
++    case 16:
++        if (m[1] == 0x7e0) {
++            return F_565;
++        }
++        if (m[1] == 0x3e0) {
++            return pf & 1 ? F_1555 : F_X555;
++        }
++        return m[1] == 0xf0 ? (pf & 1 ? F_4444 : F_X444) : F_NONE;
++    case 24:
++        return F_888;
++    case 32:
++        return pf & 1 ? F_8888 : F_X888;
++    }
++    return F_NONE;
++}
++
++static void surface_gone(D3DState *s, int i)
++{
++    Job *j = d3g_new(C_GONE);
++
++    j->surf = i;
++    j->handle = s->surf[i].handle;
++    d3g_send(j);
++    if (s->front == i) {
++        off(s);
++    }
++    if (s->win == i) {
++        window_close(s);
++    }
++    win.busy[i] = 0;
++    s->by_handle[s->surf[i].handle] = 0;
++    memset(&s->surf[i], 0, sizeof s->surf[i]);
++}
++
++static void do_surface(D3DState *s, const uint32_t *a)
++{
++    int i = find_handle(a[0]), l = a[11];
++    Surface *f;
++
++    if (a[0] >= ARRAY_SIZE(s->by_handle)) {
++        warn_report_once("d3d: surface %u is one too many", a[0]);
++        return;
++    }
++    if (l) {                            /* a mipmap's next level */
++        if (i >= 0 && l < MAX_LEVELS && l == s->surf[i].levels) {
++            s->surf[i].level_lin[l] = a[1];
++            s->surf[i].level_pitch[l] = a[3];
++            s->surf[i].levels++;
++            s->surf[i].tex_dirty = any_dirty = true;
++        }
++        return;
++    }
++    if (i >= 0) {
++        f = &s->surf[i];
++        if (f->lin == a[1] && f->w == (a[2] & 0xffff) && f->h == a[2] >> 16 && f->caps == a[4]) {
++            f->levels = 1;
++            if (f->keyed != a[13] || f->key != a[12]) {
++                f->keyed = a[13];
++                f->key = a[12];
++                f->tex_dirty = !!(f->caps & CAP_TEXTURE) && f->off >= 0;
++                any_dirty |= f->tex_dirty;
++            }
++            return;                     /* as it was */
++        }
++        surface_gone(s, i);
++    }
++    for (i = 0; i < MAX_SURFS && s->surf[i].handle; i++) {
++    }
++    if (i == MAX_SURFS) {
++        return;
++    }
++    s->nsurf = MAX(s->nsurf, i + 1);
++    f = &s->surf[i];
++    f->handle = a[0];
++    s->by_handle[a[0]] = i + 1;
++    f->lin = f->level_lin[0] = a[1];
++    f->off = vram_offset(s, a[1]);
++    f->w = a[2] & 0xffff;
++    f->h = a[2] >> 16;
++    f->pitch = f->level_pitch[0] = a[3];
++    f->caps = a[4];
++    f->fmt = format_of(a[5], a[6], &a[7]);
++    f->levels = 1;
++    f->keyed = a[13];
++    f->key = a[12];
++    nothing_changed(f);
++    changed(f, 0, 0, f->w, f->h);
++    f->tex_dirty = !!(f->caps & CAP_TEXTURE) && f->off >= 0;
++    any_dirty |= f->tex_dirty;
++    if (qemu_setting("D3DLog")) {
++        info_report("d3d: surface %u: %ux%u pitch %u caps %x format %d at %x (%x)%s", f->handle, f->w, f->h,
++                    f->pitch, f->caps, f->fmt, f->off, f->lin, f->keyed ? " keyed" : "");
++    }
++}
++
++/* Each command's length, or 0 if it isn't known */
++int d3d_command_size(const uint8_t *p, const uint8_t *end, uint32_t stride)
++{
++    uint32_t n = lduw_le_p(p + 2), size;
++    static const uint8_t each[64] = {
++        [1] = 4, [2] = 4, [3] = 8, [8] = 8, [25] = 8, [28] = 16, [29] = 8, [30] = 12, [32] = 8, [33] = 68,
++        [35] = 4, [36] = 68, [38] = 36, [39] = 12, [40] = 8, [43] = 8, [44] = 20
++    };
++
++    switch (p[0]) {
++    case 15: case 16: case 18: case 19: case 21:
++        size = 2;
++        break;
++    case 17:
++        size = 2 + (n + 1) * 2;
++        break;
++    case 20: case 22:
++        size = 2 + (n + 2) * 2;
++        break;
++    case 26:
++        size = 2 + n * 6;
++        break;
++    case 27:
++        size = 2 + n * 4;
++        break;
++    case 23:
++        size = 4 + (n + 2) * stride;    /* (the padding is the caller's) */
++        break;
++    case 24:
++        size = n * 2 * stride;
++        break;
++    case 31:
++        size = end - p >= 12 ? 8 + lduw_le_p(p + 10) * 4 : 0;
++        break;
++    case 41:
++        size = 8;
++        break;
++    case 42:
++        size = 16 + n * 16;
++        break;
++    case 34: {                          /* lights: some with data */
++        const uint8_t *q = p + 4;
++        while (n-- && end - q >= 8) {
++            q += ldl_le_p(q + 4) == 2 ? 8 + 104 : 8;
++        }
++        size = q - (p + 4);
++        break;
++    }
++    default:
++        if (p[0] >= 64 || !each[p[0]]) {
++            return 0;
++        }
++        size = n * each[p[0]];
++        break;
++    }
++    return 4 + size;
++}
++
++static bool copy_level(D3DState *s, uint32_t to, uint32_t tp, uint32_t from, uint32_t fp, int w, int h)
++{
++    g_autofree uint8_t *row = g_malloc(w);
++    uint8_t *d = vram_ptr(s, to, tp * (h - 1) + w), *q = vram_ptr(s, from, fp * (h - 1) + w);
++    int y;
++
++    for (y = 0; y < h; y++) {
++        const uint8_t *r = q ? q + y * fp : row;
++
++        if (!q && !guest_read(from + y * fp, row, w)) {
++            return false;
++        }
++        if (d) {
++            memmove(d + y * tp, r, w);
++        } else {
++            guest_write(to + y * tp, r, w);
++        }
++    }
++    return true;
++}
++
++static void texture_blit(D3DState *s, const uint8_t *p)
++{
++    int d = find_handle(ldl_le_p(p)), f = find_handle(ldl_le_p(p + 4)), l;
++    int x = ldl_le_p(p + 8), y = ldl_le_p(p + 12), r[4], i;
++
++    if (d < 0 || f < 0) {
++        return;
++    }
++    for (i = 0; i < 4; i++) {
++        r[i] = ldl_le_p(p + 16 + 4 * i);
++    }
++    for (l = 0; l < MIN(s->surf[d].levels, s->surf[f].levels); l++) {
++        Surface *t = &s->surf[d], *u = &s->surf[f];
++        int b = bytes_of(t->fmt), w = MAX((r[2] - r[0]) >> l, 1), h = MAX((r[3] - r[1]) >> l, 1);
++
++        copy_level(s, t->level_lin[l] + (y >> l) * t->level_pitch[l] + (x >> l) * b, t->level_pitch[l],
++                   u->level_lin[l] + (r[1] >> l) * u->level_pitch[l] + (r[0] >> l) * b, u->level_pitch[l],
++                   w * b, h);
++    }
++    s->surf[d].tex_dirty = any_dirty = true;
++}
++
++/* Textures with palette H have changed */
++static void palette_changed(D3DState *s, uint32_t h)
++{
++    int i;
++
++    for (i = 0; i < s->nsurf; i++) {
++        if (s->surf[i].handle && s->surf[i].pal == h && s->surf[i].caps & CAP_TEXTURE) {
++            s->surf[i].tex_dirty = any_dirty = true;
++        }
++    }
++}
++
++static void set_palette(D3DState *s, const uint8_t *p)
++{
++    int i = find_handle(ldl_le_p(p + 8));
++
++    if (i >= 0 && ldl_le_p(p) < MAX_PALETTES) {
++        Surface *f = &s->surf[i];
++
++        f->pal = ldl_le_p(p);
++        f->pal_flags = ldl_le_p(p + 4);
++        if (f->caps & CAP_TEXTURE) {
++            f->tex_dirty = any_dirty = true;
++        }
++    }
++}
++
++static void update_palette(D3DState *s, const uint8_t *p)
++{
++    uint32_t h = ldl_le_p(p), first = lduw_le_p(p + 4), n = lduw_le_p(p + 6), i;
++
++    if (!h || h >= MAX_PALETTES || first + n > 256) {
++        warn_report_once("d3d: palette %u: %u from %u", h, n, first);
++        return;
++    }
++    if (!s->pal[h]) {
++        s->pal[h] = g_new0(uint32_t, 256);
++    }
++    for (i = 0, p += 8; i < n; i++, p += 4) {
++        s->pal[h][first + i] = p[0] << 16 | p[1] << 8 | p[2] | (uint32_t)p[3] << 24;
++    }
++    palette_changed(s, h);
++}
++
++/* What it draws on, drawn on now */
++static void touch_target(D3DState *s, int rt, bool all)
++{
++    to_gpu(s, rt, all);
++    s->surf[rt].gpu_newer = true;
++    s->surf[rt].tex_dirty = false;
++}
++
++/* These commands, for the drawing thread */
++static void send_commands(D3DState *s, const Request *q, const uint8_t *cmd, uint32_t from, uint32_t to,
++                          uint8_t *vert, int rt, int z)
++{
++    const uint32_t *a = q->a;
++    Job *j;
++
++    if (to <= from) {
++        return;
++    }
++    send_textures(s);
++    j = d3g_new(C_DP2);
++    j->ctx = a[0] - 1;
++    j->surf = rt;
++    j->z = z;
++    j->handle = rt >= 0 ? s->surf[rt].handle : 0;
++    j->w = rt >= 0 ? s->surf[rt].w : 0;
++    j->h = rt >= 0 ? s->surf[rt].h : 0;
++    j->stride = a[5];
++    j->fvf = a[6];
++    j->nvert = vert ? a[4] : 0;
++    j->ncmd = to - from;
++    j->pitch = (a[1] + from) & 3;       /* for the padding */
++    j->cmd = g_malloc(to - from + 4);
++    memcpy(j->cmd, cmd + from, to - from);
++    j->vert = vert ? g_atomic_rc_box_acquire(vert) : NULL;
++    d3g_send(j);
++}
++
++static uint32_t do_draw(D3DState *s, Request *q)
++{
++    uint32_t *a = q->a, len = a[2], nv = a[4], stride = a[5], sent = 0;
++    g_autofree uint8_t *cmd = NULL;
++    uint8_t *vert = NULL, *p, *end;
++    D3DContext *c;
++    bool first = true, drawn = false;
++    int rt, z, n;
++
++    if (a[0] < 1 || a[0] > MAX_CTX || !s->used[a[0] - 1] || len > 16 << 20 || nv > 1 << 20 || stride > 256) {
++        return R_DONE;
++    }
++    c = &d3g_ctx[a[0] - 1];
++    if (len) {
++        cmd = g_malloc(len + 4);
++        if (!guest_read(a[1], cmd, len)) {
++            return R_TOUCH;
++        }
++    }
++    if (nv && a[3]) {
++        vert = g_atomic_rc_box_alloc(nv * stride);
++        if (!guest_read(a[3], vert, nv * stride)) {
++            g_atomic_rc_box_release(vert);
++            return R_TOUCH;
++        }
++    }
++    /* The render target and depth are kept here; the rest of it there */
++    rt = c->rt;
++    z = c->z;
++    end = cmd + len;
++    for (p = cmd; end - p >= 4; p += n) {
++        n = d3d_command_size(p, end, stride);
++        if (p[0] == 23 || p[0] == 24) {
++            uint32_t o = p - cmd + (p[0] == 23 ? 8 : 4);
++            n += -(a[1] + o) & 3;
++        }
++        if (n == 0 || n > end - p) {
++            warn_report_once("d3d: command %d at %d of %u not known", p[0], (int)(p - cmd), len);
++            break;
++        }
++        switch (p[0]) {
++        case 30: case 31: case 38: case 41:
++            /* What's before this is drawn first, with things as they were */
++            if (drawn) {
++                send_commands(s, q, cmd, sent, p - cmd, vert, rt, z);
++                sent = p - cmd;
++                drawn = false;
++            }
++            for (int i = 0; i < (p[0] == 41 ? 1 : lduw_le_p(p + 2)); i++) {
++                if (p[0] == 30) {
++                    set_palette(s, p + 4 + 12 * i);
++                } else if (p[0] == 31 && i == 0) {
++                    update_palette(s, p + 4);
++                } else if (p[0] == 38) {
++                    texture_blit(s, p + 4 + 36 * i);
++                } else if (p[0] == 41) {
++                    c->rt = rt = find_handle(ldl_le_p(p + 4));
++                    c->z = z = find_handle(ldl_le_p(p + 8));
++                    first = true;
++                }
++            }
++            break;
++        case 42: case 1: case 2: case 3: case 15 ... 24: case 26: case 27:
++            if (first && rt >= 0) {
++                touch_target(s, rt, p[0] == 42 && ldl_le_p(p + 4) & 1 && lduw_le_p(p + 2) == 1 && n >= 36 &&
++                             ldl_le_p(p + 20) == 0 && ldl_le_p(p + 24) == 0 &&
++                             ldl_le_p(p + 28) >= s->surf[rt].w && ldl_le_p(p + 32) >= s->surf[rt].h);
++                first = false;
++            }
++            drawn = true;
++            break;
++        }
++    }
++    send_commands(s, q, cmd, sent, p - cmd, vert, rt, z);
++    if (vert) {
++        g_atomic_rc_box_release(vert);
++    }
++    return R_DONE;
++}
++
++/* A fill of what the GPU has; or false, if it's in memory */
++static bool fill_gpu(D3DState *s, uint32_t lin, uint32_t colour, int x0, int y0, int x1, int y1)
++{
++    int i = find_address(s, lin);
++    Surface *f = &s->surf[MAX(i, 0)];
++    Job *j;
++
++    if (i < 0 || (!(f->caps & CAP_Z) && !(drawable(f) && f->gpu_newer))) {
++        return false;
++    }
++    j = d3g_new(C_CLEAR);
++    j->w = f->w;
++    j->h = f->h;
++    j->x0 = x0;
++    j->y0 = y0;
++    j->x1 = x1;
++    j->y1 = y1;
++    if (f->caps & CAP_Z) {
++        j->surf = -1;
++        j->z = i;
++        j->flags = 2;
++        j->depth = f->fmt == F_Z16 ? (colour & 0xffff) / 65535.0f : colour / 4294967295.0f;
++    } else {
++        j->surf = i;
++        j->z = -1;
++        j->flags = 1;
++        j->fmt = f->fmt;
++        j->colour = colour;
++    }
++    d3g_send(j);
++    return true;
++}
++
++/* ---- copies and fills ----------------------------------------------------- */
++
++#define B_FILL    1
++#define B_KEYED   2
++#define B_MIRROR  4                     /* left to right */
++#define B_FLIPPED 8                     /* top to bottom */
++
++/* The guest has changed memory that a surface has */
++static void memory_changed(D3DState *s, int i, int x0, int y0, int x1, int y1)
++{
++    Surface *f = &s->surf[i];
++
++    if (f->caps & CAP_TEXTURE) {
++        f->tex_dirty = any_dirty = true;
++    }
++    changed(f, x0, y0, x1, y1);
++    if (i == s->front && s->on) {
++        show(s, i);
++    }
++}
++
++#define ROW(type) { \
++    const type *p = from; \
++    type *d = to; \
++    if (step == 1 << 16 && first == 0) { \
++        for (x = 0; x < w; x++) { \
++            d[x] = p[x] == (type)key ? d[x] : p[x]; \
++        } \
++    } else { \
++        for (x = 0, at = first; x < w; x++, at += step) { \
++            type c = p[at >> 16]; \
++            if (!keyed || c != (type)key) { \
++                d[x] = c; \
++            } \
++        } \
++    } \
++    break; \
++}
++
++/* One row: each pixel from STEP further on, a 65536th of a pixel */
++static void copy_row(void *to, const void *from, int bytes, int w, int64_t first, int64_t step, bool keyed,
++                     uint32_t key)
++{
++    int64_t at;
++    int x;
++
++    if (!keyed && step == 1 << 16) {
++        memcpy(to, (const uint8_t *)from + (first >> 16) * bytes, w * bytes);
++        return;
++    }
++    switch (bytes) {
++    case 1:
++        ROW(uint8_t);
++    case 2:
++        ROW(uint16_t);
++    case 4:
++        ROW(uint32_t);
++    case 3:
++        for (x = 0, at = first; x < w; x++, at += step) {
++            const uint8_t *p = (const uint8_t *)from + (at >> 16) * 3;
++            uint8_t *d = (uint8_t *)to + x * 3;
++
++            if (!keyed || (p[0] | p[1] << 8 | p[2] << 16) != (key & 0xffffff)) {
++                memcpy(d, p, 3);
++            }
++        }
++        break;
++    }
++}
++
++static void fill_row(void *to, int bytes, int w, uint32_t colour)
++{
++    int x;
++
++    switch (bytes) {
++    case 1:
++        memset(to, colour, w);
++        break;
++    case 2:
++        for (x = 0; x < w; x++) {
++            ((uint16_t *)to)[x] = colour;
++        }
++        break;
++    case 3:
++        for (x = 0; x < w; x++) {
++            stw_le_p((uint8_t *)to + x * 3, colour);
++            ((uint8_t *)to)[x * 3 + 2] = colour >> 16;
++        }
++        break;
++    case 4:
++        for (x = 0; x < w; x++) {
++            ((uint32_t *)to)[x] = colour;
++        }
++        break;
++    }
++}
++
++/*
++ * DirectDraw's Blt. A[0] and A[1] are where the picture that's written is and
++ * its pitch, A[2] and A[3] the corners; A[4] to A[7] the same for what's read;
++ * A[8] flags, A[9] the colour or the key, A[10] a pixel's bytes. If A[12] isn't 0,
++ * only what's between the corners A[11] and A[12] is written. A[13]: done.
++ */
++static uint32_t do_copy(D3DState *s, uint32_t *a)
++{
++    int x0 = (int16_t)a[2], y0 = (int16_t)(a[2] >> 16), x1 = (int16_t)a[3], y1 = (int16_t)(a[3] >> 16);
++    int u0 = (int16_t)a[6], v0 = (int16_t)(a[6] >> 16), u1 = (int16_t)a[7], v1 = (int16_t)(a[7] >> 16);
++    int w = x1 - x0, h = y1 - y0, sw = u1 - u0, sh = v1 - v0, b = a[10], di, si = -1, y, i;
++    bool fill = a[8] & B_FILL, keyed = a[8] & B_KEYED, over;
++    g_autofree uint8_t *pixels = NULL, *copy = NULL, *line = NULL;
++    const uint8_t *from = NULL;
++    uint8_t *to;
++    int64_t xs, xf, ys, yf;
++    uint32_t last;
++    Surface *f;
++
++    a[13] = 0;
++    if (w <= 0 || h <= 0 || b < 1 || b > 4 || (!a[12] && x0 < 0)) {
++        return R_DONE;
++    }
++    xs = fill ? 0 : ((int64_t)sw << 16) / w;
++    ys = fill ? 0 : ((int64_t)sh << 16) / h;
++    xf = sw == w ? 0 : xs / 2;
++    yf = sh == h ? 0 : ys / 2;
++    if (a[8] & B_MIRROR) {
++        xf += xs * (w - 1);
++        xs = -xs;
++    }
++    if (a[8] & B_FLIPPED) {
++        yf += ys * (h - 1);
++        ys = -ys;
++    }
++    if (a[12]) {
++        int cx = MAX(x0, (int16_t)a[11]), cy = MAX(y0, (int16_t)(a[11] >> 16));
++
++        xf += xs * (cx - x0);
++        yf += ys * (cy - y0);
++        x0 = cx;
++        y0 = cy;
++        x1 = MIN(x1, (int16_t)a[12]);
++        y1 = MIN(y1, (int16_t)(a[12] >> 16));
++        w = x1 - x0;
++        h = y1 - y0;
++        if (w <= 0 || h <= 0) {
++            a[13] = 1;
++            return R_DONE;
++        }
++    }
++    if (x0 < 0 || y0 < 0 || (int)a[1] < x1 * b) {
++        return R_DONE;
++    }
++    if (!fill && (sw <= 0 || sh <= 0 || u0 < 0 || v0 < 0 || (int)a[5] < u1 * b)) {
++        return R_DONE;
++    }
++    if (fill && fill_gpu(s, a[0], a[9], x0, y0, x1, y1)) {
++        a[13] = 1;
++        return R_DONE;
++    }
++    di = find_address(s, a[0]);
++    f = &s->surf[MAX(di, 0)];
++    if (!fill) {
++        si = find_address(s, a[4]);
++        if ((si >= 0 && s->surf[si].caps & CAP_Z) || (di >= 0 && f->caps & CAP_Z)) {
++            return R_DONE;
++        }
++        if (si >= 0) {
++            if (si == s->win) {
++                window_fetch(s);
++            }
++            to_vram(s, si, u0, v0, u1, v1);
++        }
++        /* All of it at once, if it isn't in the VGA's memory or it's the same picture */
++        last = a[5] * (sh - 1) + sw * b;
++        from = vram_ptr(s, a[4] + v0 * a[5] + u0 * b, last);
++        if (!from || a[4] == a[0]) {
++            copy = g_malloc(sw * b * sh);
++            for (y = 0; y < sh; y++) {
++                if (from) {
++                    memcpy(copy + y * sw * b, from + y * a[5], sw * b);
++                } else if (!guest_read(a[4] + (v0 + y) * a[5] + u0 * b, copy + y * sw * b, sw * b)) {
++                    return R_TOUCH;
++                }
++            }
++            from = copy;
++            a[5] = sw * b;
++        }
++    }
++    if (di >= 0 && di == s->win) {
++        window_fetch(s);
++    }
++    over = di >= 0 && f->gpu_newer && drawable(f) && f->lin == a[0];
++    if (over) {
++        /* The GPU has the picture: this is drawn over it */
++        uint32_t *o;
++        Job *j;
++
++        pixels = g_malloc(w * b);
++        o = g_malloc(w * h * 4);
++        for (y = 0; y < h; y++) {
++            const uint8_t *r = from + ((yf + y * ys) >> 16) * a[5];
++
++            copy_row(pixels, r, b, w, xf, xs, false, 0);
++            d3g_widen(o + y * w, pixels, f->fmt, w);
++            for (i = 0; i < w; i++) {
++                uint32_t c = b == 2 ? ((uint16_t *)pixels)[i] : b == 4 ? ((uint32_t *)pixels)[i] :
++                             b == 1 ? pixels[i] : (ldl_le_p(pixels + i * 3) & 0xffffff);
++                o[y * w + i] = keyed && c == a[9] ? 0 : o[y * w + i] | 0xff000000;
++            }
++        }
++        j = d3g_new(C_OVER);
++        j->surf = di;
++        j->w = f->w;
++        j->h = f->h;
++        j->x0 = x0;
++        j->y0 = y0;
++        j->x1 = x1;
++        j->y1 = y1;
++        j->data = o;
++        d3g_send(j);
++        if (di == s->front && s->on) {
++            show(s, di);
++        }
++        a[13] = 1;
++        return R_DONE;
++    }
++
++    to = vram_ptr(s, a[0] + y0 * a[1] + x0 * b, a[1] * (h - 1) + w * b);
++    if (!to) {
++        line = g_malloc(w * b);
++    }
++    for (y = 0; y < h; y++) {
++        uint32_t at = a[0] + (y0 + y) * a[1] + x0 * b;
++        uint8_t *d = to ? to + y * a[1] : line;
++
++        if (!to && !guest_read(at, d, w * b)) {
++            return R_TOUCH;
++        }
++        if (fill) {
++            fill_row(d, b, w, a[9]);
++        } else {
++            copy_row(d, from + ((yf + y * ys) >> 16) * a[5], b, w, xf, xs, keyed, a[9]);
++        }
++        if (!to) {
++            guest_write(at, d, w * b);
++        }
++    }
++    if (to) {
++        memory_region_set_dirty(&s->vga->vram, to - s->vga->vram_ptr, a[1] * (h - 1) + w * b);
++    }
++    if (di >= 0) {
++        memory_changed(s, di, x0, y0, x1, y1);
++    }
++    a[13] = 1;
++    return R_DONE;
++}
++
++static uint32_t do_request(D3DState *s, Request *q)
++{
++    uint32_t *a = q->a;
++    int i;
++    Job *j;
++    Surface *f;
++
++    switch (q->op) {
++    case Q_HELLO:
++        s->vram = a[0];
++        s->vram_size = MIN(a[1], s->vga->vram_size);
++        break;
++    case Q_SURFACE:
++        do_surface(s, a);
++        break;
++    case Q_GONE:
++        i = find_handle(a[0]);
++        if (i >= 0) {
++            to_vram(s, i, 0, 0, INT_MAX, INT_MAX);
++            surface_gone(s, i);
++        }
++        break;
++    case Q_ALL_GONE:
++        for (i = 0; i < s->nsurf; i++) {
++            if (s->surf[i].handle) {
++                surface_gone(s, i);
++            }
++        }
++        s->nsurf = 0;
++        off(s);
++        break;
++    case Q_CONTEXT:
++        for (i = 0; i < MAX_CTX && s->used[i]; i++) {
++        }
++        if (i == MAX_CTX || find_handle(a[0]) < 0) {
++            a[13] = 0;
++            break;
++        }
++        s->used[i] = true;
++        d3g_finish();
++        j = d3g_new(C_NEWCTX);
++        j->ctx = i;
++        d3g_send(j);
++        d3g_finish();
++        d3g_ctx[i].rt = find_handle(a[0]);
++        d3g_ctx[i].z = find_handle(a[1]);
++        a[13] = i + 1;
++        break;
++    case Q_CONTEXT_GONE:
++        if (a[0] >= 1 && a[0] <= MAX_CTX) {
++            s->used[a[0] - 1] = false;
++        }
++        off(s);
++        break;
++    case Q_DRAW:
++        return do_draw(s, q);
++    case Q_WINDOW:
++    case Q_LOCK:
++        i = find_address(s, a[0]);
++        a[13] = 0;
++        if (i >= 0 && i == s->win) {
++            window_fetch(s);
++        } else if (i >= 0 && q->op == Q_WINDOW) {
++            a[13] = window_open(s, i);
++            if (a[13]) {
++                break;
++            }
++        }
++        if (i >= 0 && s->surf[i].gpu_newer) {
++            if (a[1]) {
++                to_vram(s, i, a[2], a[3], a[4], a[5]);
++            } else {
++                to_vram(s, i, 0, 0, INT_MAX, INT_MAX);
++            }
++        }
++        break;
++    case Q_CHANGED:
++        i = find_address(s, a[0]);
++        if (i < 0) {
++            break;
++        }
++        f = &s->surf[i];
++        if (i == s->win) {
++            window_close(s);
++            if (i == s->front && s->on) {
++                show(s, i);
++            }
++            break;
++        }
++        if (f->caps & CAP_TEXTURE) {
++            f->tex_dirty = any_dirty = true;
++        }
++        if (a[1]) {
++            changed(f, a[2], a[3], a[4], a[5]);
++        } else {
++            changed(f, 0, 0, f->w, f->h);
++        }
++        if (f->gpu_newer) {             /* only some of it was fetched */
++            to_gpu(s, i, false);
++        }
++        if (i == s->front && s->on) {
++            show(s, i);
++        }
++        break;
++    case Q_FLIP:
++        i = find_address(s, s->vram + a[0]);
++        if (i >= 0 && drawable(&s->surf[i])) {
++            d3g_flips++;
++            show(s, i);
++        } else if (s->on) {
++            off(s);
++        }
++        break;
++    case Q_FILL:
++        a[13] = fill_gpu(s, a[0], a[2], a[3], a[4], a[5], a[6]);
++        break;
++    case Q_COPY:
++        return do_copy(s, a);
++    }
++    return R_DONE;
++}
++
++static void d3d_out(void *opaque, hwaddr a, uint64_t data, unsigned size)
++{
++    D3DState *s = opaque;
++    Request q;
++
++    if (a != 0 || size != 4 || !current_cpu || !guest_read(data, &q, sizeof q)) {
++        return;
++    }
++    q.a[14] = do_request(s, &q);
++    guest_write(data, &q, sizeof q);
++}
++
++static uint64_t d3d_in(void *opaque, hwaddr a, unsigned size)
++{
++    return a == 4 ? qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) : MAGIC;
++}
++
++static const MemoryRegionOps d3d_ops = {
++    .read = d3d_in,
++    .write = d3d_out,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++    .impl = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++static void d3d_quit(Notifier *n, void *data)
++{
++    d3g_stop();
++}
++
++static void d3d_reset(DeviceState *d)
++{
++    D3DState *s = D3D(d);
++
++    d3g_finish();
++    off(s);
++    for (int i = 0; i < s->nsurf; i++) {
++        if (s->surf[i].handle) {
++            surface_gone(s, i);
++        }
++    }
++    s->nsurf = 0;
++    s->vram = 0;
++    for (int i = 0; i < MAX_PALETTES; i++) {
++        g_clear_pointer(&s->pal[i], g_free);
++    }
++    memset(s->used, 0, sizeof s->used);
++}
++
++static void d3d_realize(DeviceState *d, Error **errp)
++{
++    D3DState *s = D3D(d);
++
++    s->vga = vga_first;
++    if (the_one || !s->vga) {
++        error_setg(errp, the_one ? "only one d3d device" : "d3d needs a VGA, before it");
++        return;
++    }
++    if (!d3g_start()) {
++        error_setg(errp, "d3d needs OpenGL");
++        return;
++    }
++    the_one = s;
++    s->front = -1;
++    s->win = -1;
++    if (s->vga->vram_size >= 4 * WINDOW) {
++        memory_region_init_io(&s->win_io, OBJECT(d), &window_ops, s, "risc3d-gfx.window", WINDOW);
++        memory_region_enable_lockless_io(&s->win_io);
++        memory_region_add_subregion_overlap(&s->vga->vram, s->vga->vram_size - WINDOW, &s->win_io, 1);
++    }
++    memory_region_init_io(&s->io, OBJECT(d), &d3d_ops, s, "risc3d-gfx", 8);
++    isa_register_ioport(ISA_DEVICE(d), &s->io, PORT);
++    s->quit.notify = d3d_quit;
++    qemu_add_exit_notifier(&s->quit);
++}
++
++/* A saved state: pictures go to the VGA's memory. Depth is lost, and so are
++   sets of states that Direct3D has recorded. */
++static int d3d_pre_save(void *opaque)
++{
++    D3DState *s = opaque;
++    int i;
++
++    if (s->win >= 0) {
++        window_fetch(s);
++    }
++    for (i = 0; i < s->nsurf; i++) {
++        if (s->surf[i].handle) {
++            to_vram(s, i, 0, 0, INT_MAX, INT_MAX);
++        }
++    }
++    d3g_finish();
++    QEMU_BUILD_BUG_ON(sizeof s->vm_ctx != sizeof d3g_ctx);
++    memcpy(s->vm_ctx, d3g_ctx, sizeof s->vm_ctx);
++    s->vm_npal = 0;
++    g_free(s->vm_pal);
++    s->vm_pal = g_new(uint32_t, MAX_PALETTES * 257);
++    for (i = 0; i < MAX_PALETTES; i++) {
++        if (s->pal[i]) {
++            s->vm_pal[s->vm_npal * 257] = i;
++            memcpy(s->vm_pal + s->vm_npal * 257 + 1, s->pal[i], 1024);
++            s->vm_npal++;
++        }
++    }
++    s->vm_npal *= 257;
++    return 0;
++}
++
++static int d3d_post_load(void *opaque, int version)
++{
++    D3DState *s = opaque;
++    int i;
++
++    d3g_finish();
++    for (i = 0; i < MAX_CTX; i++) {
++        if (s->used[i]) {
++            Job *j = d3g_new(C_NEWCTX);
++            j->ctx = i;
++            d3g_send(j);
++        }
++    }
++    d3g_finish();
++    memcpy(d3g_ctx, s->vm_ctx, sizeof s->vm_ctx);
++    for (i = 0; i < MAX_PALETTES; i++) {
++        g_clear_pointer(&s->pal[i], g_free);
++    }
++    for (i = 0; i + 257 <= s->vm_npal; i += 257) {
++        if (s->vm_pal[i] < MAX_PALETTES) {
++            s->pal[s->vm_pal[i]] = g_memdup2(s->vm_pal + i + 1, 1024);
++        }
++    }
++    g_clear_pointer(&s->vm_pal, g_free);
++    memset(s->by_handle, 0, sizeof s->by_handle);
++    for (i = 0; i < s->nsurf; i++) {
++        Surface *f = &s->surf[i];
++        if (f->handle) {
++            s->by_handle[f->handle & 0xffff] = i + 1;
++            changed(f, 0, 0, f->w, f->h);
++            f->tex_dirty = !!(f->caps & CAP_TEXTURE) && f->off >= 0;
++            any_dirty |= f->tex_dirty;
++        }
++    }
++    if (s->win >= 0) {                  /* it was locked: the VGA's memory has it */
++        i = s->win;
++        s->win = -1;
++        s->surf[i].gpu_newer = true;
++        window_open(s, i);
++        s->surf[i].gpu_newer = false;
++        win.fetched = true;
++        s->win = i;
++    }
++    s->front_gpu = false;
++    if (s->on) {
++        s->said = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
++        vga_set_overlay(d3d_picture, s);
++    }
++    return 0;
++}
++
++static const VMStateDescription vmstate_d3d = {
++    .name = "risc3d-gfx",
++    .version_id = 2,
++    .minimum_version_id = 2,
++    .pre_save = d3d_pre_save,
++    .post_load = d3d_post_load,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(vram, D3DState),
++        VMSTATE_UINT32(vram_size, D3DState),
++        VMSTATE_UINT32(nsurf, D3DState),
++        VMSTATE_UINT32(on, D3DState),
++        VMSTATE_INT32(front, D3DState),
++        VMSTATE_INT32(win, D3DState),
++        VMSTATE_BUFFER(used, D3DState),
++        VMSTATE_UINT32_ARRAY(vm_ctx, D3DState, MAX_CTX * (sizeof(D3DContext) / 4)),
++        VMSTATE_BUFFER_UNSAFE(surf, D3DState, 1, sizeof(Surface) * MAX_SURFS),
++        VMSTATE_UINT32(vm_npal, D3DState),
++        VMSTATE_VARRAY_UINT32_ALLOC(vm_pal, D3DState, vm_npal, 0, vmstate_info_uint32, uint32_t),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void d3d_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = d3d_realize;
++    device_class_set_legacy_reset(dc, d3d_reset);
++    dc->vmsd = &vmstate_d3d;
++    dc->desc = "RISC3D GFX: Direct3D for Windows 95 and 98, with its driver; (C) 2026 Andrew Youll";
++    set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
++}
++
++static const TypeInfo d3d_info = {
++    .name = TYPE_D3D,
++    .parent = TYPE_ISA_DEVICE,
++    .instance_size = sizeof(D3DState),
++    .class_init = d3d_class_init,
++};
++
++static void d3d_register(void)
++{
++    type_register_static(&d3d_info);
++}
++type_init(d3d_register)
+diff --git a/hw/display/d3d/d3d.h b/hw/display/d3d/d3d.h
+new file mode 100644
+index 0000000..b80d0dd
+--- /dev/null
++++ b/hw/display/d3d/d3d.h
+@@ -0,0 +1,67 @@
++/*
++ * Direct3D for a Windows 95 or 98 guest, drawn by OpenGL: between the device
++ * (d3d.c, the emulated CPU's thread) and the drawing (d3d-gl.c, its own).
++ *
++ * Copyright (C) 2026 Andrew Youll
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#ifndef HW_DISPLAY_D3D_H
++#define HW_DISPLAY_D3D_H
++
++#define MAX_SURFS   4096
++#define MAX_LEVELS  12
++#define MAX_CTX     16
++
++enum { F_NONE, F_565, F_1555, F_X555, F_4444, F_X444, F_8888, F_X888, F_888, F_L8, F_A8, F_P8, F_Z16, F_Z32 };
++
++typedef struct {
++    int op;
++    int surf, z, ctx;           /* numbers of surfaces */
++    uint32_t handle;            /* the guest's name for SURF */
++    int w, h;
++    int x0, y0, x1, y1;         /* C_READ, C_WRITE, C_CLEAR */
++    /* C_DP2 */
++    uint32_t stride, fvf, nvert, ncmd;
++    uint8_t *cmd;
++    uint8_t *vert;              /* a g_atomic_rc_box: jobs can share it */
++    /* C_TEXTURE, C_WRITE, C_OVER (32-bit, alpha 0 where there's nothing): DATA; C_READ: TO */
++    int fmt, levels;
++    bool keyed;
++    bool opaque;                /* C_TEXTURE: its alpha is only for the key */
++    uint32_t key;
++    uint32_t key_rgb;           /* C_TEXTURE: its colour, 32-bit */
++    void *data;
++    uint8_t *to;
++    int pitch;
++    /* C_CLEAR */
++    uint32_t flags, colour, stencil;
++    float depth;
++} Job;
++
++enum { C_DP2, C_TEXTURE, C_WRITE, C_READ, C_CLEAR, C_SHOW, C_GONE, C_NEWCTX, C_OVER };
++
++/* For the emulated CPU's thread */
++bool d3g_start(void);
++void d3g_stop(void);
++Job *d3g_new(int op);           /* then fill it in, and: */
++void d3g_send(Job *j);
++void d3g_finish(void);          /* wait until all are done */
++void d3g_limit_shows(int n);    /* wait while more than N pictures aren't drawn */
++bool d3g_frame(unsigned *serial, int w, int h, void *dest, int pitch);
++void d3g_statistics(char *buf, size_t size, int ms);
++void d3g_widen(uint32_t *d, const void *p, int fmt, int n);     /* to 8 bits each, BGRA */
++extern int64_t d3g_us_wait;
++extern unsigned d3g_flips;
++
++/* What's in a context, with nothing to do (after d3g_finish) */
++typedef struct {
++    uint32_t rs[256];
++    uint32_t tss[8][32];
++    uint32_t vp[4];
++    int32_t rt, z;
++} D3DContext;
++extern D3DContext d3g_ctx[MAX_CTX];
++
++int d3d_command_size(const uint8_t *p, const uint8_t *end, uint32_t stride);
++
++#endif
+diff --git a/hw/display/d3d/meson.build b/hw/display/d3d/meson.build
+new file mode 100644
+index 0000000..8fc483b
+--- /dev/null
++++ b/hw/display/d3d/meson.build
+@@ -0,0 +1,5 @@
++if get_option('riscos_ui')
++  system_ss.add(when: 'CONFIG_D3D', if_true: files('d3d.c', 'd3d-gl.c'))
++elif voodoo_gl.found()
++  system_ss.add(when: 'CONFIG_D3D', if_true: [files('d3d.c', 'd3d-gl.c'), voodoo_gl])
++endif
+diff --git a/hw/display/meson.build b/hw/display/meson.build
+index a848352..310d6f8 100644
+--- a/hw/display/meson.build
++++ b/hw/display/meson.build
+@@ -143,6 +143,7 @@ if config_all_devices.has_key('CONFIG_VIRTIO_VGA')
+ endif
+ 
+ subdir('voodoo')
++subdir('d3d')
+ 
+ system_ss.add(when: 'CONFIG_OMAP', if_true: files('omap_lcdc.c'))
+ 
+diff --git a/hw/display/vga.c b/hw/display/vga.c
+index 7d18fb5..59534a2 100644
+--- a/hw/display/vga.c
++++ b/hw/display/vga.c
+@@ -2211,11 +2211,16 @@ static inline uint32_t uint_clamp(uint32_t val, uint32_t vmin, uint32_t vmax)
+     return val;
+ }
+ 
++VGACommonState *vga_first;
++
+ bool vga_common_init(VGACommonState *s, Object *obj, Error **errp)
+ {
+     int i, j, v, b;
+     Error *local_err = NULL;
+ 
++    if (!vga_first) {
++        vga_first = s;
++    }
+     for(i = 0;i < 256; i++) {
+         v = 0;
+         for(j = 0; j < 8; j++) {
+diff --git a/hw/display/vga_int.h b/hw/display/vga_int.h
+index 4fb265c..d7e6217 100644
+--- a/hw/display/vga_int.h
++++ b/hw/display/vga_int.h
+@@ -162,6 +162,7 @@ static inline int c6_to_8(int v)
+ }
+ 
+ /* Another card shows its picture in place of the VGA's (NULL: no more) */
++extern VGACommonState *vga_first;
+ void vga_set_overlay(void (*picture)(void *opaque, QemuConsole *con), void *opaque);
+ bool vga_common_init(VGACommonState *s, Object *obj, Error **errp);
+ void vga_init(VGACommonState *s, Object *obj, MemoryRegion *address_space,
+diff --git a/ui/riscos-front/front.c b/ui/riscos-front/front.c
+index b7d0c4d..8d26fff 100644
+--- a/ui/riscos-front/front.c
++++ b/ui/riscos-front/front.c
+@@ -95,15 +95,16 @@ static const char *const help[N_ICONS] = {
+     [I_MEM_B] = "Click to choose how much memory.",
+     [I_BOOT] = "Which disc the computer tries to start from first.",
+     [I_BOOT_B] = "Click to choose which disc to start from.",
+-    [I_CARD] = "The graphics card for the desktop. Windows 95 has a driver "
+-               "for the Cirrus Logic.",
++    [I_CARD] = "Windows 95 has a driver for the Cirrus Logic. RISC3D GFX "
++               "has Direct3D too: Windows finds its driver in the floppy "
++               "drive.",
+     [I_CARD_B] = "Click to choose the graphics card.",
+     [I_SCALE] = "How large to show the computer's screen.",
+     [I_SCALE_B] = "Click to choose how large to show the screen.",
+     [I_FULL] = "Start with the computer filling the screen. Shift-F11 "
+                "changes to and from a window.",
+     [I_VOODOO] = "Adds a 3dfx Voodoo card for 3D games. It works beside the "
+-                 "graphics card above, and needs 3dfx's driver in Windows.",
++                 "Cirrus Logic, and needs 3dfx's driver in Windows.",
+     [I_GPU] = "Draw the 3dfx card's pictures with OpenGL, so on this "
+               "computer's graphics processor with !RISC3D. Otherwise the ARM "
+               "draws them.",
+diff --git a/ui/riscos-front/machine.c b/ui/riscos-front/machine.c
+index c476ce6..bdef230 100644
+--- a/ui/riscos-front/machine.c
++++ b/ui/riscos-front/machine.c
+@@ -10,13 +10,18 @@
+ #include <string.h>
+ #include "machine.h"
+ 
++#define MACH_RISC3D "risc3d-gfx"        /* a VGA, and our Direct3D for it */
++#define ITS_VGA "VGA,vgamem_mb=32"
++#define ITS_DISC "/<QEMU$Dir>/Drivers/RISC3DGFX"
++#define ITS_DRIVE "file=" ITS_DISC ",format=raw,if=floppy,index=0,readonly=on"
++
+ const MachChoice mach_cpus[] = {
+     { "486", "486" }, { "Pentium", "pentium" }, { "Pentium II", "pentium2" },
+     { "Pentium III", "pentium3" }, { NULL, NULL }
+ };
+ const MachChoice mach_displays[] = {
+     { "Cirrus Logic 5446", "cirrus" }, { "Standard VGA", "std" },
+-    { NULL, NULL }
++    { "RISC3D GFX", MACH_RISC3D }, { NULL, NULL }
+ };
+ const MachChoice mach_boots[] = {
+     { "Hard disc", "cda" }, { "CD", "dca" }, { "Floppy", "acd" },
+@@ -292,6 +297,7 @@ int mach_args(const Machine *m, char **argv, int max, char *buf, size_t size,
+     Args a = { argv, 0, max, buf, size, 0, 0 };
+     char u[MACH_PATH + 2], c[2 * MACH_PATH + 4], w[MACH_EXTRA];
+     const char *s = m->extra;
++    int risc3d = !strcmp(mach_displays[m->display].opt, MACH_RISC3D);
+ 
+     commas(c, sizeof(c), m->name);
+     add(&a, "-name");
+@@ -303,7 +309,15 @@ int mach_args(const Machine *m, char **argv, int max, char *buf, size_t size,
+     add(&a, "-m");
+     add(&a, "%d", m->memory);
+     add(&a, "-vga");
+-    add(&a, "%s", mach_displays[m->display].opt);
++    if (risc3d) {
++        add(&a, "none");
++        add(&a, "-device");
++        add(&a, ITS_VGA);
++        add(&a, "-device");
++        add(&a, MACH_RISC3D);
++    } else {
++        add(&a, "%s", mach_displays[m->display].opt);
++    }
+     add(&a, "-accel");
+     add(&a, "tcg,tb-size=64");
+     for (int i = 0; i < DISCS; i++) {
+@@ -314,6 +328,11 @@ int mach_args(const Machine *m, char **argv, int max, char *buf, size_t size,
+             add(&a, "file=%s,format=%s,%s", c, format(u), place[i]);
+         }
+     }
++    if (risc3d && !m->disc[DISC_FLOPPY][0] &&
++        strcmp(mach_boots[m->boot].opt, "acd")) {
++        add(&a, "-drive");              /* Windows looks there for a driver */
++        add(&a, ITS_DRIVE);
++    }
+     add(&a, "-boot");
+     add(&a, "order=%s", mach_boots[m->boot].opt);
+     if (m->network) {
+@@ -456,8 +475,17 @@ int mach_import(Machine *m, const char *text)
+             m->memory = atoi(v);
+         } else if (!strcmp(o, "-vga") && (i = find(mach_displays, v)) >= 0) {
+             m->display = i;
++        } else if (!strcmp(o, "-device") && !strcmp(v, MACH_RISC3D)) {
++            m->display = find(mach_displays, MACH_RISC3D);
++        } else if (strstr(text, " " MACH_RISC3D) &&
++                   ((!strcmp(o, "-vga") && !strcmp(v, "none")) ||
++                    (!strcmp(o, "-device") && !strcmp(v, ITS_VGA)) ||
++                    (!strcmp(o, "-drive") && !strcmp(v, ITS_DRIVE)))) {
++            ;
+         } else if (!strcmp(o, "-drive") && import_drive(m, v)) {
+             ;
++        } else if (!strcmp(o, "-boot") && !strncmp(v, "order=", 6) && (i = find(mach_boots, v + 6)) >= 0) {
++            m->boot = i;
+         } else if (!strcmp(o, "-boot") && (!strcmp(v, "d") || !strcmp(v, "order=d"))) {
+             m->boot = find(mach_boots, "dca");
+         } else if (!strcmp(o, "-boot") && (!strcmp(v, "a") || !strcmp(v, "order=a"))) {
+diff --git a/ui/riscos-front/test-machine.c b/ui/riscos-front/test-machine.c
+index 4f0ecc2..1613b99 100644
+--- a/ui/riscos-front/test-machine.c
++++ b/ui/riscos-front/test-machine.c
+@@ -19,6 +19,8 @@ int main(int argc, char **argv)
+     strcpy(m.disc[3], "HostFS::HardDisc4.0.$.a.b/ima"); f = tmpfile(); assert(mach_write(&m, f)); rewind(f); assert(mach_read(&n, f)); assert(!memcmp(&m, &n, sizeof m)); fclose(f);
+     mach_to_unix(t, sizeof t, m.disc[3]); assert(!strcmp(t, "/HostFS::HardDisc4.0.$/a/b.ima")); mach_to_riscos(t, sizeof t, "/HostFS::HardDisc4.0.$/a/b.ima"); assert(!strcmp(t, m.disc[3]));
+     mach_leaf(t, sizeof t, "Games 3D."); assert(!strcmp(t, "Games_3D_"));
++    mach_defaults(&m); m.display = 2; strcpy(m.disc[0], "A::B.$.c"); c = mach_args(&m, a, MACH_ARGS, buf, sizeof buf, fmt); strcpy(t, "!QEMU"); for (int i = 0; i < c; i++) if (a[i][0] == '-' || !strchr(a[i], ' ')) strcat(strcat(t, " "), a[i]); else strcat(strcat(strcat(t, " \""), a[i]), "\"");
++    puts(t); assert(strstr(t, " -vga none -device VGA,vgamem_mb=32 -device risc3d-gfx ") && strstr(t, "Drivers/RISC3DGFX")); assert(mach_import(&n, t)); assert(!memcmp(&m, &n, sizeof m));
+     memset(m.extra, 'x', 500); m.extra[500] = 0; assert(mach_args(&m, a, MACH_ARGS, buf, 300, fmt) == -1); assert(mach_args(&m, a, 6, buf, sizeof buf, fmt) == -1);
+     if (argc > 1) { f = fopen(argv[1], "wb"); assert(mach_new_disc(f, argc > 2 ? 100000 : 500)); fclose(f); }
+     puts("ok"); return 0;
+-- 
+2.43.0
+

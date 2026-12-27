@@ -4,8 +4,24 @@ All the changes made to QEMU 10.2.0 and its libraries for RISC OS. The numbers i
 
 ## Since beta 2 (not released)
 
+### New: a graphics card of our own, RISC3D GFX
+
+- **RISC3D GFX** (49), a graphics card with Direct3D up to DirectX 7, for Windows 95. A game's triangles go to QEMU in whole buffers, with one instruction each, and are drawn with OpenGL on another core.
+
+| Populous, village, frames a second | Raspberry Pi 4 | ARMX6 |
+|---|---|---|
+| RISC3D GFX | 27-28 | 4 |
+| The 3dfx card | 20 | 3 |
+| No 3D card | 27 | 4-5 |
+
+- Its Windows driver is supplied: `!QEMU.Drivers.RISC3DGFX` is a floppy disc, which is in the PC's drive by itself when that card is chosen. The source is in `windows/risc3d-gfx`. All of its DirectDraw and Direct3D part is new; the rest is VMDISP9x's.
+- Choose it in Choices, as the card. A game that writes on the picture only moves the part it touches.
+- The program needs 22300K for this, not 21700K.
+- Not done: transforming and lighting (Direct3D does them), stencils, bump maps, compressed textures. Windows 98 hasn't been tried.
+
 ### Faster
 
+- **Interrupts and far calls read the PC's memory a shorter way** (48): about 47 ARM instructions for each word, not 92. That should be worth about 2% in the Age of Empires games. It's worked out from a profile, not timed.
 - **A quicker address check for the PC's stack** (46): four ARM instructions instead of six or seven. Measured with the same program, with it off and on:
 
 | Frames a second | Raspberry Pi 4, off | On | ARMX6, off | On |
@@ -23,7 +39,8 @@ All the changes made to QEMU 10.2.0 and its libraries for RISC OS. The numbers i
 
 ### For testing
 
-- `tests/paging` also changes the page the stack is on (46).
+- `tests/paging` also changes the page the stack is on (46), and `stk.c` there tries interrupts, far calls and segment loads with the stack over a page's edge (48).
+- `windows/risc3d-gfx/tests`: programs for Windows that draw one of everything (49).
 
 ## 10.2.0-riscos1-beta2 (26 December 2026)
 
