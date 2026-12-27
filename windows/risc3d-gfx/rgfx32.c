@@ -8,7 +8,7 @@
  * loaded above 2 GB, where Windows 95 lets all programs see one copy.
  *
  * Copyright (C) 2026 Andrew Youll
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: MIT
  */
 #include <windows.h>
 #include <initguid.h>

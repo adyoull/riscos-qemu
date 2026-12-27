@@ -14,7 +14,7 @@ All the changes made to QEMU 10.2.0 and its libraries for RISC OS. The numbers i
 | The 3dfx card | 20 | 3 |
 | No 3D card | 27 | 4-5 |
 
-- Its Windows driver is supplied: `!QEMU.Drivers.RISC3DGFX` is a floppy disc, which is in the PC's drive by itself when that card is chosen. The source is in `windows/risc3d-gfx`. All of its DirectDraw and Direct3D part is new; the rest is VMDISP9x's.
+- Its Windows driver is supplied: `!QEMU.Drivers.RISC3DGFX` is a floppy disc, which is in the PC's drive by itself when that card is chosen. The source is in `windows/risc3d-gfx`. All of its DirectDraw and Direct3D part is new; the rest is VMDISP9x's. The driver has the MIT licence.
 - Choose it in Choices, as the card. A game that writes on the picture only moves the part it touches.
 - The program needs 22300K for this, not 21700K.
 - Not done: transforming and lighting (Direct3D does them), stencils, bump maps, compressed textures. Windows 98 hasn't been tried.

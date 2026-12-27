@@ -82,6 +82,6 @@ Please open an issue, and attach `<Wimp$ScrapDir>.qemulog`.
 
 ## Licence and credits
 
-GPL version 2, as QEMU: see `LICENSE`, and `app/!QEMU/Licences` for the rest. QEMU is by Fabrice Bellard and the QEMU team. The 3dfx card's emulation is based on Aaron Giles's, from MAME by way of DOSBox-X. The RISC3D GFX driver has Jaroslav Hensl's VMDISP9x and Michal Necasek's BOXV9x in it.
+GPL version 2, as QEMU: see `LICENSE`, and `app/!QEMU/Licences` for the rest. QEMU is by Fabrice Bellard and the QEMU team. The 3dfx card's emulation is based on Aaron Giles's, from MAME by way of DOSBox-X. The RISC3D GFX card's Windows driver has the MIT licence, with Jaroslav Hensl's VMDISP9x and Michal Necasek's BOXV9x in it.
 
 I've used AI to help with this. The code, build scripts and documentation were written with Anthropic's Claude as a coding assistant. I set the direction and made the decisions, and I review what goes into the repository.

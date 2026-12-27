@@ -25,7 +25,7 @@ $C -O2 $1 -shared -Wl,--image-base,0xB00B0000,--disable-dynamicbase,--disable-nx
 python3 $HERE/share.py rgfx32.dll
 mv rgfx.drv rgfx.vxd rgfx32.dll ..; cd ..
 for f in lock squares; do $C -w -Os -mwindows -Wl,-e,_start,--subsystem,windows:4.0 -o $f.exe $HERE/tests/$f.c -lkernel32 -luser32 -lgdi32 -ldxguid; done
-cp $HERE/rgfx.inf .; { cat $HERE/README.txt; echo; echo; cat $V/LICENSE; } | sed 's/\r*$/\r/' > licence.txt
+cp $HERE/rgfx.inf .; { cat $HERE/README.txt; tail -n +5 $HERE/LICENSE; } | sed 's/\r*$/\r/' > licence.txt
 dd if=/dev/zero of=risc3d-gfx.img bs=1024 count=1440 status=none; mformat -i risc3d-gfx.img -f 1440 -v RISC3DGFX ::
 mcopy -i risc3d-gfx.img rgfx.drv rgfx.vxd rgfx32.dll rgfx.inf licence.txt ::
 rm -rf o; ls -la

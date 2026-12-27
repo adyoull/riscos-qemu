@@ -8,7 +8,7 @@
  * which the 32-bit side checks when it's compiled.
  *
  * Copyright (C) 2026 Andrew Youll
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: MIT
  */
 #ifndef RGFX_H
 #define RGFX_H

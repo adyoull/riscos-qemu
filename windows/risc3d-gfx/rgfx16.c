@@ -4,7 +4,7 @@
  * the 32-bit DLL's (rgfx32.c); they share a block of memory (rgfx.h).
  *
  * Copyright (C) 2026 Andrew Youll
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: MIT
  */
 #include "winhack.h"
 #include <gdidefs.h>

@@ -1,5 +1,5 @@
 /* A picture of triangles, and what a program writes to and reads from it while it's locked.
-   Copyright (C) 2026 Andrew Youll. SPDX-License-Identifier: GPL-2.0-or-later */
+   Copyright (C) 2026 Andrew Youll. SPDX-License-Identifier: MIT */
 #define INITGUID
 #define CINTERFACE
 #define DIRECT3D_VERSION 0x700

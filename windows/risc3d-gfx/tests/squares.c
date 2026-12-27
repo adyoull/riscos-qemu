@@ -1,7 +1,7 @@
 /* A picture with a square for each thing the driver should do. What each should
    look like is in its comment. squares 8, 16 or 32: the display's depth (16);
    squares b: copied to the display, as in a window, but for a corner, not flipped.
-   Copyright (C) 2026 Andrew Youll. SPDX-License-Identifier: GPL-2.0-or-later */
+   Copyright (C) 2026 Andrew Youll. SPDX-License-Identifier: MIT */
 #define INITGUID
 #define CINTERFACE
 #define DIRECT3D_VERSION 0x700

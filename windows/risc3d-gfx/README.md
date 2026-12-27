@@ -28,4 +28,4 @@ Building needs Open Watcom 2, MinGW-w64 for i686, Python 3, gcc and mtools. The 
 - W buffers, stencils, bump maps and compressed textures. Programs are told so.
 - Screens of 256 colours have no 3D, as on most cards.
 
-(C) 2026 Andrew Youll, GPL 2 or later; `vmdisp9x/` is MIT, (C) Jaroslav Hensl, Michal Necasek and others.
+MIT licence: ours is (C) 2026 Andrew Youll (`LICENSE`), and `vmdisp9x/` is (C) Jaroslav Hensl, Michal Necasek and others. QEMU's side of the card, `hw/display/d3d`, is GPL 2 or later, as QEMU is.
