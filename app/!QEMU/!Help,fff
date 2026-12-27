@@ -76,7 +76,7 @@ Windows 95 and 98
                in Device Manager to "PCI bus", or Windows won't find the
                network card. FreeDOS-floppy.zip, where you got QEMU, starts
                a PC that has no start-up floppy.
-  Only Windows 95 has been run. Windows 98 hasn't been tried.
+  Windows 95 is what's been tested. Windows 98 has been started, by a user.
 
 Speed, with MWC 1.24 and RISC3D. Games in frames a second.
                                               Raspberry Pi 4   ARMX6

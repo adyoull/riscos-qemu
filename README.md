@@ -52,7 +52,7 @@ It installs from its own CD: see Chapter 5 of the user guide. Most Windows 95 CD
 
 | | |
 |---|---|
-| `patches/` | the port: 49 patches on QEMU v10.2.0 |
+| `patches/` | the port: 50 patches on QEMU v10.2.0 |
 | `app/!QEMU` | the application, without its two programs and the guide |
 | `docs/guide/` | the user guide; `art/guide.py` makes it |
 | `windows/risc3d-gfx/` | the RISC3D GFX card's Windows driver |

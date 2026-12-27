@@ -1,0 +1,47 @@
+From 5ac9302fd93615122592de1cbee4188a375e48a3 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 13:35:20 +0000
+Subject: [PATCH] RISC OS: right colours when the GPU draws the picture but
+ doesn't show it
+
+On RISC OS on Linux with a GPU, the picture is drawn by it and then plotted
+by the processor. At its own size riscos-mesa copies the pixels as they are,
+so red and blue were swapped in 16 million colours. Patch 39 took the screen's
+order only where there's no GPU at all; now it's always taken.
+
+Reported by Chris Gransden on a Windows Dev Kit 2023.
+---
+ ui/riscos-present.c | 13 ++++++-------
+ 1 file changed, 6 insertions(+), 7 deletions(-)
+
+diff --git a/ui/riscos-present.c b/ui/riscos-present.c
+index 03345ca..b011c89 100644
+--- a/ui/riscos-present.c
++++ b/ui/riscos-present.c
+@@ -118,17 +118,16 @@ bool rop_init(int win_desk, int win_full, bool want_linear)
+         rop_quit();
+         return 0;
+     }
+-    /* With the GPU, the core's colour order (0x00RRGGBB) if there's a choice.
+-       The copy has the screen's order, which EGL lists first: at the picture's
+-       own size riscos-mesa (to 20.3.5-36) plots with OS_SpriteOp 34, which
+-       doesn't convert, so red and blue were swapped where there's no overlay
+-       either (RISC OS on Linux). */
++    /* The screen's colour order, which EGL lists first. At the picture's own
++       size riscos-mesa (20.3.5-36) can plot with OS_SpriteOp 34, which
++       doesn't convert, so red and blue were swapped where neither the GPU nor
++       an overlay shows the picture. RISC OS on Linux is always so, though
++       its GPU may draw it. */
+     cfg = cfgs[0];
+     for (i = 0; i < n; i++) {
+         EGLint vis = -1;
+         eglGetConfigAttrib(dpy, cfgs[i], EGL_NATIVE_VISUAL_ID, &vis);
+-        if (vis == EGL_RISCOS_VISUAL_TRGB ||
+-            (!use_gl && vis == EGL_RISCOS_VISUAL_TBGR)) {
++        if (vis == EGL_RISCOS_VISUAL_TRGB || vis == EGL_RISCOS_VISUAL_TBGR) {
+             cfg = cfgs[i];
+             break;
+         }
+-- 
+2.43.0
+
