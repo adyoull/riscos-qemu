@@ -64,7 +64,7 @@ Each release has the **complete source** as `qemu-...-source.tar.xz`, with QEMU 
 
 ## Building
 
-You need [riscos-crossdev](https://github.com/adyoull/riscos-crossdev) with [UnixLib](https://github.com/adyoull/riscos-unixlib) 5.0.3.19 or later, [riscos-mesa](https://github.com/adyoull/riscos-mesa)'s devkit, and GLib, pixman, PCRE2 and libintl as [riscos-gtk](https://github.com/adyoull/riscos-gtk) builds them. The scripts expect QEMU in `/work/q-v10.2.0`; change the paths in them to yours.
+You need [riscos-crossdev](https://github.com/adyoull/riscos-crossdev) with [UnixLib](https://github.com/adyoull/riscos-unixlib) 5.0.3.20 or later, [riscos-mesa](https://github.com/adyoull/riscos-mesa)'s devkit, and GLib, pixman, PCRE2 and libintl as [riscos-gtk](https://github.com/adyoull/riscos-gtk) builds them. The scripts expect QEMU in `/work/q-v10.2.0`; change the paths in them to yours.
 
 ```
 git clone --branch v10.2.0 https://gitlab.com/qemu-project/qemu.git q-v10.2.0
