@@ -17,6 +17,10 @@ All the changes made to QEMU 10.2.0 and its libraries for RISC OS. The numbers i
 
 - `QEMU$StackPage 0` turns that off (46).
 
+### Fixed
+
+- QEMU for computers other than ARM builds again: patch 46 left it unable to link (47).
+
 ### For testing
 
 - `tests/paging` also changes the page the stack is on (46).

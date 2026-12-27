@@ -1,0 +1,34 @@
+From 7beb8807960e0bf538411777b1732e1ea7b626c2 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 07:23:05 +0000
+Subject: [PATCH] tcg: tcg_guest_stack is for every host
+
+Patch 46 declared it with the ARM code, so QEMU for other hosts didn't link.
+---
+ tcg/tcg.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/tcg/tcg.c b/tcg/tcg.c
+index 1721123..40724a0 100644
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -67,6 +67,8 @@
+ 
+ /* Forward declarations for functions declared in tcg-target.c.inc and
+    used here. */
++int tcg_guest_stack;
++
+ static void tcg_target_init(TCGContext *s);
+ static void tcg_target_qemu_prologue(TCGContext *s);
+ static bool patch_reloc(tcg_insn_unit *code_ptr, int type,
+@@ -6915,7 +6917,6 @@ static void tcg_out_st_helper_args(TCGContext *s, const TCGLabelQemuLdst *ldst,
+  */
+ #define REUSE_NEAR  1024
+ 
+-int tcg_guest_stack;
+ static int tlb_reuse = -1;      /* QEMU$TLBReuse 0 turns it off */
+ static int tlb_stack = -1;      /* QEMU$StackPage 0 turns it off */
+ 
+-- 
+2.43.0
+

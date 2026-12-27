@@ -51,7 +51,7 @@ It installs from its own CD: see Chapter 5 of the user guide. Most Windows 95 CD
 
 | | |
 |---|---|
-| `patches/` | the port: 46 patches on QEMU v10.2.0 |
+| `patches/` | the port: 47 patches on QEMU v10.2.0 |
 | `app/!QEMU` | the application, without its two programs and the guide |
 | `docs/guide/` | the user guide; `art/guide.py` makes it |
 | `seabios/` | one correction to SeaBIOS 1.17.0 (the clock was wrong after 21:51), and the configuration |
