@@ -1,0 +1,390 @@
+From 65ecfcfa10aa810303083d67decca5185f375623 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 01:52:50 +0000
+Subject: [PATCH] tcg/arm: a quicker address check for the stack
+
+Of the address checks in Windows games' code, 30 to 45% are for the guest's
+stack, and nearly all of those are to the page of the last one. That page
+now has a place of its own beside env (CPUTLBStack), so the check is four
+instructions, where a load took six and a store seven. If it's another page,
+code shared by all blocks looks in the table and keeps what it finds.
+
+Only an ordinary page that can be read and written is kept there. It's
+forgotten whenever the table's own entry would be.
+
+tcg_tlb_reuse_pass() marks the accesses made from ESP. Those from EBP too
+made it slower: many programs use it for other things.
+
+QEMU$StackPage 0 turns it off.
+---
+ accel/tcg/cputlb.c          |  40 +++++++++++++
+ include/exec/memopidx.h     |   1 +
+ include/hw/core/cpu.h       |  17 ++++++
+ include/tcg/tcg.h           |   1 +
+ target/i386/tcg/translate.c |   3 +
+ tcg/arm/tcg-target.c.inc    | 108 +++++++++++++++++++++++++++++++++++-
+ tcg/tcg.c                   |   8 +++
+ 7 files changed, 177 insertions(+), 1 deletion(-)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 009a9bc..41b417e 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -410,6 +410,28 @@ static void tlb_mmu_flush_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast)
+     memset(desc->vtable, -1, sizeof(desc->vtable));
+ }
+ 
++/*
++ * Forget the stack's page (CPUTLBStack). Called with tlb_lock_held.
++ * Generated code fills it in without the lock, so another thread's
++ * tlb_reset_dirty() could come between its look at the table and that. The
++ * others only do it for a screen's memory, where no stack is.
++ */
++static inline void tlb_stack_drop_locked(CPUState *cpu, int mmu_idx)
++{
++    if (tlb_stack_slot(mmu_idx) < TLB_STACK_MODES) {
++        qatomic_set(&cpu->neg.tlb.stack[tlb_stack_slot(mmu_idx)].tag, -1);
++    }
++}
++
++static inline void tlb_stack_drop_page_locked(CPUState *cpu, int mmu_idx,
++                                              vaddr page)
++{
++    if (tlb_stack_slot(mmu_idx) < TLB_STACK_MODES &&
++        cpu->neg.tlb.stack[tlb_stack_slot(mmu_idx)].tag == (uint32_t)page) {
++        tlb_stack_drop_locked(cpu, mmu_idx);
++    }
++}
++
+ /* Entry @index is about to be filled. Called with tlb_lock_held. */
+ static inline void tlb_note_used_locked(CPUTLBDesc *desc, unsigned int index)
+ {
+@@ -454,6 +476,7 @@ static void tlb_flush_one_mmuidx_locked(CPUState *cpu, int mmu_idx,
+     CPUTLBDesc *desc = &cpu->neg.tlb.d[mmu_idx];
+     CPUTLBDescFast *fast = cpu_tlb_fast(cpu, mmu_idx);
+ 
++    tlb_stack_drop_locked(cpu, mmu_idx);
+     tlb_mmu_resize_locked(desc, fast, now);
+     tlb_mmu_flush_locked(desc, fast);
+ }
+@@ -492,6 +515,7 @@ void tlb_init(CPUState *cpu)
+ 
+     for (i = 0; i < NB_MMU_MODES; i++) {
+         tlb_mmu_init(&cpu->neg.tlb.d[i], cpu_tlb_fast(cpu, i), now);
++        tlb_stack_drop_locked(cpu, i);
+     }
+ }
+ 
+@@ -693,6 +717,8 @@ void tlb_flush_changed(CPUState *cpu, const uint32_t *pd, MMUIdxMap fixed,
+         CPUTLBDescFast *fast = cpu_tlb_fast(cpu, mmu_idx);
+         unsigned int kept = 0;
+ 
++        tlb_stack_drop_locked(cpu, mmu_idx);
++
+         if (!desc->used || desc->large_page_addr != (vaddr)-1) {
+             tlb_flush_one_mmuidx_locked(cpu, mmu_idx, now);
+             if (!desc->used) {
+@@ -824,6 +850,8 @@ static void tlb_flush_page_locked(CPUState *cpu, int midx, vaddr page)
+     vaddr lp_addr = cpu->neg.tlb.d[midx].large_page_addr;
+     vaddr lp_mask = cpu->neg.tlb.d[midx].large_page_mask;
+ 
++    tlb_stack_drop_locked(cpu, midx);
++
+     /* Check if we need to flush due to large pages.  */
+     if ((page & lp_mask) == lp_addr) {
+         tlb_debug("forcing full flush midx %d (%016"
+@@ -988,6 +1016,8 @@ static void tlb_flush_range_locked(CPUState *cpu, int midx,
+     CPUTLBDescFast *f = cpu_tlb_fast(cpu, midx);
+     vaddr mask = MAKE_64BIT_MASK(0, bits);
+ 
++    tlb_stack_drop_locked(cpu, midx);
++
+     /*
+      * If @bits is smaller than the tlb size, there may be multiple entries
+      * within the TLB; otherwise all addresses that match under @mask hit
+@@ -1245,6 +1275,15 @@ void tlb_reset_dirty(CPUState *cpu, uintptr_t start, uintptr_t length)
+         unsigned int n = desc->used ? desc->n_used : tlb_n_entries(fast);
+         unsigned int i;
+ 
++        if (tlb_stack_slot(mmu_idx) < TLB_STACK_MODES) {
++            CPUTLBStack *st = &cpu->neg.tlb.stack[tlb_stack_slot(mmu_idx)];
++            uintptr_t host = st->tag + st->addend;
++
++            if (st->tag != -1 && host - start < length) {
++                tlb_stack_drop_locked(cpu, mmu_idx);
++            }
++        }
++
+         for (i = 0; i < n; i++) {
+             unsigned int k = desc->used ? desc->used[i] : i;
+ 
+@@ -1507,6 +1546,7 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
+                     MMU_DATA_STORE, prot & PAGE_WRITE);
+ 
+     tlb_note_used_locked(desc, index);
++    tlb_stack_drop_page_locked(cpu, mmu_idx, addr_page);
+     copy_tlb_helper_locked(te, &tn);
+     tlb_n_used_entries_inc(cpu, mmu_idx);
+     qemu_spin_unlock(&tlb->c.lock);
+diff --git a/include/exec/memopidx.h b/include/exec/memopidx.h
+index dadcb40..0c8effe 100644
+--- a/include/exec/memopidx.h
++++ b/include/exec/memopidx.h
+@@ -35,6 +35,7 @@ static inline MemOpIdx make_memop_idx(MemOp op, unsigned idx)
+  * Hints from tcg_tlb_reuse_pass to the back end, which takes them out: the
+  * access is probably, or certainly, to the page of the last one.
+  */
++#define MEMOPIDX_STACK  (1u << 29)      /* or that of the guest's stack */
+ #define MEMOPIDX_NEAR   (1u << 30)
+ #define MEMOPIDX_SAME   (1u << 31)
+ 
+diff --git a/include/hw/core/cpu.h b/include/hw/core/cpu.h
+index 7075644..6cfc8d7 100644
+--- a/include/hw/core/cpu.h
++++ b/include/hw/core/cpu.h
+@@ -349,10 +349,27 @@ typedef struct CPUTLBCommon {
+  * Since this is placed within CPUNegativeOffsetState, the smallest
+  * negative offsets are at the end of the struct.
+  */
++/*
++ * The page of the guest's stack, for generated code to look at before the
++ * table: one for each of a few MMU modes, those of a PC's 32-bit code among
++ * them (there's room for no more in reach of LDRD). Only ever
++ * an ordinary page that can be read and written, copied from its entry by
++ * tcg_out_stack_stub() in tcg/arm; tag is -1 if there is none.
++ */
++typedef struct CPUTLBStack {
++    uint32_t addend;
++    uint32_t tag;
++} CPUTLBStack;
++#define TLB_STACK_MODES 4
++#define TLB_STACK_FIRST 2
++/* The one for an MMU mode, or a number that's too big */
++#define tlb_stack_slot(mmu_idx) ((unsigned)(mmu_idx) - TLB_STACK_FIRST)
++
+ typedef struct CPUTLB {
+ #ifdef CONFIG_TCG
+     CPUTLBCommon c;
+     CPUTLBDesc d[NB_MMU_MODES];
++    CPUTLBStack stack[TLB_STACK_MODES];
+     CPUTLBDescFast f[NB_MMU_MODES];
+ #endif
+ } CPUTLB;
+diff --git a/include/tcg/tcg.h b/include/tcg/tcg.h
+index 8d3abdd..e6c4e80 100644
+--- a/include/tcg/tcg.h
++++ b/include/tcg/tcg.h
+@@ -492,6 +492,7 @@ extern __thread TCGContext *tcg_ctx;
+ extern const void *tcg_code_gen_epilogue;
+ extern uintptr_t tcg_splitwx_diff;
+ extern TCGv_env tcg_env;
++extern int tcg_guest_stack;     /* its stack pointer's temp_idx, or 0 */
+ 
+ bool in_code_gen_buffer(const void *p);
+ 
+diff --git a/target/i386/tcg/translate.c b/target/i386/tcg/translate.c
+index dade779..878b84e 100644
+--- a/target/i386/tcg/translate.c
++++ b/target/i386/tcg/translate.c
+@@ -4112,6 +4112,9 @@ void tcg_x86_init(void)
+                                          offsetof(CPUX86State, regs[i]),
+                                          reg_names[i]);
+     }
++#ifndef TARGET_X86_64
++    tcg_guest_stack = temp_idx(tcgv_i32_temp(cpu_regs[R_ESP]));
++#endif
+ 
+     for (i = 0; i < 6; ++i) {
+         cpu_seg_base[i]
+diff --git a/tcg/arm/tcg-target.c.inc b/tcg/arm/tcg-target.c.inc
+index fcf7669..297b281 100644
+--- a/tcg/arm/tcg-target.c.inc
++++ b/tcg/arm/tcg-target.c.inc
+@@ -1401,6 +1401,19 @@ enum {
+ #define REUSE_YES       1
+ #define REUSE_SAME      2       /* TMP isn't the address to compare */
+ #define REUSE_SWAPPED   4       /* a load with the registers of a store */
++#define REUSE_STACK     8       /* the entry is CPUTLBStack's */
++
++/* [is_ld][tlb_stack_slot], or NULL */
++static const tcg_insn_unit *stack_stub[2][TLB_STACK_MODES];
++
++static int tlb_stack_ofs(TCGContext *s, unsigned mmu_idx)
++{
++    QEMU_BUILD_BUG_ON((int)(offsetof(CPUNegativeOffsetState, tlb.stack[0]) -
++                            sizeof(CPUNegativeOffsetState)) < -255);
++    return offsetof(CPUNegativeOffsetState,
++                    tlb.stack[tlb_stack_slot(mmu_idx)]) -
++           sizeof(CPUNegativeOffsetState);
++}
+ 
+ static void tcg_out_tlb_drop(TCGContext *s)
+ {
+@@ -1536,11 +1549,71 @@ static const tcg_insn_unit *tcg_out_ldst_stub(TCGContext *s, bool is_ld,
+     return start;
+ }
+ 
++/*
++ * It wasn't the page in CPUTLBStack: look in the table, and if the entry
++ * there is for an ordinary page, keep it for the next time.
++ * On entry: R0 the address, TMP what the entry should be, R1 where to go if
++ * it isn't, LR the insn after the check. A load that has found it goes there;
++ * a store goes to R1 with EQ. R0, TMP and LR are left as they were, and R2
++ * and R3 are as the access expects, or its slow path.
++ */
++static const tcg_insn_unit *tcg_out_stack_stub(TCGContext *s, bool is_ld,
++                                               unsigned mmu_idx)
++{
++    const tcg_insn_unit *start = tcg_splitwx_to_rx(s->code_ptr);
++
++    tcg_out_st32_12(s, COND_AL, TCG_REG_R1, TCG_REG_CALL_STACK, 8);
++    tcg_out_ldrd_8(s, COND_AL, TCG_REG_R2, TCG_AREG0,
++                   tlb_mask_table_ofs(s, mmu_idx));
++    tcg_out_dat_reg(s, COND_AL, ARITH_AND, TCG_REG_R2, TCG_REG_R2, TCG_REG_R0,
++                    SHIFT_IMM_LSR(TARGET_PAGE_BITS - CPU_TLB_ENTRY_BITS));
++    tcg_out_dat_reg(s, COND_AL, ARITH_ADD, TCG_REG_R1, TCG_REG_R3,
++                    TCG_REG_R2, 0);
++    tcg_out_ldrd_8(s, COND_AL, TCG_REG_R2, TCG_REG_R1, 4);
++    tcg_out_dat_reg(s, COND_AL, ARITH_CMP, 0, TCG_REG_R3, TCG_REG_TMP, 0);
++    if (is_ld) {
++        /* It has to be one that can be read, too, for loads to use. */
++        tcg_insn_unit *no = s->code_ptr;
++
++        tcg_out_b_imm(s, COND_NE, 0);
++        tcg_out_ld32_12(s, COND_AL, TCG_REG_R1, TCG_REG_R1, 0);
++        tcg_out_dat_reg(s, COND_AL, ARITH_CMP, 0, TCG_REG_R1, TCG_REG_TMP, 0);
++        tcg_out_strd_8(s, COND_EQ, TCG_REG_R2, TCG_AREG0,
++                       tlb_stack_ofs(s, mmu_idx));
++        tcg_out_b_reg(s, COND_EQ, TCG_REG_R14);
++        tcg_out_dat_imm(s, COND_AL, ARITH_CMP, 0, TCG_REG_R1, 0);
++        tcg_out_ld32_12(s, COND_AL, TCG_REG_PC, TCG_REG_CALL_STACK, 8);
++
++        /* A page that can only be read, or has code on it. */
++        reloc_pc24(no, tcg_splitwx_to_rx(s->code_ptr));
++        tcg_out_ldrd_8(s, COND_AL, TCG_REG_R2, TCG_REG_R1, 0);
++        tcg_out_dat_reg(s, COND_AL, ARITH_CMP, 0, TCG_REG_R2, TCG_REG_TMP, 0);
++        tcg_out_ld32_12(s, COND_NE, TCG_REG_PC, TCG_REG_CALL_STACK, 8);
++        tcg_out_mov_reg(s, COND_AL, TCG_REG_R1, TCG_REG_R2);
++        tcg_out_mov_reg(s, COND_AL, TCG_REG_R2, TCG_REG_R3);
++        tcg_out_mov_reg(s, COND_AL, TCG_REG_R3, TCG_REG_R1);
++        tcg_out_b_reg(s, COND_AL, TCG_REG_R14);
++    } else {
++        /* All that can be written can be read, on a PC. */
++        tcg_out_ld32_12(s, COND_EQ, TCG_REG_R1, TCG_REG_R1, 0);
++        tcg_out_dat_reg(s, COND_EQ, ARITH_CMP, 0, TCG_REG_R1, TCG_REG_TMP, 0);
++        tcg_out_strd_8(s, COND_EQ, TCG_REG_R2, TCG_AREG0,
++                       tlb_stack_ofs(s, mmu_idx));
++        tcg_out_dat_reg(s, COND_AL, ARITH_CMP, 0, TCG_REG_R3, TCG_REG_TMP, 0);
++        tcg_out_ld32_12(s, COND_AL, TCG_REG_PC, TCG_REG_CALL_STACK, 8);
++    }
++    return start;
++}
++
+ static void tcg_out_ldst_stubs(TCGContext *s)
+ {
+     if (!tcg_use_softmmu || !use_armv7_instructions || TARGET_PAGE_BITS > 16) {
+         return;
+     }
++    for (int m = 0; m < TLB_STACK_MODES; m++) {
++        stack_stub[0][m] = tcg_out_stack_stub(s, false, m + TLB_STACK_FIRST);
++        stack_stub[1][m] = tcg_out_stack_stub(s, true, m + TLB_STACK_FIRST);
++    }
+     for (int size = MO_8; size <= MO_32; size++) {
+         for (int bytes = 0; bytes < (size == MO_8 ? 1 : 2); bytes++) {
+             ldst_stub[0][size][!bytes]
+@@ -1596,6 +1669,21 @@ static void tcg_out_tlb_lookup_again(TCGContext *s, TCGLabelQemuLdst *lb)
+     MemOp opc = get_memop(lb->oi);
+     TCGReg cmp = lb->is_ld ? TCG_REG_R2 : TCG_REG_R3;
+ 
++    if (lb->reuse & REUSE_STACK) {
++        tcg_out_mov_reg(s, COND_AL, TCG_REG_R0, lb->addr_reg);
++        tcg_out_mov_reg(s, COND_AL, TCG_REG_R1, TCG_REG_PC);    /* + 8 */
++        tcg_out_goto(s, COND_AL,
++                     stack_stub[lb->is_ld][tlb_stack_slot(get_mmuidx(lb->oi))]);
++        if (!lb->is_ld) {
++            HostAddress h = {
++                .cond = COND_EQ, .base = lb->addr_reg, .index = TCG_REG_R2,
++                .index_scratch = true,
++            };
++            tcg_out_qemu_st_direct(s, opc, lb->datalo_reg, -1, h);
++            tcg_out_b_reg(s, COND_EQ, TCG_REG_R14);
++        }
++        return;
++    }
+     if (!(lb->reuse & REUSE_YES)) {
+         return;
+     }
+@@ -1692,10 +1780,11 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
+ {
+     TCGLabelQemuLdst *ldst = NULL;
+     unsigned hint = oi & (MEMOPIDX_NEAR | MEMOPIDX_SAME);
++    bool stack = oi & MEMOPIDX_STACK;
+     MemOp opc;
+     unsigned a_mask;
+ 
+-    oi &= ~(MEMOPIDX_NEAR | MEMOPIDX_SAME);
++    oi &= ~(MEMOPIDX_NEAR | MEMOPIDX_SAME | MEMOPIDX_STACK);
+     opc = get_memop(oi);
+ 
+     if (tcg_use_softmmu) {
+@@ -1761,6 +1850,23 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
+             return ldst;
+         }
+ 
++        if (stack && a_mask == s_mask && tlb_stack_slot(mem_index) < TLB_STACK_MODES &&
++            stack_stub[is_ld][tlb_stack_slot(mem_index)]) {
++            QEMU_BUILD_BUG_ON(offsetof(CPUTLBStack, tag) != 4);
++            ldst->reuse = REUSE_STACK;
++            if (is_ld) {
++                ldst->reuse |= REUSE_SWAPPED;
++                h->index = TCG_REG_R2;
++            }
++            tcg_out_ldrd_8(s, COND_AL, TCG_REG_R2, TCG_AREG0,
++                           tlb_stack_ofs(s, mem_index));
++            tcg_out_dat_reg(s, COND_AL, ARITH_BIC, TCG_REG_TMP, addr,
++                            tcg_out_tlb_mask(s, a_mask), 0);
++            tcg_out_dat_reg(s, COND_AL, ARITH_CMP, 0, TCG_REG_R3,
++                            TCG_REG_TMP, 0);
++            return ldst;
++        }
++
+         /* Load CPUTLBDescFast.{mask,table} into {r0,r1}.  */
+         QEMU_BUILD_BUG_ON(offsetof(CPUTLBDescFast, mask) != 0);
+         QEMU_BUILD_BUG_ON(offsetof(CPUTLBDescFast, table) != 4);
+diff --git a/tcg/tcg.c b/tcg/tcg.c
+index 4568483..1721123 100644
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -6915,7 +6915,9 @@ static void tcg_out_st_helper_args(TCGContext *s, const TCGLabelQemuLdst *ldst,
+  */
+ #define REUSE_NEAR  1024
+ 
++int tcg_guest_stack;
+ static int tlb_reuse = -1;      /* QEMU$TLBReuse 0 turns it off */
++static int tlb_stack = -1;      /* QEMU$StackPage 0 turns it off */
+ 
+ static void tcg_tlb_reuse_pass(TCGContext *s)
+ {
+@@ -7012,6 +7014,10 @@ static void tcg_tlb_reuse_pass(TCGContext *s)
+                         op->args[2] = oi | MEMOPIDX_NEAR;
+                     }
+                 }
++                if (tlb_stack && tcg_guest_stack && r &&
++                    r == root[tcg_guest_stack]) {
++                    op->args[2] |= MEMOPIDX_STACK;
++                }
+                 /* A load that reuses a store's entry checks only for loads. */
+                 l_ok = true;
+                 l_write = st;
+@@ -7113,6 +7119,8 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+     if (tlb_reuse < 0) {
+         const char *v = qemu_setting("TLBReuse");
+         tlb_reuse = !v || atoi(v);
++        v = qemu_setting("StackPage");
++        tlb_stack = !v || atoi(v);
+     }
+     if (tlb_reuse) {
+         tcg_tlb_reuse_pass(s);
+-- 
+2.43.0
+

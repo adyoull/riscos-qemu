@@ -2,6 +2,25 @@
 
 All the changes made to QEMU 10.2.0 and its libraries for RISC OS. The numbers in brackets are the files in `patches/`: (21) is `0021-...patch`.
 
+## Since beta 2 (not released)
+
+### Faster
+
+- **A quicker address check for the PC's stack** (46): four ARM instructions instead of six or seven. Measured with the same program, with it off and on:
+
+| Frames a second | Raspberry Pi 4, off | On | ARMX6, off | On |
+|---|---|---|---|---|
+| Populous on the 3dfx card | 19.8 | 20.5 | 3.1 | 3.35 |
+| Age of Empires II, town | 41-49 | 42-52 (no clear change) | 5.4 | 5.7 |
+
+### New settings
+
+- `QEMU$StackPage 0` turns that off (46).
+
+### For testing
+
+- `tests/paging` also changes the page the stack is on (46).
+
 ## 10.2.0-riscos1-beta2 (26 December 2026)
 
 Faster, two faults fixed, and a new icon. Your PCs, their settings and their discs carry on as they are: replace `!QEMU` with the new one. If you copy it over the old one, delete `!Sprites22` from it.
