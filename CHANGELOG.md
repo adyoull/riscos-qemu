@@ -36,6 +36,7 @@ All the changes made to QEMU 10.2.0 and its libraries for RISC OS. The numbers i
 ### Fixed
 
 - **Red and blue were swapped on RISC OS on Linux with a GPU,** in 16 million colours (50). Patch 39 only put it right without one. Until then, use a screen of 32 thousand colours. Reported by Chris Gransden, on a Windows Dev Kit 2023. Not yet run there.
+- **QEMU's window came and went at once on RISC OS on Linux with MWC,** on a Windows Dev Kit 2023 (`unixlib-patches/`). UnixLib read the processor's mode in a way that isn't dependable there. When it's misread, the program's own core goes on without UnixLib's lock, and two threads can mix up their return addresses, as Chris Gransden's log shows. Not yet run there. Until then, `Set QEMU$MWC 0`.
 - QEMU for computers other than ARM builds again: patch 46 left it unable to link (47).
 
 ### For testing

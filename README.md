@@ -58,6 +58,7 @@ It installs from its own CD: see Chapter 5 of the user guide. Most Windows 95 CD
 | `windows/risc3d-gfx/` | the RISC3D GFX card's Windows driver |
 | `seabios/` | one correction to SeaBIOS 1.17.0 (the clock was wrong after 21:51), and the configuration |
 | `slirp/`, `glib-patches/` | changes to libslirp 4.7.0, GLib 2.80.0, pixman 0.42.2 and zlib 1.3.1 |
+| `unixlib-patches/` | a change to UnixLib 5.0.3.19 that RISC OS on Linux with MWC needs, until a UnixLib release has it |
 | `build/`, `tests/`, `art/` | build scripts, tests and profiling tools, icons |
 
 Each release has the **complete source** as `qemu-...-source.tar.xz`, with QEMU and everything it needs.

@@ -1,0 +1,85 @@
+From 45a7164c8c9fbcb8eea6047476bf43e25d6a518f Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 19:25:42 +0000
+Subject: [PATCH] RISC OS on Linux: ask its HAL for the mode before taking the
+ big lock
+
+in_usr_mode (mwcrun.c) and __ul_hold_released (ticker.c) read the CPSR with
+a plain MRS. On RISC OS for Linux programs always run in the processor's user
+mode, where the mode and I/F bits are UNKNOWN. When they don't read as USR,
+core 0 takes the switcher's semaphore but not the big lock, and says it's the
+outermost hold. A worker thread in a PTHREAD_UNSAFE function at the same time
+then shares __ul_global.pthread_return_address with it, and one returns to the
+other's caller.
+
+Found from Chris Gransden's log of QEMU on a Windows Dev Kit 2023: core 0's
+vsnprintf returned into sigsetjmp, which a worker had called.
+---
+ libunixlib/incl-local/internal/unix.h | 19 +++++++++++++++++++
+ libunixlib/pthread/mwcrun.c           |  4 +---
+ libunixlib/pthread/ticker.c           |  4 +---
+ 3 files changed, 21 insertions(+), 6 deletions(-)
+
+diff --git a/libunixlib/incl-local/internal/unix.h b/libunixlib/incl-local/internal/unix.h
+index fb89126..72efd01 100644
+--- a/libunixlib/incl-local/internal/unix.h
++++ b/libunixlib/incl-local/internal/unix.h
+@@ -488,6 +488,25 @@ struct __ul_exec_redir
+ };
+ extern struct __ul_exec_redir *__ul_exec_redir;
+ 
++/* 2026 (from QEMU; Chris Gransden, RISC OS on Linux on real hardware):
++   whether the caller is in USR mode with IRQs on.  On RISC OS for Linux
++   everything runs in the processor's own user mode, where the mode and
++   I/F bits MRS reads are UNKNOWN: a Cortex-A72 (and QEMU) gives USR, a
++   newer core may give none.  Core 0 then took the big lock's semaphore but
++   not the lock.  So its HAL is asked, as pvops.s does (PV_GETCPSR, 80).
++   Core 0 only.  */
++static inline int
++__ul_in_usr_mode (void)
++{
++  unsigned int cpsr;
++  const char *pv = (const char *) __ul_global.pvops;
++  if (pv != NULL)
++    cpsr = (*(unsigned int (*const *) (void)) (pv + 80)) ();
++  else
++    __asm__ volatile ("mrs %0, cpsr" : "=r" (cpsr));
++  return (cpsr & 0x9F) == 0x10;
++}
++
+ __END_DECLS
+ 
+ #endif
+diff --git a/libunixlib/pthread/mwcrun.c b/libunixlib/pthread/mwcrun.c
+index 681792e..a8d7448 100644
+--- a/libunixlib/pthread/mwcrun.c
++++ b/libunixlib/pthread/mwcrun.c
+@@ -478,9 +478,7 @@ aux_self (void)
+ static inline int
+ in_usr_mode (void)
+ {
+-  unsigned int cpsr;
+-  __asm__ volatile ("mrs %0, cpsr" : "=r" (cpsr));
+-  return (cpsr & 0x9F) == 0x10;	/* USR with IRQs on (review) */
++  return __ul_in_usr_mode ();	/* USR with IRQs on (review) */
+ }
+ 
+ static inline volatile int *
+diff --git a/libunixlib/pthread/ticker.c b/libunixlib/pthread/ticker.c
+index 3306045..c29f544 100644
+--- a/libunixlib/pthread/ticker.c
++++ b/libunixlib/pthread/ticker.c
+@@ -462,9 +462,7 @@ __ul_hold_released (void)
+     return;
+   /* User mode with IRQs on: not from a SWI handler, a callback or the
+      signal set-up, which take the hold in SVC mode.  */
+-  unsigned int cpsr;
+-  __asm__ volatile ("mrs %0, cpsr" : "=r" (cpsr));
+-  if ((cpsr & 0x9F) != 0x10)
++  if (!__ul_in_usr_mode ())
+     return;
+   /* (P170) Only now: a refused release leaves the tick to the next one, or
+      to __signal_resume.  */
+-- 
+2.43.0
+
