@@ -1,0 +1,35 @@
+From 223d247a3d7b82f07cea40636f1a5dbdf7983aaa Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 21:10:05 +0000
+Subject: [PATCH] hw/pci: go on without a network card's boot ROM if it isn't
+ there
+
+A PC started from the command line without -nic has an e1000, whose
+efi-e1000.rom isn't in !QEMU.bios, so it stopped with "failed to find
+romfile". A ROM asked for with romfile= must still be there.
+
+Reported by the RISC OS on Linux project.
+---
+ hw/pci/pci.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/hw/pci/pci.c b/hw/pci/pci.c
+index b1eba34..f898aae 100644
+--- a/hw/pci/pci.c
++++ b/hw/pci/pci.c
+@@ -2570,6 +2570,12 @@ static void pci_add_option_rom(PCIDevice *pdev, bool is_default_rom,
+ 
+         size = get_image_size(path, NULL);
+         if (size < 0) {
++            /* A network card's own ROM only starts the PC from a network, and
++               !QEMU doesn't have them: go on without. */
++            if (is_default_rom &&
++                pdev->config[PCI_CLASS_DEVICE + 1] == PCI_BASE_CLASS_NETWORK) {
++                return;
++            }
+             error_setg(errp, "failed to find romfile \"%s\"", pdev->romfile);
+             return;
+         } else if (size == 0) {
+-- 
+2.43.0
+

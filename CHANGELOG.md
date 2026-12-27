@@ -36,7 +36,8 @@ All the changes made to QEMU 10.2.0 and its libraries for RISC OS. The numbers i
 ### Fixed
 
 - **Red and blue were swapped on RISC OS on Linux with a GPU,** in 16 million colours (50). Patch 39 only put it right without one. Until then, use a screen of 32 thousand colours. Reported by Chris Gransden, on a Windows Dev Kit 2023. Not yet run there.
-- **QEMU's window came and went at once on RISC OS on Linux with MWC,** on a Windows Dev Kit 2023 (`unixlib-patches/`). UnixLib read the processor's mode in a way that isn't dependable there. When it's misread, the program's own core goes on without UnixLib's lock, and two threads can mix up their return addresses, as Chris Gransden's log shows. Not yet run there. Until then, `Set QEMU$MWC 0`.
+- **QEMU's window came and went at once on RISC OS on Linux with MWC,** on a Windows Dev Kit 2023. UnixLib took the processor's word for which mode it was in, which isn't dependable there, so the program's own core could go on without UnixLib's lock, and two threads mixed up their return addresses. Put right in UnixLib 5.0.3.20, which this is built with (5.0.3.20-rc1 so far). NativeSupport 0.57 should also cure it for beta 2. Found from Chris Gransden's log. Not yet run there. Until then, `Set QEMU$MWC 0`.
+- **A PC started from the command line without `-nic` stopped with "failed to find romfile"** (51). Its network card's boot ROM isn't supplied, and is only for starting from a network. Reported by the RISC OS on Linux project.
 - QEMU for computers other than ARM builds again: patch 46 left it unable to link (47).
 
 ### For testing
