@@ -1,0 +1,1751 @@
+From bf872bee66866a4f0b351f61ab6a0087576f9ffb Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 16:10:53 +0000
+Subject: [PATCH] hw/display/d3d: RISC3D GFX for a Power Mac
+
+A PCI card that a QuickDraw 3D RAVE engine in Mac OS 9 gives triangles,
+settings and textures to, as the program had them. A thread turns them into
+what d3d-gl.c draws. Its driver is macos/risc3d-gfx in the port's repository.
+
+Choices offers it with a PowerPC, and puts the driver's disc in the Mac's
+second CD drive.
+---
+ hw/display/Kconfig             |   10 +
+ hw/display/d3d/d3d-gl.c        |  120 +++-
+ hw/display/d3d/d3d.c           |   82 +--
+ hw/display/d3d/d3d.h           |    8 +-
+ hw/display/d3d/mac-wire.h      |   57 ++
+ hw/display/d3d/mac.c           | 1026 ++++++++++++++++++++++++++++++++
+ hw/display/d3d/meson.build     |    8 +-
+ ui/riscos-front/front.c        |    4 +-
+ ui/riscos-front/machine.c      |   20 +-
+ ui/riscos-front/test-machine.c |    4 +-
+ 10 files changed, 1230 insertions(+), 109 deletions(-)
+ create mode 100644 hw/display/d3d/mac-wire.h
+ create mode 100644 hw/display/d3d/mac.c
+
+diff --git a/hw/display/Kconfig b/hw/display/Kconfig
+index cfee5e6..1e45c35 100644
+--- a/hw/display/Kconfig
++++ b/hw/display/Kconfig
+@@ -47,6 +47,16 @@ config D3D
+     bool
+     default y
+     depends on ISA_BUS && VOODOO
++    select D3D_GL
++
++config D3D_MAC
++    bool
++    default y
++    depends on MAC_NEWWORLD && VOODOO
++    select D3D_GL
++
++config D3D_GL
++    bool
+ 
+ config VGA_PCI
+     bool
+diff --git a/hw/display/d3d/d3d-gl.c b/hw/display/d3d/d3d-gl.c
+index 47dd82f..29dd095 100644
+--- a/hw/display/d3d/d3d-gl.c
++++ b/hw/display/d3d/d3d-gl.c
+@@ -17,6 +17,7 @@
+ #include "qemu/host-utils.h"
+ #include "qemu/settings.h"
+ #include "qemu/thread.h"
++#include "qemu/main-loop.h"
+ #include "qemu/error-report.h"
+ #include "qemu/bswap.h"
+ #include "qemu/neon-loops.h"
+@@ -57,7 +58,7 @@ static struct {
+     QemuThread thread;
+     QemuMutex lock;
+     QemuCond todo, done;
+-    Job job[JOBS];
++    D3DJob job[JOBS];
+     unsigned put, take, shows, shown;
+     bool started, stop, failed, ready;
+     uint32_t *pic[2];
+@@ -84,9 +85,9 @@ static void wait_until(unsigned take)
+     qemu_mutex_unlock(&q.lock);
+ }
+ 
+-Job *d3g_new(int op)
++D3DJob *d3g_new(int op)
+ {
+-    Job *j;
++    D3DJob *j;
+ 
+     wait_until(q.put - (JOBS - 1));
+     j = &q.job[q.put % JOBS];
+@@ -95,11 +96,11 @@ Job *d3g_new(int op)
+     return j;
+ }
+ 
+-void d3g_send(Job *j)
++void d3g_send(D3DJob *j)
+ {
+     qemu_mutex_lock(&q.lock);
+     q.put++;
+-    if (j->op == C_SHOW) {
++    if (j->op == C_SHOW || j->then) {
+         q.shows++;
+     }
+     qemu_cond_signal(&q.todo);
+@@ -603,7 +604,7 @@ static int bytes_of(int fmt)
+     return fmt == F_8888 || fmt == F_X888 ? 4 : fmt == F_888 ? 3 : fmt == F_L8 || fmt == F_A8 ? 1 : 2;
+ }
+ 
+-static void gl_texture(Job *j)
++static void gl_texture(D3DJob *j)
+ {
+     Obj *o = &g.o[j->surf];
+     const char *p = j->data;
+@@ -654,7 +655,7 @@ static void gl_texture(Job *j)
+     q.n_tex++;
+ }
+ 
+-static void gl_write(Job *j)
++static void gl_write(D3DJob *j)
+ {
+     int w = j->x1 - j->x0, h = j->y1 - j->y0;
+     uint32_t *d = room(w * h * 4);
+@@ -670,7 +671,7 @@ static void gl_write(Job *j)
+     g_free(j->data);
+ }
+ 
+-static void gl_read(Job *j)
++static void gl_read(D3DJob *j)
+ {
+     int64_t t = g_get_monotonic_time();
+     int w = j->x1 - j->x0, h = j->y1 - j->y0, x, y;
+@@ -685,7 +686,15 @@ static void gl_read(Job *j)
+         uint8_t *d = j->to + (j->y0 + y) * j->pitch + j->x0 * bytes_of(j->fmt);
+         uint16_t *d16 = (uint16_t *)d;
+ 
+-        if (bytes_of(j->fmt) == 4) {
++        if (j->big && bytes_of(j->fmt) == 4) {
++            for (x = 0; x < w; x++) {
++                ((uint32_t *)d)[x] = bswap32(s[x]);
++            }
++        } else if (j->big) {
++            for (x = 0; x < w; x++) {
++                d16[x] = bswap16((s[x] >> 9 & 0x7c00) | (s[x] >> 6 & 0x3e0) | (s[x] >> 3 & 0x1f));
++            }
++        } else if (bytes_of(j->fmt) == 4) {
+             memcpy(d, s, w * 4);
+         } else if (j->fmt == F_565) {
+ #ifdef __arm__
+@@ -707,7 +716,7 @@ static void gl_read(Job *j)
+     q.us_read += g_get_monotonic_time() - t;
+ }
+ 
+-static void gl_show(Job *j)
++static void gl_show(D3DJob *j)
+ {
+     int64_t t = g_get_monotonic_time();
+     int i = !q.newest;
+@@ -750,7 +759,7 @@ static void clear(int flags, uint32_t colour, float depth, int x0, int y0, int x
+     glDisable(GL_SCISSOR_TEST);
+ }
+ 
+-static void gl_clear(Job *j)
++static void gl_clear(D3DJob *j)
+ {
+     uint32_t c;
+ 
+@@ -930,7 +939,7 @@ static void colour_uniform(GLint u, uint32_t c)
+     }
+ }
+ 
+-static void set_up(D3DContext *c, const Job *j, uint32_t fvf)
++static void set_up(D3DContext *c, const D3DJob *j, uint32_t fvf)
+ {
+     const uint32_t *rs = c->rs;
+     Key k = { 0 };
+@@ -1080,7 +1089,7 @@ static uint32_t colours(uint32_t fvf, uint32_t *n)
+ 
+ /* Do any of these triangles have corners of different colours? Most games that
+    ask for flat shading give all three the same. */
+-static bool uneven(const Job *j)
++static bool uneven(const D3DJob *j)
+ {
+     uint32_t n, at = colours(j->fvf, &n), stride = j->stride;
+     const uint8_t *v = g.all + at;
+@@ -1101,7 +1110,7 @@ static bool uneven(const Job *j)
+  * Flat shading: all of a triangle has its first vertex's colours. So each gets
+  * three vertices of its own.
+  */
+-static void draw_flat(D3DContext *c, const Job *j)
++static void draw_flat(D3DContext *c, const D3DJob *j)
+ {
+     uint32_t stride = j->stride, n, at = colours(j->fvf, &n);
+     static GLuint vbo;
+@@ -1152,7 +1161,7 @@ static void outline(int fill)
+     }
+ }
+ 
+-static void flush(D3DContext *c, const Job *j)
++static void flush(D3DContext *c, const D3DJob *j)
+ {
+     if (g.nidx && g.prim == 3 && (c->rs[RS_FILL] == 1 || c->rs[RS_FILL] == 2)) {
+         outline(c->rs[RS_FILL]);
+@@ -1175,7 +1184,7 @@ static void flush(D3DContext *c, const Job *j)
+     }
+ }
+ 
+-static uint16_t *indices(D3DContext *c, const Job *j, int prim, int n)
++static uint16_t *indices(D3DContext *c, const D3DJob *j, int prim, int n)
+ {
+     if (g.nidx && g.prim != prim) {
+         flush(c, j);
+@@ -1191,7 +1200,7 @@ static uint16_t *indices(D3DContext *c, const Job *j, int prim, int n)
+ 
+ /* A strip's or a fan's triangles, their vertices from AT or in order. The one
+    that flat shading goes by is first. */
+-static void strip_or_fan(D3DContext *c, const Job *j, bool fan, int n, int base, const uint8_t *at)
++static void strip_or_fan(D3DContext *c, const D3DJob *j, bool fan, int n, int base, const uint8_t *at)
+ {
+     uint16_t *d = indices(c, j, 3, n * 3);
+     int i, k;
+@@ -1227,7 +1236,7 @@ static uint32_t set_name(const D3DContext *c, uint32_t handle)
+     return (c - d3g_ctx) << 24 | (handle & 0xffffff);
+ }
+ 
+-static void put_state(D3DContext *c, const Job *j, uint32_t stage, uint32_t n, uint32_t v)
++static void put_state(D3DContext *c, const D3DJob *j, uint32_t stage, uint32_t n, uint32_t v)
+ {
+     if (stage == 8) {
+         if (n < 256 && c->rs[n] != v) {
+@@ -1243,7 +1252,7 @@ static void put_state(D3DContext *c, const Job *j, uint32_t stage, uint32_t n, u
+     }
+ }
+ 
+-static void state(D3DContext *c, const Job *j, uint32_t stage, uint32_t n, uint32_t v)
++static void state(D3DContext *c, const D3DJob *j, uint32_t stage, uint32_t n, uint32_t v)
+ {
+     if (recording) {
+         State s = { stage, n, v };
+@@ -1254,7 +1263,7 @@ static void state(D3DContext *c, const Job *j, uint32_t stage, uint32_t n, uint3
+     }
+ }
+ 
+-static void state_set(D3DContext *c, const Job *j, uint32_t op, uint32_t handle, uint32_t type)
++static void state_set(D3DContext *c, const D3DJob *j, uint32_t op, uint32_t handle, uint32_t type)
+ {
+     gpointer name = GUINT_TO_POINTER(set_name(c, handle));
+     GArray *a;
+@@ -1320,7 +1329,65 @@ static void state_set(D3DContext *c, const Job *j, uint32_t op, uint32_t handle,
+     }
+ }
+ 
+-static void gl_dp2(Job *j)
++/* Each command's length, or 0 if it isn't known */
++int d3d_command_size(const uint8_t *p, const uint8_t *end, uint32_t stride)
++{
++    uint32_t n = lduw_le_p(p + 2), size;
++    static const uint8_t each[64] = {
++        [1] = 4, [2] = 4, [3] = 8, [8] = 8, [25] = 8, [28] = 16, [29] = 8, [30] = 12, [32] = 8, [33] = 68,
++        [35] = 4, [36] = 68, [38] = 36, [39] = 12, [40] = 8, [43] = 8, [44] = 20
++    };
++
++    switch (p[0]) {
++    case 15: case 16: case 18: case 19: case 21:
++        size = 2;
++        break;
++    case 17:
++        size = 2 + (n + 1) * 2;
++        break;
++    case 20: case 22:
++        size = 2 + (n + 2) * 2;
++        break;
++    case 26:
++        size = 2 + n * 6;
++        break;
++    case 27:
++        size = 2 + n * 4;
++        break;
++    case 23:
++        size = 4 + (n + 2) * stride;    /* (the padding is the caller's) */
++        break;
++    case 24:
++        size = n * 2 * stride;
++        break;
++    case 31:
++        size = end - p >= 12 ? 8 + lduw_le_p(p + 10) * 4 : 0;
++        break;
++    case 41:
++        size = 8;
++        break;
++    case 42:
++        size = 16 + n * 16;
++        break;
++    case 34: {                          /* lights: some with data */
++        const uint8_t *q = p + 4;
++        while (n-- && end - q >= 8) {
++            q += ldl_le_p(q + 4) == 2 ? 8 + 104 : 8;
++        }
++        size = q - (p + 4);
++        break;
++    }
++    default:
++        if (p[0] >= 64 || !each[p[0]]) {
++            return 0;
++        }
++        size = n * each[p[0]];
++        break;
++    }
++    return 4 + size;
++}
++
++static void gl_dp2(D3DJob *j)
+ {
+     D3DContext *c = &d3g_ctx[j->ctx];
+     const uint8_t *p, *end = j->cmd + j->ncmd, *a;
+@@ -1518,7 +1585,7 @@ static void gl_dp2(Job *j)
+ 
+ /* Pixels the guest's program wrote, over the picture. Drawn, not put in the
+    texture: that would have the GPU finish what's there first. */
+-static void gl_over(Job *j)
++static void gl_over(D3DJob *j)
+ {
+     static const Key k = { .op = { { 2, 2, 0, 2, 2, 0 } }, .on = 1 | 4, .afunc = 5 };
+     static GLuint tex;
+@@ -1571,7 +1638,7 @@ static void gl_over(Job *j)
+     g_free(j->data);
+ }
+ 
+-static void run(Job *j)
++static void run(D3DJob *j)
+ {
+     int64_t t = g_get_monotonic_time(), r = q.us_read;
+ 
+@@ -1667,7 +1734,7 @@ static void *gl_thread(void *unused)
+     q.ready = true;
+     qemu_cond_broadcast(&q.done);
+     while (ok) {
+-        Job *j;
++        D3DJob *j;
+ 
+         while (q.put == q.take && !q.stop) {
+             qemu_cond_wait(&q.todo, &q.lock);
+@@ -1680,9 +1747,12 @@ static void *gl_thread(void *unused)
+         run(j);
+         qemu_mutex_lock(&q.lock);
+         q.take++;
+-        if (j->op == C_SHOW) {
++        if (j->op == C_SHOW || j->then) {
+             q.shown++;
+         }
++        if (j->then) {
++            qemu_bh_schedule(j->then);
++        }
+         qemu_cond_broadcast(&q.done);
+     }
+     qemu_mutex_unlock(&q.lock);
+diff --git a/hw/display/d3d/d3d.c b/hw/display/d3d/d3d.c
+index 441c721..f076055 100644
+--- a/hw/display/d3d/d3d.c
++++ b/hw/display/d3d/d3d.c
+@@ -180,7 +180,7 @@ static void dirty_rows(D3DState *s, const Surface *f, int y0, int y1)
+ static void to_vram(D3DState *s, int i, int x0, int y0, int x1, int y1)
+ {
+     Surface *f = &s->surf[i];
+-    Job *j;
++    D3DJob *j;
+     bool all;
+ 
+     if (!f->gpu_newer || !drawable(f)) {
+@@ -217,7 +217,7 @@ static void to_vram(D3DState *s, int i, int x0, int y0, int x1, int y1)
+ static void to_gpu(D3DState *s, int i, bool all)
+ {
+     Surface *f = &s->surf[i];
+-    Job *j;
++    D3DJob *j;
+     const uint8_t *p;
+     uint8_t *d;
+     int y, b = bytes_of(f->fmt), w, h;
+@@ -251,7 +251,7 @@ static void send_texture(D3DState *s, int i)
+     Surface *f = &s->surf[i];
+     int l, b = bytes_of(f->fmt), n = 0;
+     uint8_t *d;
+-    Job *j;
++    D3DJob *j;
+ 
+     f->tex_dirty = false;
+     if (!f->fmt || f->fmt >= F_Z16) {
+@@ -371,7 +371,7 @@ static void window_block(D3DState *s, uint32_t a)
+     int b = bytes_of(f->fmt), x0 = (a % f->pitch / b) & -BLOCK_W, y0 = a / f->pitch;
+     int x1 = MIN(x0 + BLOCK_W, (int)f->w), y1 = MIN(y0 + BLOCK_H, (int)f->h), y, i;
+     uint8_t *t;
+-    Job *j;
++    D3DJob *j;
+ 
+     if (++win.blocks > BLOCKS || x0 >= x1) {
+         window_fetch(s);
+@@ -538,7 +538,7 @@ static void window_close(D3DState *s)
+         if (part) {
+             window_fetch(s);
+         } else {
+-            Job *j = d3g_new(C_OVER);
++            D3DJob *j = d3g_new(C_OVER);
+ 
+             o = g_malloc(w * h * 4);
+             d3g_widen(o, d, f->fmt, w * h);
+@@ -647,7 +647,7 @@ static void show(D3DState *s, int i)
+     Surface *f = &s->surf[i];
+ 
+     if (f->gpu_newer) {
+-        Job *j = d3g_new(C_SHOW);
++        D3DJob *j = d3g_new(C_SHOW);
+         j->surf = i;
+         j->w = f->w;
+         j->h = f->h;
+@@ -715,7 +715,7 @@ static int format_of(uint32_t pf, uint32_t bits, const uint32_t *m)
+ 
+ static void surface_gone(D3DState *s, int i)
+ {
+-    Job *j = d3g_new(C_GONE);
++    D3DJob *j = d3g_new(C_GONE);
+ 
+     j->surf = i;
+     j->handle = s->surf[i].handle;
+@@ -792,64 +792,6 @@ static void do_surface(D3DState *s, const uint32_t *a)
+     }
+ }
+ 
+-/* Each command's length, or 0 if it isn't known */
+-int d3d_command_size(const uint8_t *p, const uint8_t *end, uint32_t stride)
+-{
+-    uint32_t n = lduw_le_p(p + 2), size;
+-    static const uint8_t each[64] = {
+-        [1] = 4, [2] = 4, [3] = 8, [8] = 8, [25] = 8, [28] = 16, [29] = 8, [30] = 12, [32] = 8, [33] = 68,
+-        [35] = 4, [36] = 68, [38] = 36, [39] = 12, [40] = 8, [43] = 8, [44] = 20
+-    };
+-
+-    switch (p[0]) {
+-    case 15: case 16: case 18: case 19: case 21:
+-        size = 2;
+-        break;
+-    case 17:
+-        size = 2 + (n + 1) * 2;
+-        break;
+-    case 20: case 22:
+-        size = 2 + (n + 2) * 2;
+-        break;
+-    case 26:
+-        size = 2 + n * 6;
+-        break;
+-    case 27:
+-        size = 2 + n * 4;
+-        break;
+-    case 23:
+-        size = 4 + (n + 2) * stride;    /* (the padding is the caller's) */
+-        break;
+-    case 24:
+-        size = n * 2 * stride;
+-        break;
+-    case 31:
+-        size = end - p >= 12 ? 8 + lduw_le_p(p + 10) * 4 : 0;
+-        break;
+-    case 41:
+-        size = 8;
+-        break;
+-    case 42:
+-        size = 16 + n * 16;
+-        break;
+-    case 34: {                          /* lights: some with data */
+-        const uint8_t *q = p + 4;
+-        while (n-- && end - q >= 8) {
+-            q += ldl_le_p(q + 4) == 2 ? 8 + 104 : 8;
+-        }
+-        size = q - (p + 4);
+-        break;
+-    }
+-    default:
+-        if (p[0] >= 64 || !each[p[0]]) {
+-            return 0;
+-        }
+-        size = n * each[p[0]];
+-        break;
+-    }
+-    return 4 + size;
+-}
+-
+ static bool copy_level(D3DState *s, uint32_t to, uint32_t tp, uint32_t from, uint32_t fp, int w, int h)
+ {
+     g_autofree uint8_t *row = g_malloc(w);
+@@ -950,7 +892,7 @@ static void send_commands(D3DState *s, const Request *q, const uint8_t *cmd, uin
+                           uint8_t *vert, int rt, int z)
+ {
+     const uint32_t *a = q->a;
+-    Job *j;
++    D3DJob *j;
+ 
+     if (to <= from) {
+         return;
+@@ -1059,7 +1001,7 @@ static bool fill_gpu(D3DState *s, uint32_t lin, uint32_t colour, int x0, int y0,
+ {
+     int i = find_address(s, lin);
+     Surface *f = &s->surf[MAX(i, 0)];
+-    Job *j;
++    D3DJob *j;
+ 
+     if (i < 0 || (!(f->caps & CAP_Z) && !(drawable(f) && f->gpu_newer))) {
+         return false;
+@@ -1281,7 +1223,7 @@ static uint32_t do_copy(D3DState *s, uint32_t *a)
+     if (over) {
+         /* The GPU has the picture: this is drawn over it */
+         uint32_t *o;
+-        Job *j;
++        D3DJob *j;
+ 
+         pixels = g_malloc(w * b);
+         o = g_malloc(w * h * 4);
+@@ -1347,7 +1289,7 @@ static uint32_t do_request(D3DState *s, Request *q)
+ {
+     uint32_t *a = q->a;
+     int i;
+-    Job *j;
++    D3DJob *j;
+     Surface *f;
+ 
+     switch (q->op) {
+@@ -1581,7 +1523,7 @@ static int d3d_post_load(void *opaque, int version)
+     d3g_finish();
+     for (i = 0; i < MAX_CTX; i++) {
+         if (s->used[i]) {
+-            Job *j = d3g_new(C_NEWCTX);
++            D3DJob *j = d3g_new(C_NEWCTX);
+             j->ctx = i;
+             d3g_send(j);
+         }
+diff --git a/hw/display/d3d/d3d.h b/hw/display/d3d/d3d.h
+index b80d0dd..c1f4a16 100644
+--- a/hw/display/d3d/d3d.h
++++ b/hw/display/d3d/d3d.h
+@@ -33,18 +33,20 @@ typedef struct {
+     void *data;
+     uint8_t *to;
+     int pitch;
++    bool big;                   /* C_READ: the most significant byte first */
++    QEMUBH *then;               /* C_READ: for when it's done; it counts as a picture shown */
+     /* C_CLEAR */
+     uint32_t flags, colour, stencil;
+     float depth;
+-} Job;
++} D3DJob;
+ 
+ enum { C_DP2, C_TEXTURE, C_WRITE, C_READ, C_CLEAR, C_SHOW, C_GONE, C_NEWCTX, C_OVER };
+ 
+ /* For the emulated CPU's thread */
+ bool d3g_start(void);
+ void d3g_stop(void);
+-Job *d3g_new(int op);           /* then fill it in, and: */
+-void d3g_send(Job *j);
++D3DJob *d3g_new(int op);           /* then fill it in, and: */
++void d3g_send(D3DJob *j);
+ void d3g_finish(void);          /* wait until all are done */
+ void d3g_limit_shows(int n);    /* wait while more than N pictures aren't drawn */
+ bool d3g_frame(unsigned *serial, int w, int h, void *dest, int pitch);
+diff --git a/hw/display/d3d/mac-wire.h b/hw/display/d3d/mac-wire.h
+new file mode 100644
+index 0000000..83cd2cf
+--- /dev/null
++++ b/hw/display/d3d/mac-wire.h
+@@ -0,0 +1,57 @@
++/* SPDX-License-Identifier: MIT
++ * Copyright (c) 2026 Andrew Youll
++ *
++ * Between the Mac's driver and QEMU's risc3d-gfx-mac: a PCI card with
++ * registers (its first range) and memory that both use (its second).
++ * Everything is in words, the most significant byte first.
++ *
++ * The memory has several buffers. The driver fills the one that W_BUFFER
++ * names with commands, writes how many bytes to W_RUN, and reads W_BUFFER for
++ * the next, which waits if the card isn't done with that one yet. A command's
++ * first word is its number << 24 | its words, that one too.
++ */
++#ifndef RISC3D_WIRE_H
++#define RISC3D_WIRE_H
++
++#define W_VENDOR    0x1234
++#define W_DEVICE    0x3d47
++
++/* Registers */
++#define W_MAGIC     0x00                /* 'R3DG' */
++#define W_VERSION   0x04
++#define W_SIZE      0x08                /* of the memory; its last page is the driver's */
++#define W_BUFFER    0x0c                /* where in the memory to write next */
++#define W_ROOM      0x10                /* a buffer's bytes */
++#define W_RUN       0x14                /* this many bytes of commands */
++#define W_WAIT      0x18                /* a read waits until all is drawn */
++#define W_BUSY      0x1c                /* 1 if it isn't */
++#define W_MAGIC_IS  0x52334447
++#define W_VERSION_IS 1
++
++/* Commands. A context's number is 0 to 15, a texture's 1 to 3000. */
++enum {
++    W_CONTEXT = 1,      /* context, width, height, flags as RAVE's */
++    W_CONTEXT_GONE,     /* context */
++    W_USE,              /* context: for what follows */
++    W_FLOAT,            /* RAVE's tag, value */
++    W_INT,              /* RAVE's tag, value */
++    W_BIND,             /* texture, or 0 */
++    W_START,            /* clear and begin */
++    W_TRIS,             /* corners: 8 words each, as RAVE's TQAVGouraud */
++    W_TEXTRIS,          /* corners: 16 words each, as TQAVTexture */
++    W_LINES,            /* ends: 8 words each */
++    W_POINTS,           /* 8 words each */
++    W_CLEAR,            /* 1 picture, 2 depth; left, top, right, bottom */
++    W_SHOW,             /* address on the screen, bytes in a row, bits in a
++                           pixel; then left, top, right, bottom of each part
++                           that can be seen */
++    W_TEXTURE,          /* texture, format (RAVE's), width, height, levels */
++    W_TEXELS,           /* texture, level, first row, rows; then the rows, each
++                           a whole number of words. The last ones finish it */
++    W_TEXTURE_GONE,     /* texture */
++    W_RECT,             /* a texture as it is: texture, left, top, width,
++                           height, depth (a float), alpha (a float) */
++};
++#define W_WORDS_MAX 0xffffff
++
++#endif
+diff --git a/hw/display/d3d/mac.c b/hw/display/d3d/mac.c
+new file mode 100644
+index 0000000..ebeb08e
+--- /dev/null
++++ b/hw/display/d3d/mac.c
+@@ -0,0 +1,1026 @@
++/*
++ * RISC3D GFX for a Power Mac: a card that draws what QuickDraw 3D RAVE's
++ * programs do.
++ *
++ * Our driver in the Mac (macos/risc3d-gfx in the port's repository) copies
++ * triangles and settings into memory that it shares with this, as the program
++ * gave them. A thread here turns them into what d3d-gl.c draws, a second
++ * thread draws, and the picture goes to where the program's window is in the
++ * VGA's memory. The emulated processor only waits when it's three buffers or
++ * two pictures ahead.
++ *
++ * Copyright (C) 2026 Andrew Youll
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include <math.h>
++#include "qemu/settings.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "qemu/units.h"
++#include "qemu/error-report.h"
++#include "qemu/main-loop.h"
++#include "qapi/error.h"
++#include "hw/pci/pci_device.h"
++#include "hw/qdev-properties.h"
++#include "hw/core/cpu.h"
++#include "exec/cpu-common.h"
++#include "system/address-spaces.h"
++#include "system/system.h"
++#include "migration/vmstate.h"
++#include "../vga_int.h"
++#include "d3d.h"
++#include "mac-wire.h"
++
++#define TYPE_D3D_MAC "risc3d-gfx-mac"
++OBJECT_DECLARE_SIMPLE_TYPE(MacState, D3D_MAC)
++
++#define MEMORY      (8 * MiB)
++#define ROOM        (1 * MiB)
++#define BUFFERS     7
++#define TAGS        160
++#define TEXTURES    3000
++#define TARGET      4000                /* the surface that context 0 draws on */
++#define DEPTH       4032
++#define MOST        65000               /* vertices in a batch */
++
++/* RAVE's tags */
++enum {
++    T_ZFUNC = 0, T_BG_A = 1, T_BG_R, T_BG_G, T_BG_B, T_WIDTH = 5, T_BLEND = 9, T_PERSPECTIVE_Z = 10,
++    T_FILTER = 11, T_OP = 12, T_FOG = 17, T_FOG_A = 18, T_FOG_R, T_FOG_G, T_FOG_B, T_FOG_START = 22,
++    T_FOG_END = 23, T_FOG_DENSITY = 24, T_CHANNELS = 27, T_ZWRITE = 28, T_ALPHA_FUNC = 31, T_ALPHA_REF = 46,
++    T_WRAP_U = 101, T_WRAP_V = 102, T_SRC = 109, T_DEST = 110, T_BG_DEPTH = 112
++};
++
++typedef struct {
++    float x, y, z, w;
++    uint32_t colour, spec;
++    float u, v;
++} Vertex;
++
++typedef struct {
++    bool on, no_depth;
++    int w, h;
++    uint32_t tag[TAGS];
++    uint32_t bound;                     /* a texture */
++} Context;
++
++typedef struct {
++    uint32_t type, w, h, levels;
++    bool alpha;                         /* some of it can be seen through */
++    uint32_t *data;                     /* until it's all here: A, R, G, B, all levels */
++} Texture;
++
++/* The states that a context has in d3d-gl.c, in one list */
++enum {
++    S_CULL, S_ZENABLE, S_ZFUNC, S_ZWRITE, S_BLEND, S_SRC, S_DEST, S_ATEST, S_AFUNC, S_REF, S_FOG, S_FOGCOLOUR,
++    S_SPECULAR, S_MAP, S_COP, S_AOP, S_WRAP_U, S_WRAP_V, S_MAG, S_MIN, S_MIP, S_N
++};
++static const struct { uint8_t stage, n; } where[S_N] = {
++    { 8, 22 }, { 8, 7 }, { 8, 23 }, { 8, 14 }, { 8, 27 }, { 8, 19 }, { 8, 20 }, { 8, 15 }, { 8, 25 }, { 8, 24 },
++    { 8, 28 }, { 8, 34 }, { 8, 29 }, { 0, 0 }, { 0, 1 }, { 0, 4 }, { 0, 13 }, { 0, 14 }, { 0, 16 }, { 0, 17 },
++    { 0, 18 }
++};
++
++struct MacState {
++    PCIDevice pci;
++    MemoryRegion regs, ram;
++    Notifier quit;
++    uint8_t *mem;
++    QEMUBH *drawn;
++    QemuThread thread;
++    QemuMutex lock;
++    QemuCond todo, done;
++    uint32_t bytes[BUFFERS];
++    unsigned put, take;
++    bool started, stop, failed;
++
++    /* The thread's: */
++    Context ctx[MAX_CTX];
++    Texture tex[TEXTURES + 1];
++    uint32_t sent[MAX_CTX][S_N];
++    bool sent_ok[MAX_CTX];
++    int now;                            /* the context */
++    Vertex *vert;                       /* a batch, or NULL */
++    uint32_t nvert, max, run;           /* RUN: the first that no command has */
++    GByteArray *cmd;
++    bool dirty, blending;
++    int kind;                           /* what the settings were worked out for */
++    unsigned unknown;
++
++    /* Where pictures went, for the main thread */
++    MemoryRegion *shown;
++    hwaddr shown_at, shown_size;
++    int64_t said;
++    unsigned pictures;
++    int64_t us_wait, us_convert;
++};
++enum { FLAT, TEXTURED, COPY };
++
++static MacState *the_one;
++
++static inline float get_float(const uint8_t *p)
++{
++    union { uint32_t u; float f; } v = { ldl_be_p(p) };
++
++    return v.f;
++}
++
++static inline float tag_float(const Context *c, int t)
++{
++    union { uint32_t u; float f; } v = { c->tag[t] };
++
++    return v.f;
++}
++
++static inline uint32_t to_byte(float f)
++{
++    return f <= 0 ? 0 : f >= 1 ? 255 : (uint32_t)(f * 255 + 0.5f);
++}
++
++static uint32_t tag_colour(const Context *c, int t)
++{
++    return to_byte(tag_float(c, t)) << 24 | to_byte(tag_float(c, t + 1)) << 16 |
++           to_byte(tag_float(c, t + 2)) << 8 | to_byte(tag_float(c, t + 3));
++}
++
++/* ---- batches ------------------------------------------------------------- */
++
++static void command(MacState *s, int op, int n, const void *data, int size)
++{
++    uint8_t h[4] = { op, 0, n, n >> 8 };
++
++    g_byte_array_append(s->cmd, h, 4);
++    g_byte_array_append(s->cmd, data, size);
++}
++
++/* The triangles since the last command */
++static void end_run(MacState *s)
++{
++    while (s->nvert > s->run) {
++        uint8_t from[2] = { s->run, s->run >> 8 };
++        uint32_t n = MIN((s->nvert - s->run) / 3, 20000);
++
++        command(s, 18, n, from, 2);
++        s->run += n * 3;
++    }
++}
++
++static void send_batch(MacState *s)
++{
++    Context *c = &s->ctx[s->now];
++    D3DJob *j;
++
++    if (!s->vert && !s->cmd->len) {
++        return;
++    }
++    end_run(s);
++    j = d3g_new(C_DP2);
++    j->ctx = s->now;
++    j->surf = TARGET + s->now;
++    j->z = c->no_depth ? -1 : DEPTH + s->now;
++    j->handle = TARGET + s->now;
++    j->w = c->w;
++    j->h = c->h;
++    j->stride = sizeof(Vertex);
++    j->fvf = 0x1c4;                     /* XYZRHW, both colours, one texture */
++    j->nvert = s->nvert;
++    j->vert = (uint8_t *)s->vert;
++    j->ncmd = s->cmd->len;
++    j->cmd = g_memdup2(s->cmd->data, s->cmd->len);
++    d3g_send(j);
++    s->max = s->nvert;                  /* the next is likely as large */
++    s->vert = NULL;
++    s->nvert = s->run = 0;
++    g_byte_array_set_size(s->cmd, 0);
++}
++
++/* Room for N vertices */
++static Vertex *vertices(MacState *s, uint32_t n)
++{
++    if (s->vert && s->nvert + n > s->max) {
++        send_batch(s);
++        s->max = MIN(s->max * 2, MOST);
++    }
++    if (!s->vert) {
++        s->max = CLAMP(s->max + s->max / 4, MAX(n, 3000), MOST);
++        s->vert = g_atomic_rc_box_alloc(s->max * sizeof(Vertex));
++    }
++    s->nvert += n;
++    return s->vert + s->nvert - n;
++}
++
++static uint32_t gl_factor(uint32_t f)
++{
++    static const uint8_t is[9] = { 3, 4, 5, 6, 7, 8, 9, 10, 11 };
++
++    return f == 0 ? 1 : f >= 0x300 && f <= 0x308 ? is[f - 0x300] : 2;
++}
++
++/* What the settings come to, for things of this KIND. ALPHA: some of the
++   corners can be seen through */
++static void settings(MacState *s, int kind, bool alpha)
++{
++    static const uint8_t mag[3] = { 1, 2, 2 }, min[3] = { 1, 2, 2 }, mip[3] = { 2, 2, 3 };
++    Context *c = &s->ctx[s->now];
++    const uint32_t *t = c->tag;
++    uint32_t v[S_N], op = kind == TEXTURED ? t[T_OP] : 0, f = MIN(t[T_FILTER], 2);
++    const Texture *x = kind != FLAT && c->bound ? &s->tex[c->bound] : NULL;
++    int i;
++
++    if (!s->dirty && s->kind == kind && (!alpha || s->blending)) {
++        return;
++    }
++    if (s->dirty || s->kind != kind) {
++        s->blending = false;
++    }
++    s->dirty = false;
++    s->kind = kind;
++    s->blending |= alpha || (x && x->alpha);
++    v[S_CULL] = 1;
++    v[S_ZENABLE] = t[T_ZFUNC] && !c->no_depth;
++    v[S_ZFUNC] = t[T_ZFUNC] >= 1 && t[T_ZFUNC] <= 6 ? t[T_ZFUNC] + 1 : t[T_ZFUNC] == 8 ? 1 : 8;
++    v[S_ZWRITE] = !!t[T_ZWRITE];
++    v[S_BLEND] = t[T_BLEND] == 2 || s->blending;
++    v[S_SRC] = t[T_BLEND] == 2 ? gl_factor(t[T_SRC]) : t[T_BLEND] == 1 ? 5 : 2;
++    v[S_DEST] = t[T_BLEND] == 2 ? gl_factor(t[T_DEST]) : 6;
++    if (v[S_BLEND] && v[S_SRC] == 2 && v[S_DEST] == 1) {
++        v[S_BLEND] = 0;                 /* what's there makes no difference */
++    }
++    if (!(t[T_CHANNELS] & 7)) {         /* only the depth */
++        v[S_BLEND] = 1;
++        v[S_SRC] = 1;
++        v[S_DEST] = 2;
++    }
++    v[S_ATEST] = t[T_ALPHA_FUNC] >= 1 && t[T_ALPHA_FUNC] <= 6;
++    v[S_AFUNC] = v[S_ATEST] ? t[T_ALPHA_FUNC] + 1 : 8;
++    v[S_REF] = to_byte(tag_float(c, T_ALPHA_REF));
++    v[S_FOG] = kind != COPY && t[T_FOG] >= 1 && t[T_FOG] <= 4;
++    v[S_FOGCOLOUR] = tag_colour(c, T_FOG_A);
++    v[S_SPECULAR] = !!(op & 2);
++    v[S_MAP] = x ? c->bound : 0;
++    /* the texture; it times the corners' colour; or over that by its alpha */
++    v[S_COP] = kind == FLAT ? 3 : op & 4 ? 13 : op & 0x11 ? 4 : 2;
++    v[S_AOP] = kind == FLAT || op & 4 ? 3 : 4;
++    v[S_WRAP_U] = kind == COPY || t[T_WRAP_U] ? 3 : 1;
++    v[S_WRAP_V] = kind == COPY || t[T_WRAP_V] ? 3 : 1;
++    f = kind == COPY ? 0 : f;
++    v[S_MAG] = mag[f];
++    v[S_MIN] = min[f];
++    v[S_MIP] = x && x->levels > 1 ? mip[f] : 1;
++    for (i = 0; i < S_N; i++) {
++        if (!s->sent_ok[s->now] || s->sent[s->now][i] != v[i]) {
++            uint8_t b[8];
++
++            end_run(s);
++            if (where[i].stage == 8) {
++                stl_le_p(b, where[i].n);
++            } else {
++                stw_le_p(b, where[i].stage);
++                stw_le_p(b + 2, where[i].n);
++            }
++            stl_le_p(b + 4, v[i]);
++            command(s, where[i].stage == 8 ? 8 : 25, 1, b, 8);
++            s->sent[s->now][i] = v[i];
++        }
++    }
++    s->sent_ok[s->now] = true;
++}
++
++/* ---- things to draw ------------------------------------------------------ */
++
++typedef struct {
++    int fog;
++    float start, scale, density;
++    bool perspective, decal;
++} How;
++
++static How how_now(const Context *c)
++{
++    float end = tag_float(c, T_FOG_END), start = tag_float(c, T_FOG_START);
++    How h = {
++        .fog = c->tag[T_FOG], .start = end, .scale = end != start ? 1 / (end - start) : 0,
++        .density = tag_float(c, T_FOG_DENSITY), .perspective = c->tag[T_PERSPECTIVE_Z] == 1,
++        .decal = c->tag[T_OP] & 4
++    };
++
++    return h;
++}
++
++/* How much of its own colour something this far away has */
++static uint32_t fog(const How *h, float w)
++{
++    float d = w > 0 ? 1 / w : 1, f;
++
++    switch (h->fog) {
++    case 2:
++        f = (h->start - d) * h->scale;
++        break;
++    case 3:
++        f = expf(-h->density * d);
++        break;
++    case 4:
++        f = expf(-h->density * h->density * d * d);
++        break;
++    default:
++        return 255;
++    }
++    return to_byte(f);
++}
++
++/* One corner; returns its alpha. RAVE's pixels have their middle at a half,
++   Direct3D's at a whole number; and its textures' first row is at v = 1 */
++static inline uint32_t corner(Vertex *d, const uint8_t *p, const How *h, bool textured)
++{
++    float w = get_float(p + 12);
++    uint32_t a = to_byte(get_float(p + 28)), f = 255;
++
++    d->x = get_float(p) - 0.5f;
++    d->y = get_float(p + 4) - 0.5f;
++    d->z = h->perspective ? 1 - w * (1.0f / 16) : get_float(p + 8);
++    d->w = w;
++    if (h->fog) {
++        f = h->fog == 1 ? a : fog(h, w);
++        a = h->fog == 1 ? 255 : a;
++    }
++    if (textured) {
++        const uint8_t *k = h->decal ? p + 16 : p + 40;
++        float one = w > 0 ? 1 / w : 1;
++
++        d->u = get_float(p + 32) * one;
++        d->v = 1 - get_float(p + 36) * one;
++        d->colour = a << 24 | to_byte(get_float(k)) << 16 | to_byte(get_float(k + 4)) << 8 | to_byte(get_float(k + 8));
++        d->spec = f << 24 | to_byte(get_float(p + 52)) << 16 | to_byte(get_float(p + 56)) << 8 |
++                  to_byte(get_float(p + 60));
++    } else {
++        d->u = d->v = 0;
++        d->colour = a << 24 | to_byte(get_float(p + 16)) << 16 | to_byte(get_float(p + 20)) << 8 |
++                    to_byte(get_float(p + 24));
++        d->spec = f << 24;
++    }
++    return a;
++}
++
++static void triangles(MacState *s, const uint8_t *p, uint32_t words, bool textured)
++{
++    uint32_t each = textured ? 16 : 8, n = words / (3 * each) * 3, i, a = 255;
++    How h = how_now(&s->ctx[s->now]);
++    Vertex v[3], *d;
++
++    if (textured && !s->ctx[s->now].bound) {
++        return;
++    }
++    for (; n; n -= 3) {
++        for (i = 0; i < 3; i++, p += each * 4) {
++            a &= corner(&v[i], p, &h, textured);
++        }
++        settings(s, textured ? TEXTURED : FLAT, a != 255);
++        d = vertices(s, 3);
++        memcpy(d, v, sizeof v);
++    }
++}
++
++static void two_triangles(MacState *s, const Vertex *v)
++{
++    static const uint8_t is[6] = { 0, 1, 2, 2, 1, 3 };
++    Vertex *d = vertices(s, 6);
++    int i;
++
++    for (i = 0; i < 6; i++) {
++        d[i] = v[is[i]];
++    }
++}
++
++/* Lines and points have a width, which not every GPU does */
++static void lines(MacState *s, const uint8_t *p, uint32_t words, bool points)
++{
++    Context *c = &s->ctx[s->now];
++    How h = how_now(c);
++    float wide = CLAMP(tag_float(c, T_WIDTH), 1.0f, 64.0f) / 2;
++    uint32_t n = words / (points ? 8 : 16), a;
++    Vertex e[2], v[4];
++    int i;
++
++    while (n--) {
++        float dx = 0, dy = 0, ox, oy;
++
++        a = corner(&e[0], p, &h, false);
++        p += 32;
++        if (points) {
++            e[1] = e[0];
++            e[0].x -= wide;
++            e[1].x += wide;
++            ox = 0;
++            oy = wide;
++        } else {
++            a &= corner(&e[1], p, &h, false);
++            p += 32;
++            dx = e[1].x - e[0].x;
++            dy = e[1].y - e[0].y;
++            /* as OpenGL's: thick across the way that it doesn't go */
++            ox = fabsf(dy) > fabsf(dx) ? wide : 0;
++            oy = ox ? 0 : wide;
++        }
++        for (i = 0; i < 4; i++) {
++            v[i] = e[i >> 1];
++            v[i].x += i & 1 ? ox : -ox;
++            v[i].y += i & 1 ? oy : -oy;
++        }
++        settings(s, FLAT, a != 255);
++        two_triangles(s, v);
++    }
++}
++
++static void picture(MacState *s, const uint8_t *p)
++{
++    uint32_t n = ldl_be_p(p), a = to_byte(get_float(p + 24)), was = s->ctx[s->now].bound;
++    float x = get_float(p + 4) - 0.5f, y = get_float(p + 8) - 0.5f, w = ldl_be_p(p + 12), h = ldl_be_p(p + 16);
++    float z = get_float(p + 20);
++    Vertex v[4];
++    int i;
++
++    if (!n || n > TEXTURES || !s->tex[n].w) {
++        return;
++    }
++    for (i = 0; i < 4; i++) {
++        v[i] = (Vertex){ x + (i & 1 ? w : 0), y + (i & 2 ? h : 0), z, 1, a << 24 | 0xffffff, 0xff000000,
++                         i & 1, i >> 1 };
++    }
++    s->ctx[s->now].bound = n;
++    s->dirty = true;
++    settings(s, COPY, a != 255);
++    two_triangles(s, v);
++    s->ctx[s->now].bound = was;
++    s->dirty = true;
++}
++
++static void clear(MacState *s, uint32_t what, const int32_t *r)
++{
++    Context *c = &s->ctx[s->now];
++    union { float f; uint32_t u; } z = { tag_float(c, T_BG_DEPTH) };
++    uint8_t b[32];
++    int i;
++
++    end_run(s);
++    stl_le_p(b, what & (c->no_depth ? 1 : 3));
++    stl_le_p(b + 4, tag_colour(c, T_BG_A));
++    stl_le_p(b + 8, z.u);
++    stl_le_p(b + 12, 0);
++    for (i = 0; r && i < 4; i++) {
++        stl_le_p(b + 16 + 4 * i, r[i]);
++    }
++    command(s, 42, r ? 1 : 0, b, r ? 32 : 16);
++}
++
++/* ---- textures ------------------------------------------------------------ */
++
++static uint32_t level_at(const Texture *t, uint32_t level)
++{
++    uint32_t l, n = 0;
++
++    for (l = 0; l < level; l++) {
++        n += MAX(t->w >> l, 1) * MAX(t->h >> l, 1);
++    }
++    return n;
++}
++
++static void texture_gone(MacState *s, uint32_t n)
++{
++    Texture *t = &s->tex[n];
++    D3DJob *j;
++
++    if (t->w) {
++        send_batch(s);                  /* that may have it */
++        j = d3g_new(C_GONE);
++        j->surf = j->handle = n;
++        d3g_send(j);
++        g_free(t->data);
++        memset(t, 0, sizeof *t);
++        s->dirty = true;
++    }
++}
++
++static void texture_new(MacState *s, const uint8_t *p)
++{
++    uint32_t n = ldl_be_p(p), w = ldl_be_p(p + 8), h = ldl_be_p(p + 12), levels = ldl_be_p(p + 16);
++    Texture *t;
++
++    if (!n || n > TEXTURES || !w || !h || w > 2048 || h > 2048 || !levels || levels > MAX_LEVELS) {
++        return;
++    }
++    texture_gone(s, n);
++    t = &s->tex[n];
++    t->type = ldl_be_p(p + 4);
++    t->w = w;
++    t->h = h;
++    t->levels = levels;
++    t->data = g_new0(uint32_t, level_at(t, levels));
++}
++
++static int texel_bytes(uint32_t type)
++{
++    static const uint8_t is[14] = { 0, 2, 2, 4, 4, 0, 0, 2, 3, 1, 2, 0, 1, 2 };
++
++    return type < 14 ? is[type] : 0;
++}
++
++/* N texels of RAVE's type to A, R, G, B; returns whether some have an alpha */
++static bool texels(uint32_t *d, const uint8_t *p, uint32_t type, uint32_t n)
++{
++    uint32_t i, c, all = 0xff000000;
++
++    switch (type) {
++    case 1:                             /* RGB16 */
++    case 2:                             /* ARGB16 */
++        for (i = 0; i < n; i++) {
++            c = lduw_be_p(p + 2 * i);
++            c = (type == 1 || c & 0x8000 ? 0xff000000 : 0) | (c & 0x7c00) << 9 | (c & 0x7000) << 4 |
++                (c & 0x3e0) << 6 | (c & 0x380) << 1 | (c & 0x1f) << 3 | (c & 0x1c) >> 2;
++            all &= d[i] = c;
++        }
++        break;
++    case 3:
++        for (i = 0; i < n; i++) {
++            d[i] = ldl_be_p(p + 4 * i) | 0xff000000;
++        }
++        break;
++    case 4:
++        for (i = 0; i < n; i++) {
++            all &= d[i] = ldl_be_p(p + 4 * i);
++        }
++        break;
++    case 7:                             /* RGB16_565 */
++        for (i = 0; i < n; i++) {
++            c = lduw_be_p(p + 2 * i);
++            d[i] = 0xff000000 | (c & 0xf800) << 8 | (c & 0xe000) << 3 | (c & 0x7e0) << 5 | (c & 0x600) >> 1 |
++                   (c & 0x1f) << 3 | (c & 0x1c) >> 2;
++        }
++        break;
++    case 8:
++        for (i = 0; i < n; i++, p += 3) {
++            d[i] = 0xff000000 | p[0] << 16 | p[1] << 8 | p[2];
++        }
++        break;
++    case 9:                             /* RGB8_332 */
++        for (i = 0; i < n; i++) {
++            c = p[i];
++            d[i] = 0xff000000 | (c >> 5) * 255 / 7 << 16 | (c >> 2 & 7) * 255 / 7 << 8 | (c & 3) * 85;
++        }
++        break;
++    case 10:                            /* ARGB16_4444 */
++        for (i = 0; i < n; i++) {
++            c = lduw_be_p(p + 2 * i);
++            all &= d[i] = ((c & 0xf000) << 12 | (c & 0xf00) << 8 | (c & 0xf0) << 4 | (c & 0xf)) * 17;
++        }
++        break;
++    case 12:                            /* I8 */
++        for (i = 0; i < n; i++) {
++            d[i] = 0xff000000 | p[i] * 0x10101;
++        }
++        break;
++    case 13:                            /* AI16_88 */
++        for (i = 0; i < n; i++) {
++            all &= d[i] = (uint32_t)p[2 * i] << 24 | p[2 * i + 1] * 0x10101;
++        }
++        break;
++    }
++    return (all & 0xff000000) != 0xff000000;
++}
++
++static void texture_rows(MacState *s, const uint8_t *p, uint32_t words)
++{
++    uint32_t n = ldl_be_p(p), l = ldl_be_p(p + 4), y = ldl_be_p(p + 8), rows = ldl_be_p(p + 12), w, h, i, row;
++    Texture *t = n <= TEXTURES ? &s->tex[n] : NULL;
++    D3DJob *j;
++
++    if (!t || !t->data || l >= t->levels || !texel_bytes(t->type)) {
++        return;
++    }
++    w = MAX(t->w >> l, 1);
++    h = MAX(t->h >> l, 1);
++    row = ROUND_UP(w * texel_bytes(t->type), 4);
++    if (y > h || rows > h - y || rows * row > (words - 4) * 4) {
++        return;
++    }
++    for (i = 0; i < rows; i++) {
++        t->alpha |= texels(t->data + level_at(t, l) + (y + i) * w, p + 16 + i * row, t->type, w);
++    }
++    if (l == t->levels - 1 && y + rows == h) {
++        j = d3g_new(C_TEXTURE);
++        j->surf = j->handle = n;
++        j->w = t->w;
++        j->h = t->h;
++        j->fmt = F_8888;
++        j->levels = t->levels;
++        j->opaque = !t->alpha;
++        j->data = t->data;
++        t->data = NULL;
++        d3g_send(j);
++        s->dirty = true;
++    }
++}
++
++/* ---- the screen ---------------------------------------------------------- */
++
++static void drawn(void *opaque)
++{
++    MacState *s = opaque;
++    int64_t t = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
++    char b[400];
++
++    if (s->shown) {
++        memory_region_set_dirty(s->shown, s->shown_at, s->shown_size);
++    }
++    if (qemu_setting("VoodooTimes") && t - s->said > 10000) {
++        d3g_flips = s->pictures;
++        d3g_statistics(b, sizeof b, t - s->said);
++        info_report("d3d: %s; %.1f ms converting", b, s->us_convert / 1000.0 / MAX(s->pictures, 1));
++        s->pictures = s->us_convert = 0;
++        s->said = t;
++    }
++}
++
++/* Where things are in the VGA's memory was found when they were sent: it
++   needs the processor's tables, so W_RUN's writer did that (find_screen) */
++static void show(MacState *s, const uint8_t *p, uint32_t words)
++{
++    Context *c = &s->ctx[s->now];
++    uint32_t at = ldl_be_p(p), row = ldl_be_p(p + 4), bits = ldl_be_p(p + 8), i, n = (words - 3) / 4;
++    VGACommonState *v = vga_first;
++
++    send_batch(s);
++    if (at == UINT32_MAX || !v || row > 16384 || (bits != 16 && bits != 32)) {
++        return;
++    }
++    for (i = 0, p += 12; i < n; i++, p += 16) {
++        int x0 = MAX((int)ldl_be_p(p), 0), y0 = MAX((int)ldl_be_p(p + 4), 0);
++        int x1 = MIN((int)ldl_be_p(p + 8), c->w), y1 = MIN((int)ldl_be_p(p + 12), c->h);
++        D3DJob *j;
++
++        if (x0 >= x1 || y0 >= y1 || (uint64_t)at + (y1 - 1) * row + x1 * (bits / 8) > v->vram_size) {
++            continue;
++        }
++        d3g_limit_shows(1);
++        j = d3g_new(C_READ);
++        j->surf = TARGET + s->now;
++        j->w = c->w;
++        j->h = c->h;
++        j->x0 = x0;
++        j->y0 = y0;
++        j->x1 = x1;
++        j->y1 = y1;
++        j->fmt = bits == 32 ? F_X888 : F_X555;
++        j->big = true;
++        j->to = v->vram_ptr + at;
++        j->pitch = row;
++        s->shown = &v->vram;
++        s->shown_at = at + y0 * row;
++        s->shown_size = (y1 - y0) * row;
++        j->then = s->drawn;
++        d3g_send(j);
++    }
++    s->pictures++;
++}
++
++/* ---- commands ------------------------------------------------------------ */
++
++static void context_gone(MacState *s, uint32_t n)
++{
++    int i;
++
++    if (n < MAX_CTX && s->ctx[n].on) {
++        send_batch(s);
++        for (i = 0; i < 2; i++) {
++            D3DJob *j = d3g_new(C_GONE);
++
++            j->surf = j->handle = (i ? DEPTH : TARGET) + n;
++            d3g_send(j);
++        }
++        memset(&s->ctx[n], 0, sizeof s->ctx[n]);
++    }
++}
++
++static void context_new(MacState *s, const uint8_t *p)
++{
++    uint32_t n = ldl_be_p(p), w = ldl_be_p(p + 4), h = ldl_be_p(p + 8);
++    D3DJob *j;
++
++    if (n >= MAX_CTX || !w || !h || w > 4096 || h > 4096) {
++        return;
++    }
++    context_gone(s, n);
++    send_batch(s);
++    s->ctx[n] = (Context){ .on = true, .w = w, .h = h, .no_depth = ldl_be_p(p + 12) & 1 };
++    s->sent_ok[n] = false;
++    s->now = n;
++    s->dirty = true;
++    j = d3g_new(C_NEWCTX);
++    j->ctx = n;
++    d3g_send(j);
++}
++
++static void run_commands(MacState *s, const uint8_t *p, uint32_t bytes)
++{
++    /* words after the first, at least */
++    static const uint8_t least[W_RECT + 1] = {
++        [W_CONTEXT] = 4, [W_CONTEXT_GONE] = 1, [W_USE] = 1, [W_FLOAT] = 2, [W_INT] = 2, [W_BIND] = 1,
++        [W_TRIS] = 24, [W_TEXTRIS] = 48, [W_LINES] = 16, [W_POINTS] = 8, [W_CLEAR] = 5, [W_SHOW] = 3,
++        [W_TEXTURE] = 5, [W_TEXELS] = 4, [W_TEXTURE_GONE] = 1, [W_RECT] = 7
++    };
++    const uint8_t *end = p + bytes;
++    uint32_t op, n, a, i;
++
++    for (; p < end; p += 4 * n) {
++        op = ldl_be_p(p) >> 24;
++        n = ldl_be_p(p) & W_WORDS_MAX;
++        if (!n || n > (end - p) / 4 || !op || op > W_RECT || n - 1 < least[op]) {
++            if (!s->unknown++) {
++                warn_report("d3d: the Mac's driver sent %x of %u words", op, n);
++            }
++            return;
++        }
++        a = n > 1 ? ldl_be_p(p + 4) : 0;
++        /* these need a context */
++        if (!s->ctx[s->now].on && ((op >= W_FLOAT && op <= W_SHOW) || op == W_RECT)) {
++            continue;
++        }
++        switch (op) {
++        case W_CONTEXT:
++            context_new(s, p + 4);
++            break;
++        case W_CONTEXT_GONE:
++            context_gone(s, a);
++            break;
++        case W_USE:
++            if (a < MAX_CTX && a != s->now) {
++                send_batch(s);
++                s->now = a;
++                s->dirty = true;
++            }
++            break;
++        case W_FLOAT:
++        case W_INT:
++            if (a < TAGS) {
++                s->ctx[s->now].tag[a] = ldl_be_p(p + 8);
++                s->dirty = true;
++            }
++            break;
++        case W_BIND:
++            s->ctx[s->now].bound = a <= TEXTURES ? a : 0;
++            s->dirty = true;
++            break;
++        case W_START:
++            clear(s, 3, NULL);
++            break;
++        case W_TRIS:
++        case W_TEXTRIS:
++            triangles(s, p + 4, n - 1, op == W_TEXTRIS);
++            break;
++        case W_LINES:
++        case W_POINTS:
++            lines(s, p + 4, n - 1, op == W_POINTS);
++            break;
++        case W_CLEAR: {
++            int32_t r[4];
++
++            for (i = 0; i < 4; i++) {
++                r[i] = ldl_be_p(p + 8 + 4 * i);
++            }
++            clear(s, a, r);
++            break;
++        }
++        case W_SHOW:
++            show(s, p + 4, n - 1);
++            break;
++        case W_TEXTURE:
++            texture_new(s, p + 4);
++            break;
++        case W_TEXELS:
++            texture_rows(s, p + 4, n - 1);
++            break;
++        case W_TEXTURE_GONE:
++            if (a && a <= TEXTURES) {
++                texture_gone(s, a);
++            }
++            break;
++        case W_RECT:
++            picture(s, p + 4);
++            break;
++        }
++    }
++}
++
++static void *mac_thread(void *opaque)
++{
++    MacState *s = opaque;
++    int64_t t;
++    int i;
++
++    qemu_mutex_lock(&s->lock);
++    while (1) {
++        while (s->put == s->take && !s->stop) {
++            qemu_cond_wait(&s->todo, &s->lock);
++        }
++        if (s->stop) {
++            break;
++        }
++        i = s->take % BUFFERS;
++        qemu_mutex_unlock(&s->lock);
++        t = g_get_monotonic_time() - d3g_us_wait;
++        run_commands(s, s->mem + i * ROOM, s->bytes[i]);
++        s->us_convert += g_get_monotonic_time() - d3g_us_wait - t;
++        qemu_mutex_lock(&s->lock);
++        s->take++;
++        qemu_cond_broadcast(&s->done);
++    }
++    qemu_mutex_unlock(&s->lock);
++    return NULL;
++}
++
++/* ---- the processor's side ------------------------------------------------ */
++
++/* A buffer's W_SHOWs have an address of the program's. Put where that is in
++   the VGA's memory instead, or -1. They come last, so not all of the buffer
++   has to be read */
++static void find_screen(MacState *s, uint8_t *p, uint32_t bytes)
++{
++    uint32_t a, n = (W_SHOW << 24) + 8;
++    hwaddr at, off, len = 4;
++    MemoryRegion *mr;
++    VGACommonState *v = vga_first;
++
++    if (bytes < 32) {
++        return;
++    }
++    p += bytes - 32;
++    if (ldl_be_p(p) != n) {
++        return;
++    }
++    a = ldl_be_p(p + 4);
++    stl_be_p(p + 4, UINT32_MAX);
++    at = cpu_get_phys_page_debug(current_cpu, a & ~0xfffu);
++    if (at == -1 || !v) {
++        return;
++    }
++    RCU_READ_LOCK_GUARD();
++    mr = address_space_translate(&address_space_memory, at | (a & 0xfff), &off, &len, true,
++                                 MEMTXATTRS_UNSPECIFIED);
++    if (mr == &v->vram) {
++        stl_be_p(p + 4, off);
++    }
++}
++
++static void wait_for(MacState *s, unsigned take)
++{
++    int64_t t = g_get_monotonic_time();
++
++    qemu_mutex_lock(&s->lock);
++    while ((int)(s->take - take) < 0) {
++        qemu_cond_wait(&s->done, &s->lock);
++    }
++    qemu_mutex_unlock(&s->lock);
++    s->us_wait += g_get_monotonic_time() - t;
++}
++
++static uint64_t mac_read(void *opaque, hwaddr a, unsigned size)
++{
++    MacState *s = opaque;
++
++    switch (a) {
++    case W_MAGIC:
++        if (!s->started && !s->failed) {
++            s->failed = !d3g_start();
++            s->started = !s->failed;
++            if (s->started) {
++                qemu_thread_create(&s->thread, "d3d-mac", mac_thread, s, QEMU_THREAD_JOINABLE);
++            }
++        }
++        return s->started ? W_MAGIC_IS : 0;
++    case W_VERSION:
++        return W_VERSION_IS;
++    case W_SIZE:
++        return MEMORY;
++    case W_ROOM:
++        return ROOM;
++    case W_BUFFER:
++        wait_for(s, s->put - (BUFFERS - 1));
++        return s->put % BUFFERS * ROOM;
++    case W_WAIT:
++        wait_for(s, s->put);
++        if (s->started) {
++            d3g_finish();
++        }
++        return 0;
++    case W_BUSY:
++        return qatomic_read(&s->take) != s->put;
++    }
++    return 0;
++}
++
++static void mac_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
++{
++    MacState *s = opaque;
++
++    if (a == W_RUN && s->started && v && v <= ROOM && !(v & 3)) {
++        int i = s->put % BUFFERS;
++
++        wait_for(s, s->put - (BUFFERS - 1));
++        find_screen(s, s->mem + i * ROOM, v);
++        qemu_mutex_lock(&s->lock);
++        s->bytes[i] = v;
++        s->put++;
++        qemu_cond_signal(&s->todo);
++        qemu_mutex_unlock(&s->lock);
++    }
++}
++
++static const MemoryRegionOps mac_ops = {
++    .read = mac_read,
++    .write = mac_write,
++    .endianness = DEVICE_BIG_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void mac_quit(Notifier *n, void *unused)
++{
++    MacState *s = container_of(n, MacState, quit);
++
++    if (s->started) {
++        d3g_stop();
++    }
++}
++
++/* The Mac starts again: nothing it had is there any more */
++static void mac_reset(DeviceState *d)
++{
++    MacState *s = D3D_MAC(d);
++    int i;
++
++    if (s->started) {
++        wait_for(s, s->put);
++        for (i = 0; i < MAX_CTX; i++) {
++            context_gone(s, i);
++        }
++        for (i = 1; i <= TEXTURES; i++) {
++            texture_gone(s, i);
++        }
++        d3g_finish();
++    }
++    memset(s->mem, 0, MEMORY);
++}
++
++static void mac_realize(PCIDevice *d, Error **errp)
++{
++    MacState *s = D3D_MAC(d);
++
++    if (the_one) {
++        error_setg(errp, "only one of these");
++        return;
++    }
++    the_one = s;
++    qemu_mutex_init(&s->lock);
++    qemu_cond_init(&s->todo);
++    qemu_cond_init(&s->done);
++    s->cmd = g_byte_array_new();
++    s->drawn = qemu_bh_new(drawn, s);
++    memory_region_init_io(&s->regs, OBJECT(s), &mac_ops, s, "risc3d-gfx.registers", 4 * KiB);
++    if (!memory_region_init_ram(&s->ram, OBJECT(s), "risc3d-gfx.memory", MEMORY, errp)) {
++        return;
++    }
++    s->mem = memory_region_get_ram_ptr(&s->ram);
++    pci_register_bar(d, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->regs);
++    pci_register_bar(d, 1, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->ram);
++    s->quit.notify = mac_quit;
++    qemu_add_exit_notifier(&s->quit);
++}
++
++static const VMStateDescription vmstate_mac = {
++    .name = TYPE_D3D_MAC,
++    .unmigratable = 1,
++};
++
++static void mac_class_init(ObjectClass *c, const void *data)
++{
++    DeviceClass *d = DEVICE_CLASS(c);
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(c);
++
++    k->realize = mac_realize;
++    k->vendor_id = W_VENDOR;
++    k->device_id = W_DEVICE;
++    k->class_id = PCI_CLASS_DISPLAY_3D;
++    d->desc = "RISC3D GFX: 3D for a Power Mac, drawn by this computer's GPU";
++    d->vmsd = &vmstate_mac;
++    device_class_set_legacy_reset(d, mac_reset);
++    set_bit(DEVICE_CATEGORY_DISPLAY, d->categories);
++}
++
++static const TypeInfo mac_types[] = {
++    {
++        .name = TYPE_D3D_MAC,
++        .parent = TYPE_PCI_DEVICE,
++        .instance_size = sizeof(MacState),
++        .class_init = mac_class_init,
++        .interfaces = (const InterfaceInfo[]) { { INTERFACE_CONVENTIONAL_PCI_DEVICE }, { } },
++    },
++};
++DEFINE_TYPES(mac_types)
+diff --git a/hw/display/d3d/meson.build b/hw/display/d3d/meson.build
+index 8fc483b..1bc6642 100644
+--- a/hw/display/d3d/meson.build
++++ b/hw/display/d3d/meson.build
+@@ -1,5 +1,5 @@
+-if get_option('riscos_ui')
+-  system_ss.add(when: 'CONFIG_D3D', if_true: files('d3d.c', 'd3d-gl.c'))
+-elif voodoo_gl.found()
+-  system_ss.add(when: 'CONFIG_D3D', if_true: [files('d3d.c', 'd3d-gl.c'), voodoo_gl])
++if get_option('riscos_ui') or voodoo_gl.found()
++  system_ss.add(when: 'CONFIG_D3D_GL', if_true: [files('d3d-gl.c'), voodoo_gl])
++  system_ss.add(when: 'CONFIG_D3D', if_true: files('d3d.c'))
++  system_ss.add(when: 'CONFIG_D3D_MAC', if_true: files('mac.c'))
+ endif
+diff --git a/ui/riscos-front/front.c b/ui/riscos-front/front.c
+index fe68592..1182923 100644
+--- a/ui/riscos-front/front.c
++++ b/ui/riscos-front/front.c
+@@ -98,8 +98,8 @@ static const char *const help[N_ICONS] = {
+     [I_BOOT] = "Which disc the computer tries to start from first.",
+     [I_BOOT_B] = "Click to choose which disc to start from.",
+     [I_CARD] = "Windows 95 has a driver for the Cirrus Logic. RISC3D GFX "
+-               "has Direct3D too: Windows finds its driver in the floppy "
+-               "drive.",
++               "does 3D too. Its driver is in a PC's floppy drive, or on a "
++               "Mac's second CD: drag it to the System Folder.",
+     [I_CARD_B] = "Click to choose the graphics card.",
+     [I_SCALE] = "How large to show the computer's screen.",
+     [I_SCALE_B] = "Click to choose how large to show the screen.",
+diff --git a/ui/riscos-front/machine.c b/ui/riscos-front/machine.c
+index a04f783..e5671f8 100644
+--- a/ui/riscos-front/machine.c
++++ b/ui/riscos-front/machine.c
+@@ -16,6 +16,8 @@
+ #define ITS_VGA "VGA,vgamem_mb=32"
+ #define ITS_DISC "/<QEMU$Dir>/Drivers/RISC3DGFX"
+ #define ITS_DRIVE "file=" ITS_DISC ",format=raw,if=floppy,index=0,readonly=on"
++#define MAC_RISC3D "risc3d-gfx-mac"     /* beside a VGA; its driver is on a CD */
++#define MAC_DRIVE "file=" ITS_DISC "Mac,format=raw,index=3,media=cdrom,readonly=on"
+ 
+ const MachChoice mach_cpus[] = {
+     { "486", "486", KIND_PC }, { "Pentium", "pentium", KIND_PC },
+@@ -29,7 +31,7 @@ const MachChoice mach_cpus[] = {
+ const MachChoice mach_displays[] = {
+     { "Cirrus Logic 5446", "cirrus", KIND_PC },
+     { "Standard VGA", "std", KIND_PC | KIND_MAC },
+-    { "RISC3D GFX", MACH_RISC3D, KIND_PC }, { NULL, NULL, 0 }
++    { "RISC3D GFX", MACH_RISC3D, KIND_PC | KIND_MAC }, { NULL, NULL, 0 }
+ };
+ const MachChoice mach_boots[] = {
+     { "Hard disc", "cda", KIND_PC | KIND_MAC },
+@@ -362,7 +364,11 @@ int mach_args(const Machine *m, char **argv, int max, char *buf, size_t size,
+     add(&a, "-m");
+     add(&a, "%d", m->memory);
+     add(&a, "-vga");
+-    if (risc3d) {
++    if (risc3d && mac) {
++        add(&a, "std");
++        add(&a, "-device");
++        add(&a, MAC_RISC3D);
++    } else if (risc3d) {
+         add(&a, "none");
+         add(&a, "-device");
+         add(&a, ITS_VGA);
+@@ -381,7 +387,10 @@ int mach_args(const Machine *m, char **argv, int max, char *buf, size_t size,
+             add(&a, "file=%s,format=%s,%s", c, format(u), place[i]);
+         }
+     }
+-    if (risc3d && !m->disc[DISC_FLOPPY][0] &&
++    if (risc3d && mac) {
++        add(&a, "-drive");
++        add(&a, MAC_DRIVE);
++    } else if (risc3d && !m->disc[DISC_FLOPPY][0] &&
+         strcmp(mach_boots[m->boot].opt, "acd")) {
+         add(&a, "-drive");              /* Windows looks there for a driver */
+         add(&a, ITS_DRIVE);
+@@ -531,6 +540,11 @@ int mach_import(Machine *m, const char *text)
+         } else if (!strcmp(o, "-m") && atoi(v) > 0 &&
+                    !v[strspn(v, "0123456789")]) {
+             m->memory = atoi(v);
++        } else if (strstr(text, " " MAC_RISC3D) &&
++                   ((!strcmp(o, "-vga") && !strcmp(v, "std")) ||
++                    (!strcmp(o, "-device") && !strcmp(v, MAC_RISC3D)) ||
++                    (!strcmp(o, "-drive") && !strcmp(v, MAC_DRIVE)))) {
++            m->display = find(mach_displays, MACH_RISC3D);
+         } else if (!strcmp(o, "-vga") && (i = find(mach_displays, v)) >= 0) {
+             m->display = i;
+         } else if (!strcmp(o, "-device") && !strcmp(v, MACH_RISC3D)) {
+diff --git a/ui/riscos-front/test-machine.c b/ui/riscos-front/test-machine.c
+index 1284878..70c8b66 100644
+--- a/ui/riscos-front/test-machine.c
++++ b/ui/riscos-front/test-machine.c
+@@ -23,8 +23,8 @@ int main(int argc, char **argv)
+     puts(t); assert(strstr(t, " -vga none -device VGA,vgamem_mb=32 -device risc3d-gfx ") && strstr(t, "Drivers/RISC3DGFX")); assert(mach_import(&n, t)); assert(!memcmp(&m, &n, sizeof m));
+     memset(m.extra, 'x', 500); m.extra[500] = 0; assert(mach_args(&m, a, MACH_ARGS, buf, 300, fmt) == -1); assert(mach_args(&m, a, 6, buf, sizeof buf, fmt) == -1);
+     if (argc > 1) { f = fopen(argv[1], "wb"); assert(mach_new_disc(f, argc > 2 ? 100000 : 500)); fclose(f); }
+-    mach_defaults(&m); for (c = 0; strcmp(mach_cpus[c].opt, "750cx"); c++) ; m.cpu = c; m.boot = 2; m.display = 2; m.sound = 0; m.memory = 256; mach_fit(&m); assert(!strcmp(mach_displays[m.display].opt, "std") && !m.boot);
++    mach_defaults(&m); for (c = 0; strcmp(mach_cpus[c].opt, "750cx"); c++) ; m.cpu = c; m.boot = 2; m.display = 2; m.sound = 0; m.memory = 256; mach_fit(&m); assert(!strcmp(mach_displays[m.display].opt, "risc3d-gfx") && !m.boot);
+     strcpy(m.disc[0], "A::B.$.c"); c = mach_args(&m, a, MACH_ARGS, buf, sizeof buf, fmt); strcpy(t, "!QEMU"); for (int i = 0; i < c; i++) if (a[i][0] == '-' || !strchr(a[i], ' ')) strcat(strcat(t, " "), a[i]); else strcat(strcat(strcat(t, " \""), a[i]), "\"");
+-    puts(t); assert(!strcmp(mach_program(c, a), "qemu-ppc")); assert(mach_import(&n, t)); assert(!memcmp(&m, &n, sizeof m));
++    puts(t); assert(strstr(t, " -vga std -device risc3d-gfx-mac ") && strstr(t, "Drivers/RISC3DGFXMac")); assert(!strcmp(mach_program(c, a), "qemu-ppc")); assert(mach_import(&n, t)); assert(!memcmp(&m, &n, sizeof m));
+     puts("ok"); return 0;
+ }
+-- 
+2.43.0
+

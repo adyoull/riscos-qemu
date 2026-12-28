@@ -1,0 +1,31 @@
+From 30d1dbc0788ebec4ed02da1bfe492b750c7e3caa Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 17:08:22 +0000
+Subject: [PATCH] target/ppc: clear the BATs on a reset
+
+A Power Mac that was restarted stopped with a black screen: OpenBIOS turns
+address translation on without setting the BATs, and Mac OS had left its own
+in them.
+---
+ target/ppc/cpu_init.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/target/ppc/cpu_init.c b/target/ppc/cpu_init.c
+index 6730883..134feaf 100644
+--- a/target/ppc/cpu_init.c
++++ b/target/ppc/cpu_init.c
+@@ -7288,6 +7288,11 @@ static void ppc_cpu_reset_hold(Object *obj, ResetType type)
+ #if !defined(CONFIG_USER_ONLY)
+     env->nip = env->hreset_vector | env->excp_prefix;
+ 
++    /* OpenBIOS turns address translation on without setting these, and what
++       the last system left in them would send it somewhere else */
++    memset(env->IBAT, 0, sizeof(env->IBAT));
++    memset(env->DBAT, 0, sizeof(env->DBAT));
++
+     if (tcg_enabled()) {
+         cpu_breakpoint_remove_all(cs, BP_CPU);
+         cpu_watchpoint_remove_all(cs, BP_CPU);
+-- 
+2.43.0
+

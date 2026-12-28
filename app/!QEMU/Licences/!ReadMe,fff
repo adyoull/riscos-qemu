@@ -34,6 +34,8 @@ qemu_vga.ndrv         QemuMacDrivers, as it comes with QEMU
 Drivers.RISC3DGFX is a floppy disc with the RISC3D GFX card's driver for
 Windows 95 and 98: MIT, (C) 2026 Andrew Youll, with VMDISP9x in it (also MIT;
 Jaroslav Hensl, Michal Necasek and others). The licence is on the disc.
+Drivers.RISC3DGFXMac is a disc with its driver for Mac OS 9: MIT, (C) 2026
+Andrew Youll. The licence is in its Read Me.
 
 The source of all this, with the changes made for RISC OS, is given out
 wherever this program is: qemu-src-... beside QEMU-....zip.

@@ -52,10 +52,11 @@ It installs from its own CD: see Chapter 5 of the user guide. Most Windows 95 CD
 
 | | |
 |---|---|
-| `patches/` | the port: 57 patches on QEMU v10.2.0 |
+| `patches/` | the port: 59 patches on QEMU v10.2.0 |
 | `app/!QEMU` | the application, without its two programs and the guide |
 | `docs/guide/` | the user guide; `art/guide.py` makes it |
 | `windows/risc3d-gfx/` | the RISC3D GFX card's Windows driver |
+| `macos/risc3d-gfx/` | the same card's driver for Mac OS 9 |
 | `openbios/` | one addition to OpenBIOS, the Power Mac's firmware: its sound chip |
 | `seabios/` | one correction to SeaBIOS 1.17.0 (the clock was wrong after 21:51), and the configuration |
 | `slirp/`, `glib-patches/` | changes to libslirp 4.7.0, GLib 2.80.0, pixman 0.42.2 and zlib 1.3.1 |
@@ -73,7 +74,7 @@ cd q-v10.2.0
 git am ../riscos-qemu/patches/*.patch
 ```
 
-The RISC3D GFX driver's disc is already in `app/!QEMU/Drivers`; `windows/risc3d-gfx/mk.sh` makes it.
+The RISC3D GFX driver's disc is already in `app/!QEMU/Drivers`; `windows/risc3d-gfx/mk.sh` makes it, and `macos/risc3d-gfx/mk.sh` the one for the Mac.
 
 Then run `build/cfgm.sh`, `ninja qemu-system-i386`, and `build/front.sh` for the Choices window. Strip the program and name it `qemu-i386`, type &E1F.
 

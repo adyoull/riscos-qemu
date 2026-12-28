@@ -1,0 +1,10 @@
+IMPORT I NewPtrClear
+IMPORT I NewPtrSys
+IMPORT I DisposePtr
+IMPORT N RegistryEntryIterateCreate
+IMPORT N RegistryEntryIterateDispose
+IMPORT N RegistryEntryIterate
+IMPORT N RegistryPropertyGet
+IMPORT R QARegisterEngine
+IMPORT I ShieldCursor
+IMPORT I ShowCursor

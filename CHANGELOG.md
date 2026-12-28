@@ -20,8 +20,17 @@ All the changes made to QEMU 10.2.0 and its libraries for RISC OS. The numbers i
 | Graphing Calculator, a lit surface turning, pictures a second | 8.9 | 23.5 |
 | ARM instructions to turn a point through a matrix and divide by its depth (counted, not timed) | 12,900 | 734 |
 
+- **RISC3D GFX for the Mac** (58), our own card and driver. It gives Mac OS 9's 3D programs (those that use QuickDraw 3D RAVE) the computer's GPU: the Mac's processor only copies triangles into memory shared with the card, and two more cores turn them into OpenGL and draw. Choosing the card in Choices puts its driver's disc on the Mac's desktop: drag "RISC3D GFX" to the System Folder. RaveTest, on the same disc, shows and times each kind of drawing. The driver's source is in `macos/risc3d-gfx`, under the MIT licence.
+
+| RaveTest on the PC test build, pictures a second (OpenGL in software there) | Apple's renderer | RISC3D GFX |
+|---|---|---|
+| 1000 textured triangles of 16 pixels | 30-37 | 655 |
+| 5000 of 4 pixels | 24-26 | 434 |
+| 100 of 200 pixels | 6 | 280 |
+
 - The keyboard and pointer work, and the Windows key is Command. It needs patch 53: without that it stopped soon after its desktop appeared.
-- Not done: 3D cards. Not tried yet on RISC OS: the network, a G4, the ARMX6.
+- Restart works on a Mac (59). It stopped with a black screen: what Mac OS had set in the processor's address registers was still there after the reset.
+- Not done: OpenGL and Glide programs on the Mac. RISC3D GFX for the Mac and Restart have only run on the PC test build so far. Not tried yet on RISC OS: the network, a G4, the ARMX6.
 - The G4s from the 7450 on stick at the end of "Starting Up", and the 603e and 604e show nothing, so they aren't offered.
 - For testing: `tests/ppcf` in the patched QEMU puts odd and ordinary numbers through 36 kinds of calculation with it off and on. 180 million on each were the same.
 
