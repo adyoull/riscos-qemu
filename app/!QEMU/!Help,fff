@@ -1,4 +1,4 @@
-QEMU 10.2.0 for RISC OS: beta 2 (26 December 2026)
+QEMU 10.2.0 for RISC OS: beta 3 (28 December 2026)
 ==================================================
 Runs emulated PCs, from a 486 to a Pentium III, in desktop windows. You need
 your own copy of whatever system the PC is to run: none is supplied.
@@ -92,7 +92,8 @@ Known problems
   - 3D games can be slower on the 3dfx card than drawn by the PC's processor.
   - Windows has once stopped at "Please wait while your computer shuts down".
   - On one core (no MWC, or QEMU$MWC 0) sound breaks up.
-  - Direct3D and Glide have only been tried with Populous.
+  - 3D games have hardly been tried beyond Populous.
+  - The ARMX6 has crashed a few times in long 3D games. The machine may be why.
   - 64-bit systems can't run. A 32-bit Linux (Debian 12's installer) starts,
     but takes three minutes.
 

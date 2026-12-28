@@ -32,7 +32,7 @@ ch('What QEMU does',
  box('tech','QEMU is a well-known open-source emulator that runs on most systems. This is version 10.2.0, the last to support 32-bit ARM computers like ours. It translates the PC\'s instructions into ARM ones as it goes and keeps the translations, so a loop is only translated once. A 32-bit machine can\'t run 64-bit systems in QEMU, so those are out.')),
 ch('Installing and starting',
  h('Installing'),
- steps('Unzip <code>QEMU-10.2.0-riscos1-beta2.zip</code> with SparkFS or another program that keeps RISC OS file types.','Drag <b>!QEMU</b> to wherever you keep your applications.','Install !SharedLibs and !MesaLibs with PackMan, if you haven\'t got them. Install !RISC3D and MWC too if you can: each has its own instructions.'),
+ steps('Unzip <code>QEMU-10.2.0-riscos1-beta3.zip</code> with SparkFS or another program that keeps RISC OS file types.','Drag <b>!QEMU</b> to wherever you keep your applications.','Install !SharedLibs and !MesaLibs with PackMan, if you haven\'t got them. Install !RISC3D and MWC too if you can: each has its own instructions.'),
  h('Starting'),
  p('Double-click <b>!QEMU</b>. Its icon goes on the icon bar and the <b>Choices</b> window opens. That\'s where you set up and start your computers.'),
  fig('choices','The Choices window','The Choices window, with a computer called AgeOfEmpires.'),
@@ -119,7 +119,7 @@ ch('Installing a system',
  p('Restart once more. For the internet, add TCP/IP as in %s.'%C(10)),
  fig('install-online','Internet Explorer showing a web page','The new computer on the internet.'),
  box('tip','When it all works, shut Windows down and copy the hard disc image. If anything goes wrong later, you won\'t have to do this again.'),
- box('warn','Windows 95 has been installed this way once, with OSR 2.5 and FreeDOS. Other versions of Windows 95, and Windows 98, haven\'t been tried. If you try, please say how it went.'),
+ box('warn','Windows 95 has been installed this way once, with OSR 2.5 and FreeDOS. Other versions of Windows 95, and Windows 98, haven\'t been tried by us. If you try, please say how it went.'),
  h('Other systems'),
  p('Set <b>Start from</b> to CD if the CD can start a PC, or Floppy if it needs a floppy. When it has finished, set it back to Hard disc.'),
  h('Already have a disc image?'),
@@ -220,7 +220,7 @@ ch('Keeping your discs safe',
 ch('The clock',
  p('The computer\'s clock is set from yours when it starts. It keeps time by itself after that, but stops while the computer is paused.')),
 ch('How fast is it?',
- p('These were measured with beta 2 and Windows 95, with MWC 1.24 and RISC3D.'),
+ p('These were measured with Windows 95, MWC 1.24 and RISC3D.'),
  table(['','Raspberry Pi 4','ARMX6'],[
   ['Windows 95 ready to use','about 26 seconds','about a minute'],
   ['Age of Empires, battle, 800x600','48-65 frames a second','5-9'],
@@ -263,7 +263,7 @@ ch('Ten things for experienced users',
 appendix='''<h2 class="part" id="appA">Appendix: keys, mouse and menus</h2>
 
 '''+h('In a computer\'s window')+table(['Do this','And'],[['Select','Gives the computer the pointer'],['Menu','Takes the pointer back and opens the menu'],['<kbd>Shift</kbd>+<kbd>F11</kbd>','Full screen and back'],['Drop an ISO or floppy image on it','Puts it in the drive'],['Close','Hides the window; the computer keeps running']])+h('On the icon bar')+table(['Do this','And'],[['Select on the plain QEMU icon','Opens Choices'],['Select on a computer\'s icon','Shows its window'],['Menu on either','Opens its menu']])+h('Menus')+table(['Menu','Items'],[['QEMU\'s icon','Info, Help..., User guide, Start, Choices..., Quit'],['A computer\'s icon','Info, Help..., User guide, Choices..., Quit'],['A computer\'s window','Full screen, Size, Eject, Send Ctrl-Alt-Delete, Pause, Press power button, Reset..., Switch off...']])+h('In Choices')+table(['Key','Does'],[['<kbd>Return</kbd>','Start'],['<kbd>Escape</kbd>','Cancel']])+'''
-<p class="small">QEMU is by Fabrice Bellard and the QEMU team. The RISC OS port, the Choices window the RISC3D GFX card and the 3dfx card\'s OpenGL drawing are &copy; 2026 Andrew Youll; written with Claude as a coding assistant. Windows, Internet Explorer and Age of Empires are Microsoft\'s, Populous is Electronic Arts\', and 3dfx and Voodoo were 3dfx Interactive\'s. They\'re shown here running on QEMU, and none is supplied with it.</p>'''
+<p class="small">QEMU is by Fabrice Bellard and the QEMU team. The RISC OS port, the Choices window, the RISC3D GFX card and the 3dfx card\'s OpenGL drawing are &copy; 2026 Andrew Youll; written with Claude as a coding assistant. Windows, Internet Explorer and Age of Empires are Microsoft\'s, Populous is Electronic Arts\', and 3dfx and Voodoo were 3dfx Interactive\'s. They\'re shown here running on QEMU, and none is supplied with it.</p>'''
 
 intro=p('QEMU lets your RISC OS computer be a PC as well. Windows 95 and the games and programs of its time run in a window on your desktop, beside everything else.','You don\'t need to know how PCs work inside. If you can drag a file and follow a set-up program, you can use it.')+h('About this guide')+p('The guide comes with QEMU: choose <b>User guide</b> from the menu on its icon bar icon, and it opens in your web browser. The file is <code>!QEMU.Guide.index/html</code>, if you\'d rather open it yourself.','You don\'t need to read it in order. If you already have a disc image with Windows on it, read %s and then go to %s.'%(C(3),C(5)),'The pictures are of QEMU on a Raspberry Pi 4 and an ARMX6.')+h('This is a beta')+p('This is the second public version, beta 2. It has only been used in earnest with Windows 95, on those two machines. Where something hasn\'t been tried, this guide says so.')+h('What we assume you know')+p('The three mouse buttons (<b>Select</b> on the left, <b>Menu</b> in the middle, <b>Adjust</b> on the right), how to drag files, and that you have your own copy of the system you want to run.')+h('The boxes in this guide')+box('tip','A quicker or easier way to do something.')+box('rem','Worth keeping in mind.')+box('warn','Get this wrong and you could lose work.')+box('tech','How it works underneath. You can skip these.')+box('try','A short exercise to do as you read.')
 
@@ -283,7 +283,7 @@ html='''<!DOCTYPE html>
 <h1>QEMU User Guide</h1>
 <p>A PC in a window on RISC OS</p>
 <p>Start here if you've never used an emulator. If you have, the Technical Stuff boxes and Chapter 17 are for you.</p>
-<span class="badge">QEMU 10.2.0 beta 2</span>
+<span class="badge">QEMU 10.2.0 beta 3</span>
 </div>
 </header>
 <main>

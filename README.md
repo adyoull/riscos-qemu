@@ -4,7 +4,7 @@
 
 ![Windows 95 in a window](docs/guide/images/windows95.png)
 
-**Status: 10.2.0-riscos1 beta 2.** Tried on a Raspberry Pi 4 and an ARMX6, mostly with Windows 95.
+**Status: 10.2.0-riscos1 beta 3.** Tried on a Raspberry Pi 4 and an ARMX6, mostly with Windows 95.
 
 ## What it does
 
@@ -18,16 +18,16 @@ No operating system is supplied: you need your own.
 
 ## Speed
 
-Beta 2 with Windows 95, MWC 1.24 and RISC3D. Games are in frames a second, with beta 1's figure in brackets where it has changed.
+Windows 95, with MWC 1.24 and RISC3D. Games are in frames a second. The figures are beta 2's, but for the 3dfx card and RISC3D GFX; beta 3 is the same or a little faster.
 
 | | Raspberry Pi 4 | ARMX6 |
 |---|---|---|
 | Windows 95 ready to use | 26 seconds | about a minute |
-| Age of Empires, battle, 800x600 | 48-65 (50-54) | 5-9 |
-| Age of Empires II, town, 1024x768 | 39-47 (35-39) | 5 |
-| Populous: The Beginning, 640x480 | 27 (20) | 4-5 (3) |
-| Populous, Direct3D on RISC3D GFX (since beta 2) | 27-28 | 4 |
-| Populous, Direct3D on the 3dfx card | 19 (15) | 3 (2) |
+| Age of Empires, battle, 800x600 | 48-65 | 5-9 |
+| Age of Empires II, town, 1024x768 | 39-47 | 5 |
+| Populous: The Beginning, 640x480 | 27 | 4-5 |
+| Populous, Direct3D on RISC3D GFX, new in beta 3 | 27-28 | 4 |
+| Populous, Direct3D on the 3dfx card | 20 | 3 |
 
 ## Requirements
 
@@ -52,7 +52,7 @@ It installs from its own CD: see Chapter 5 of the user guide. Most Windows 95 CD
 
 | | |
 |---|---|
-| `patches/` | the port: 51 patches on QEMU v10.2.0 |
+| `patches/` | the port: 52 patches on QEMU v10.2.0 |
 | `app/!QEMU` | the application, without its two programs and the guide |
 | `docs/guide/` | the user guide; `art/guide.py` makes it |
 | `windows/risc3d-gfx/` | the RISC3D GFX card's Windows driver |

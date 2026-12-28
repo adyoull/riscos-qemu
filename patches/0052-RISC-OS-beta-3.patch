@@ -1,0 +1,25 @@
+From 6814d4f612a8fd43a56b856b5fa530070d866c74 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 10:24:07 +0000
+Subject: [PATCH] RISC OS: beta 3
+
+---
+ ui/riscos-front/about.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/ui/riscos-front/about.h b/ui/riscos-front/about.h
+index 275278a..7a7bca3 100644
+--- a/ui/riscos-front/about.h
++++ b/ui/riscos-front/about.h
+@@ -14,7 +14,7 @@
+ #include <swis.h>
+ 
+ #ifndef RISCOS_VERSION
+-#define RISCOS_VERSION "10.2.0 beta 2 (26-Dec-2026)"
++#define RISCOS_VERSION "10.2.0 beta 3 (28-Dec-2026)"
+ #endif
+ 
+ #define MENU_TICK   0x1
+-- 
+2.43.0
+
