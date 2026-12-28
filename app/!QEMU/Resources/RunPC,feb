@@ -15,6 +15,7 @@ If "<QEMU$SO2>" = "" Then Error QEMU needs !SharedLibs and !MesaLibs 20.3.5-36 o
 Unset QEMU$SO2
 If "<MesaLibs$Dir>" = "" Then Error QEMU needs !MesaLibs (riscos-mesa 20.3.5-36 or later) in !Boot.Resources
 Set qemu-i386$LD$Env "LD_LIBRARY_PATH=/MesaLibs:"
+Set qemu-ppc$LD$Env "LD_LIBRARY_PATH=/MesaLibs:"
 RMEnsure VideoOverlay 0.00 IfThere System:Modules.VideoOverlay Then RMLoad System:Modules.VideoOverlay
 
 | --- Sound (optional) -------------------------------------------------
@@ -28,10 +29,16 @@ Set QEMU$Args %*0
 
 | --- Memory -----------------------------------------------------------
 | The program is in the WimpSlot; the emulated computer's memory goes in a
-| dynamic area, "QEMU Heap".
+| dynamic area, "QEMU Heap". qemu-ppc is the Power Macs' program.
+Unset QEMU$Program
+WimpSlot -min 1024K -max 1024K
+Do Run <QEMU$Dir>.Front --program <QEMU$Args>
+| (Front says which program the options are for.)
+If "<QEMU$Program>" = "" Then Set QEMU$Program qemu-i386
 WimpSlot -min 22300K -max 22300K
+If "<QEMU$Program>" = "qemu-ppc" Then WimpSlot -min 15000K -max 15000K
 
 | A log in <Wimp$ScrapDir>.qemulog; "off" for none.
 Set QEMU$Log /|<Wimp$ScrapDir>/qemulog
 
-Do Run <QEMU$Dir>.qemu-i386 -display riscos <QEMU$Args>
+Do Run <QEMU$Dir>.<QEMU$Program> -display riscos <QEMU$Args>

@@ -2,6 +2,12 @@
 
 All the changes made to QEMU 10.2.0 and its libraries for RISC OS. The numbers in brackets are the files in `patches/`: (21) is `0021-...patch`.
 
+## Not released yet: Power Macs
+
+- **A PowerPC processor makes the computer a Power Mac** (54). Choices offers the PowerPC 750 and 750CX (G3) and the 7400 (G4) in the same menu as the PC's. The cards, discs and network card offered follow the processor, and `!QEMU` starts `qemu-ppc`, not `qemu-i386`.
+- Mac OS 9.2.1 reached its desktop on a Raspberry Pi 4 in 2 minutes 20 seconds, with a G3 and 256 MB. That run then stopped, with the fault patch 53 puts right.
+- Not done: sound. Not tried yet: the network, a G4, the ARMX6.
+
 ## 10.2.0-riscos1-beta3 (28 December 2026)
 
 A graphics card of our own for Direct3D games, and two faults put right on RISC OS on Linux. Your PCs, their settings and their discs carry on as they are: replace `!QEMU` with the new one.
