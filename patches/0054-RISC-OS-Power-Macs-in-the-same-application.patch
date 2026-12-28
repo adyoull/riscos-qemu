@@ -1,4 +1,4 @@
-From 7df1999fa94b10a446ffabc46e2061ba4b997862 Mon Sep 17 00:00:00 2001
+From 2651eccd84795f5015fe6b591ac5d93e7adadd27 Mon Sep 17 00:00:00 2001
 From: Andrew Youll <adyoull@users.noreply.github.com>
 Date: Mon, 28 Dec 2026 12:00:21 +0000
 Subject: [PATCH] RISC OS: Power Macs, in the same application
@@ -8,12 +8,12 @@ cards, discs and network card offered follow it, and Resources.RunPC asks
 Front which program its options are for, qemu-i386 or qemu-ppc.
 ---
  configs/devices/ppc-softmmu/riscos.mak | 11 ++++
- ui/riscos-front/front.c                | 71 ++++++++++++++++++++----
- ui/riscos-front/machine.c              | 77 ++++++++++++++++++++++----
+ ui/riscos-front/front.c                | 71 +++++++++++++++++++----
+ ui/riscos-front/machine.c              | 78 ++++++++++++++++++++++----
  ui/riscos-front/machine.h              | 10 ++++
  ui/riscos-front/test-machine.c         |  3 +
  ui/riscos.c                            |  4 +-
- 6 files changed, 153 insertions(+), 23 deletions(-)
+ 6 files changed, 154 insertions(+), 23 deletions(-)
  create mode 100644 configs/devices/ppc-softmmu/riscos.mak
 
 diff --git a/configs/devices/ppc-softmmu/riscos.mak b/configs/devices/ppc-softmmu/riscos.mak
@@ -179,10 +179,10 @@ index 8d26fff..69524b2 100644
                messages, &task);
      if (e) {
 diff --git a/ui/riscos-front/machine.c b/ui/riscos-front/machine.c
-index bdef230..d3a1a0a 100644
+index bdef230..c67c8dd 100644
 --- a/ui/riscos-front/machine.c
 +++ b/ui/riscos-front/machine.c
-@@ -11,21 +11,28 @@
+@@ -11,21 +11,29 @@
  #include "machine.h"
  
  #define MACH_RISC3D "risc3d-gfx"        /* a VGA, and our Direct3D for it */
@@ -199,7 +199,8 @@ index bdef230..d3a1a0a 100644
 +    { "Pentium III", "pentium3", KIND_PC },
 +    { "PowerPC 750 (G3)", "750", KIND_MAC },
 +    { "PowerPC 750CX (G3)", "750cx", KIND_MAC },
-+    { "PowerPC 7400 (G4)", "7400", KIND_MAC }, { NULL, NULL, 0 }
++    { "PowerPC 7400 (G4)", "7400", KIND_MAC },
++    { "PowerPC 7410 (G4)", "7410", KIND_MAC }, { NULL, NULL, 0 }
  };
  const MachChoice mach_displays[] = {
 -    { "Cirrus Logic 5446", "cirrus" }, { "Standard VGA", "std" },
@@ -217,7 +218,7 @@ index bdef230..d3a1a0a 100644
  };
  const int mach_scales[] = { 0, 100, 150, 200, -1 };
  
-@@ -64,6 +71,48 @@ void mach_defaults(Machine *m)
+@@ -64,6 +72,48 @@ void mach_defaults(Machine *m)
      m->mwc = m->x87 = 1;
  }
  
@@ -266,7 +267,7 @@ index bdef230..d3a1a0a 100644
  /* ---- the file ---- */
  
  static const struct {
-@@ -134,6 +183,7 @@ int mach_read(Machine *m, FILE *f)
+@@ -134,6 +184,7 @@ int mach_read(Machine *m, FILE *f)
              }
          }
      }
@@ -274,7 +275,7 @@ index bdef230..d3a1a0a 100644
      return known;
  }
  
-@@ -298,12 +348,13 @@ int mach_args(const Machine *m, char **argv, int max, char *buf, size_t size,
+@@ -298,12 +349,13 @@ int mach_args(const Machine *m, char **argv, int max, char *buf, size_t size,
      char u[MACH_PATH + 2], c[2 * MACH_PATH + 4], w[MACH_EXTRA];
      const char *s = m->extra;
      int risc3d = !strcmp(mach_displays[m->display].opt, MACH_RISC3D);
@@ -289,7 +290,7 @@ index bdef230..d3a1a0a 100644
      add(&a, "-cpu");
      add(&a, "%s", mach_cpus[m->cpu].opt);
      add(&a, "-m");
-@@ -321,7 +372,7 @@ int mach_args(const Machine *m, char **argv, int max, char *buf, size_t size,
+@@ -321,7 +373,7 @@ int mach_args(const Machine *m, char **argv, int max, char *buf, size_t size,
      add(&a, "-accel");
      add(&a, "tcg,tb-size=64");
      for (int i = 0; i < DISCS; i++) {
@@ -298,7 +299,7 @@ index bdef230..d3a1a0a 100644
              mach_to_unix(u, sizeof(u), m->disc[i]);
              commas(c, sizeof(c), u);
              add(&a, "-drive");
-@@ -339,18 +390,18 @@ int mach_args(const Machine *m, char **argv, int max, char *buf, size_t size,
+@@ -339,18 +391,18 @@ int mach_args(const Machine *m, char **argv, int max, char *buf, size_t size,
          add(&a, "-netdev");
          add(&a, "user,id=net");
          add(&a, "-device");
@@ -320,7 +321,7 @@ index bdef230..d3a1a0a 100644
          add(&a, "-device");
          add(&a, m->voodoo_gpu ? "voodoo" : "voodoo,gl=off");
      }
-@@ -504,6 +555,9 @@ int mach_import(Machine *m, const char *text)
+@@ -504,6 +556,9 @@ int mach_import(Machine *m, const char *text)
              m->voodoo = 1;
              m->voodoo_gpu = 0;
          } else if ((!strcmp(o, "-M") && !strcmp(v, "pc")) ||
@@ -330,7 +331,7 @@ index bdef230..d3a1a0a 100644
                     (!strcmp(o, "-accel") && !strcmp(v, "tcg,tb-size=64")) ||
                     (!strcmp(o, "-rtc") && !strcmp(v, "base=localtime")) ||
                     (!strcmp(o, "-nic") && !strcmp(v, "none")) ||
-@@ -517,6 +571,7 @@ int mach_import(Machine *m, const char *text)
+@@ -517,6 +572,7 @@ int mach_import(Machine *m, const char *text)
              keep(m, v);
          }
      }
