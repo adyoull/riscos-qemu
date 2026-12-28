@@ -1,0 +1,2151 @@
+From dc7a06717fa98943871d66525b254d88de919c37 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 15:16:19 +0000
+Subject: [PATCH] target/ppc, tcg/arm: floating point in the host's doubles
+
+While the guest rounds to nearest with no traps and FPSCR[XX] is set
+already, its arithmetic is done in VFP registers. A result that isn't an
+ordinary number, or that VFP may have rounded twice, is worked out by the
+exact code instead (tcg/tcg-fpr.h). FPRF is worked out when it's read.
+FI and FR stay as the exact code last left them. A Cortex-A9 has no fused
+multiply and add: there singles take two steps, and doubles the exact code.
+
+A point through a matrix with 1 / z takes 734 ARM instructions, not 12900.
+
+tests/ppcf compares every instruction with it off and on: 180 million on
+each kind of number, all the same. QEMU$PPCFloat 0 turns it off, and
+QEMU$FloatCheck 1 checks each result as it goes.
+---
+ include/tcg/tcg-fpr.h              |  62 +++++
+ include/tcg/tcg.h                  |   1 +
+ target/ppc/cpu.c                   |   1 +
+ target/ppc/cpu.h                   |  55 ++++-
+ target/ppc/cpu_init.c              |   4 +
+ target/ppc/excp_helper.c           |   5 +
+ target/ppc/fpu_helper.c            | 212 +++++++++++++++++
+ target/ppc/helper.h                |   5 +
+ target/ppc/helper_regs.c           |   4 +
+ target/ppc/machine.c               |   5 +
+ target/ppc/translate.c             |  56 ++++-
+ target/ppc/translate/fp-impl.c.inc | 337 ++++++++++++++++++++++-----
+ tcg/arm/fpr.c.inc                  | 360 +++++++++++++++++++++++++++++
+ tcg/arm/tcg-target-opc.h.inc       |   9 +
+ tcg/arm/tcg-target.c.inc           |  19 ++
+ tcg/tcg-op-vec.c                   |  56 +++++
+ tcg/tcg.c                          |   3 +-
+ tests/ppcf/bench.c                 |  40 ++++
+ tests/ppcf/run.sh                  |  39 ++++
+ tests/ppcf/t.c                     | 157 +++++++++++++
+ tests/ppcf/t.ld                    |   6 +
+ 21 files changed, 1376 insertions(+), 60 deletions(-)
+ create mode 100644 include/tcg/tcg-fpr.h
+ create mode 100644 tcg/arm/fpr.c.inc
+ create mode 100644 tests/ppcf/bench.c
+ create mode 100644 tests/ppcf/run.sh
+ create mode 100644 tests/ppcf/t.c
+ create mode 100644 tests/ppcf/t.ld
+
+diff --git a/include/tcg/tcg-fpr.h b/include/tcg/tcg-fpr.h
+new file mode 100644
+index 0000000..022d51d
+--- /dev/null
++++ b/include/tcg/tcg-fpr.h
+@@ -0,0 +1,62 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * IEEE doubles of the guest in the host's double-precision registers.
++ *
++ * For guests whose floating point registers are doubles in env, while they
++ * round to nearest and take no traps, and once their "inexact" flag is set,
++ * so that there is nothing more to note about most results.
++ *
++ * Every operation looks at what it got. A result that is a normal number, or
++ * a zero that can't be something too small, is right. For anything else it
++ * calls tcg_x87_info.slow(env, insn), INSN being the guest's instruction,
++ * which does it all exactly, status and all, from the registers in env to
++ * the register in env.
++ */
++#ifndef TCG_TCG_FPR_H
++#define TCG_TCG_FPR_H
++
++#include "tcg/tcg.h"
++#include "tcg/tcg-x87.h"
++
++enum {
++    FPR_ADD, FPR_SUB, FPR_MUL, FPR_DIV,
++    FPR_RSP,                            /* a, rounded to a single */
++    FPR_RECIP,                          /* 1 / a */
++    FPR_RSQRT,                          /* 1 / sqrt(a), rounded twice */
++    FPR_MADD, FPR_MSUB,                 /* a * c + b, a * c - b */
++    FPR_NMADD, FPR_NMSUB,               /* the same, sign changed after */
++};
++#define FPR_OP(d)       ((d) & 15)
++#define FPR_SINGLE      16
++
++/* INSN for conversions of what is in res[], leaving the result there. */
++#define FPR_SLOW_LD32   1
++#define FPR_SLOW_ST32   2
++
++typedef struct TCGFprInfo {
++    intptr_t regs;                      /* offset of register 0 in env */
++    int stride;
++    intptr_t res;                       /* offset of uint32_t res[2] */
++} TCGFprInfo;
++
++extern TCGFprInfo tcg_fpr_info;
++
++/* Can the host do a double's multiply and add with one rounding? */
++bool tcg_fpr_fused(void);
++
++/* D is the number of the register that slow() leaves the result in. */
++void tcg_gen_fpr_alu(TCGv_vec r, TCGv_vec a, TCGv_vec b, unsigned op,
++                     int d, uint32_t insn);
++void tcg_gen_fpr_madd(TCGv_vec r, TCGv_vec a, TCGv_vec c, TCGv_vec b,
++                      unsigned op, int d, uint32_t insn);
++/* r = a >= 0 ? c : b; b if A is a NaN */
++void tcg_gen_fpr_sel(TCGv_vec r, TCGv_vec a, TCGv_vec c, TCGv_vec b);
++/* To a 32-bit integer; slow() leaves it in res[0]. */
++void tcg_gen_fpr_toi(TCGv_i32 r, TCGv_vec a, bool chop, uint32_t insn);
++/* 8 less, 4 greater, 2 equal, 1 unordered; slow() leaves it in res[0]. */
++void tcg_gen_fpr_cmp(TCGv_i32 r, TCGv_vec a, TCGv_vec b, uint32_t insn);
++/* Loads and stores of singles, which don't count as arithmetic. */
++void tcg_gen_fpr_ld32(TCGv_vec r, TCGv_i32 a);
++void tcg_gen_fpr_st32(TCGv_i32 r, TCGv_vec a);
++
++#endif
+diff --git a/include/tcg/tcg.h b/include/tcg/tcg.h
+index e6c4e80..ab03afc 100644
+--- a/include/tcg/tcg.h
++++ b/include/tcg/tcg.h
+@@ -408,6 +408,7 @@ struct TCGContext {
+     /* These structures are private to tcg-target.c.inc.  */
+     QSIMPLEQ_HEAD(, TCGLabelQemuLdst) ldst_labels;
+     struct TCGLabelX87 *x87_labels;
++    struct TCGLabelFpr *fpr_labels;
+     struct TCGLabelPoolData *pool_labels;
+ 
+     TCGLabel *exitreq_label;
+diff --git a/target/ppc/cpu.c b/target/ppc/cpu.c
+index 4d8faad..5c3b3fa 100644
+--- a/target/ppc/cpu.c
++++ b/target/ppc/cpu.c
+@@ -252,5 +252,6 @@ void ppc_store_fpscr(CPUPPCState *env, target_ulong val)
+     env->fp_status.rebias_underflow = (FP_UE & env->fpscr) ? true : false;
+     if (tcg_enabled()) {
+         fpscr_set_rounding_mode(env);
++        ppc_fp_fast_update(env);
+     }
+ }
+diff --git a/target/ppc/cpu.h b/target/ppc/cpu.h
+index 787020f..347ccff 100644
+--- a/target/ppc/cpu.h
++++ b/target/ppc/cpu.h
+@@ -333,6 +333,14 @@ struct ppc_spr_t {
+ };
+ 
+ /* VSX/Altivec registers (128 bits) */
++/*
++ * Where FPRs can be worked on in the host's doubles (tcg/tcg-fpr.h).
++ */
++#if defined(CONFIG_TCG) && defined(__arm__) && !defined(TARGET_PPC64) && \
++    !defined(CONFIG_USER_ONLY)
++#define PPC_FP_FAST 1
++#endif
++
+ typedef union _ppc_vsr_t {
+     uint8_t u8[16];
+     uint16_t u16[8];
+@@ -872,6 +880,7 @@ enum {
+     HFLAGS_PMC_OTHER = 18, /* PMC other than PMC5-6 is enabled */
+     HFLAGS_INSN_CNT = 19, /* PMU instruction count enabled */
+     HFLAGS_BHRB_ENABLE = 20, /* Summary flag for enabling BHRB */
++    HFLAGS_FPFAST = 22, /* see ppc_fp_fast() */
+     HFLAGS_VSX = 23, /* MSR_VSX if cpu has VSX */
+     HFLAGS_VR = 25,  /* MSR_VR if cpu has VRE */
+ 
+@@ -1284,6 +1293,15 @@ struct CPUArchState {
+     target_ulong lr;
+     target_ulong ctr;
+     uint32_t crf[8];       /* condition register */
++#ifdef PPC_FP_FAST
++    uint64_t fp_last;       /* see ppc_fprf_sync() */
++    uint32_t fp_res[2];     /* TCGFprInfo's res[] */
++#endif
++    /*
++     * VSX registers (including FP and AVR). Up here an ARM host can reach
++     * the FP ones with one instruction.
++     */
++    ppc_vsr_t vsr[64] QEMU_ALIGNED(16);
+ #if defined(TARGET_PPC64)
+     target_ulong cfar;
+ #endif
+@@ -1352,8 +1370,6 @@ struct CPUArchState {
+     uint8_t pmc_cyc_cnt;
+     /* Vector status and control register, minus VSCR_SAT */
+     uint32_t vscr;
+-    /* VSX registers (including FP and AVR) */
+-    ppc_vsr_t vsr[64] QEMU_ALIGNED(16);
+     /* Non-zero if and only if VSCR_SAT should be set */
+     ppc_vsr_t vscr_sat QEMU_ALIGNED(16);
+     /* SPE registers */
+@@ -3134,4 +3150,39 @@ static inline int check_attn_none(CPUPPCState *env)
+     static void glue(glue(ppc_, _name), _cpu_family_class_init)
+ 
+ 
++#ifdef PPC_FP_FAST
++/*
++ * FPSCR[FPRF] says what kind of number the last result was, and hardly
++ * anything looks. Until something does, fp_last is that result; or, after a
++ * comparison, FP_LAST_CMP above FPCC; or FP_LAST_NONE when FPRF is right.
++ * (The last two are NaNs, which are never put off.) FI and FR stay as the
++ * exact code last left them.
++ */
++#define FP_LAST_NONE 0xfff8dead00000000ull
++#define FP_LAST_CMP  0xfff90000u
++void ppc_fprf_sync(CPUPPCState *env);
++
++void ppc_fp_slow(void *env, uint32_t insn);     /* TCGX87Info's slow() */
++extern bool ppc_fp_fast_usable;
++
++/*
++ * Results may be left to the host: rounding to nearest, no traps, and FPSCR
++ * already says that something was inexact.
++ */
++static inline bool ppc_fp_fast(CPUPPCState *env)
++{
++    return (env->fpscr & (FP_XX | FP_ENABLES | FP_RN)) == FP_XX
++           && ppc_fp_fast_usable && !(env->insns_flags2 & PPC2_VSX);
++}
++
++static inline void ppc_fp_fast_update(CPUPPCState *env)
++{
++    env->hflags = (env->hflags & ~(1u << HFLAGS_FPFAST))
++                  | (uint32_t)ppc_fp_fast(env) << HFLAGS_FPFAST;
++}
++#else
++static inline void ppc_fprf_sync(CPUPPCState *env) { }
++static inline void ppc_fp_fast_update(CPUPPCState *env) { }
++#endif
++
+ #endif /* PPC_CPU_H */
+diff --git a/target/ppc/cpu_init.c b/target/ppc/cpu_init.c
+index 86ead74..6730883 100644
+--- a/target/ppc/cpu_init.c
++++ b/target/ppc/cpu_init.c
+@@ -7244,6 +7244,9 @@ static void ppc_cpu_reset_hold(Object *obj, ResetType type)
+     if (pcc->parent_phases.hold) {
+         pcc->parent_phases.hold(obj, type);
+     }
++#ifdef PPC_FP_FAST
++    env->fp_last = FP_LAST_NONE;
++#endif
+ 
+     msr = (target_ulong)0;
+     if (!(env->flags & POWERPC_FLAG_PPE42)) {
+@@ -7668,6 +7671,7 @@ void ppc_cpu_dump_state(CPUState *cs, FILE *f, int flags)
+                 qemu_fprintf(f, "\n");
+             }
+         }
++        ppc_fprf_sync(env);
+         qemu_fprintf(f, "FPSCR " TARGET_FMT_lx "\n", env->fpscr);
+     }
+ 
+diff --git a/target/ppc/excp_helper.c b/target/ppc/excp_helper.c
+index 6d05b86..7ff5100 100644
+--- a/target/ppc/excp_helper.c
++++ b/target/ppc/excp_helper.c
+@@ -2674,6 +2674,11 @@ bool ppc_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
+     CPUPPCState *env = cpu_env(cs);
+     int interrupt;
+ 
++    if (interrupt_request & CPU_INTERRUPT_EXITTB) {
++        /* Between blocks, and the last won't be joined to the next. */
++        ppc_fp_fast_update(env);
++    }
++
+     if ((interrupt_request & CPU_INTERRUPT_HARD) == 0) {
+         return false;
+     }
+diff --git a/target/ppc/fpu_helper.c b/target/ppc/fpu_helper.c
+index 850aca6..ee415ee 100644
+--- a/target/ppc/fpu_helper.c
++++ b/target/ppc/fpu_helper.c
+@@ -21,6 +21,11 @@
+ #include "exec/helper-proto.h"
+ #include "internal.h"
+ #include "fpu/softfloat.h"
++#ifdef PPC_FP_FAST
++#include "tcg/tcg-fpr.h"
++#include "hw/core/cpu.h"
++#include "qemu/main-loop.h"
++#endif
+ 
+ static inline float128 float128_snan_to_qnan(float128 x)
+ {
+@@ -140,6 +145,12 @@ static inline int ppc_float64_get_unbiased_exp(float64 f)
+     return ((f >> 52) & 0x7FF) - 1023;
+ }
+ 
++#ifdef PPC_FP_FAST
++#define FPRF_IS_RIGHT(env) ((env)->fp_last = FP_LAST_NONE)
++#else
++#define FPRF_IS_RIGHT(env) ((void)0)
++#endif
++
+ #define COMPUTE_FPRF(tp)                                          \
+ void helper_compute_fprf_##tp(CPUPPCState *env, tp arg)           \
+ {                                                                 \
+@@ -161,6 +172,7 @@ void helper_compute_fprf_##tp(CPUPPCState *env, tp arg)           \
+         }                                                         \
+     }                                                             \
+     env->fpscr = (env->fpscr & ~FP_FPRF) | fprf;                  \
++    FPRF_IS_RIGHT(env);                                           \
+ }
+ 
+ COMPUTE_FPRF(float16)
+@@ -342,6 +354,20 @@ static inline void float_inexact_excp(CPUPPCState *env)
+ {
+     CPUState *cs = env_cpu(env);
+ 
++#ifdef PPC_FP_FAST
++    if (!(env->fpscr & FP_XX)) {
++        env->fpscr |= FP_XX;
++        if (ppc_fp_fast(env)) {
++            /*
++             * Not at once: this block may be about to be joined to the next,
++             * which must have the flags that this one started with. See
++             * ppc_cpu_exec_interrupt().
++             */
++            BQL_LOCK_GUARD();
++            cpu_interrupt(cs, CPU_INTERRUPT_EXITTB);
++        }
++    }
++#endif
+     env->fpscr |= FP_XX;
+     /* Update the floating-point exception summary */
+     env->fpscr |= FP_FX;
+@@ -357,6 +383,7 @@ static inline void float_inexact_excp(CPUPPCState *env)
+ void helper_fpscr_clrbit(CPUPPCState *env, uint32_t bit)
+ {
+     uint32_t mask = 1u << bit;
++    ppc_fprf_sync(env);
+     if (env->fpscr & mask) {
+         ppc_store_fpscr(env, env->fpscr & ~(target_ulong)mask);
+     }
+@@ -365,6 +392,7 @@ void helper_fpscr_clrbit(CPUPPCState *env, uint32_t bit)
+ void helper_fpscr_setbit(CPUPPCState *env, uint32_t bit)
+ {
+     uint32_t mask = 1u << bit;
++    ppc_fprf_sync(env);
+     if (!(env->fpscr & mask)) {
+         ppc_store_fpscr(env, env->fpscr | mask);
+     }
+@@ -375,6 +403,7 @@ void helper_store_fpscr(CPUPPCState *env, uint64_t val, uint32_t nibbles)
+     target_ulong mask = 0;
+     int i;
+ 
++    ppc_fprf_sync(env);
+     /* TODO: push this extension back to translation time */
+     for (i = 0; i < sizeof(target_ulong) * 2; i++) {
+         if (nibbles & (1 << i)) {
+@@ -877,6 +906,8 @@ void helper_FCMPU(CPUPPCState *env, uint64_t arg1, uint64_t arg2,
+     CPU_DoubleU farg1, farg2;
+     uint32_t ret = 0;
+ 
++    ppc_fprf_sync(env);
++
+     farg1.ll = arg1;
+     farg2.ll = arg2;
+ 
+@@ -908,6 +939,8 @@ void helper_FCMPO(CPUPPCState *env, uint64_t arg1, uint64_t arg2,
+     CPU_DoubleU farg1, farg2;
+     uint32_t ret = 0;
+ 
++    ppc_fprf_sync(env);
++
+     farg1.ll = arg1;
+     farg2.ll = arg2;
+ 
+@@ -3657,3 +3690,182 @@ void helper_XVF64GERNN(CPUPPCState *env, ppc_vsr_t *a, ppc_vsr_t *b,
+     vsxger(env, a, b, at, mask, true, true, true, vsxger_mul64,
+            vsxger_muladd64, vsxger_zero64);
+ }
++
++#ifdef PPC_FP_FAST
++void ppc_fprf_sync(CPUPPCState *env)
++{
++    uint64_t v = env->fp_last;
++
++    if (v == FP_LAST_NONE) {
++        return;
++    }
++    if (v >> 32 == FP_LAST_CMP) {
++        env->fpscr = (env->fpscr & ~FP_FPCC) | (v & 15) << FPSCR_FPCC;
++        env->fp_last = FP_LAST_NONE;
++    } else {
++        helper_compute_fprf_float64(env, v);
++    }
++}
++
++void helper_fprf_sync(CPUPPCState *env)
++{
++    ppc_fprf_sync(env);
++}
++
++/*
++ * What instruction INSN does to a register and to FPSCR, exactly. For a
++ * comparison and for conversions to integers the result is in fp_res[0] too.
++ */
++static void ppc_fp_exact(CPUPPCState *env, uint32_t insn)
++{
++    uint64_t a = *cpu_fpr_ptr(env, (insn >> 16) & 31);
++    uint64_t b = *cpu_fpr_ptr(env, (insn >> 11) & 31);
++    uint64_t c = *cpu_fpr_ptr(env, (insn >> 6) & 31), r;
++    bool single = insn >> 26 == 59;
++
++    helper_reset_fpstatus(env);
++    if (!(insn & 0x20)) {
++        switch ((insn >> 1) & 0x3ff) {
++        case 0:
++        case 32:
++            /* not through CRF, which may be in a host register */
++            {
++                uint32_t crf = env->crf[0];
++
++                if (insn & 0x40) {
++                    helper_FCMPO(env, a, b, 0);
++                } else {
++                    helper_FCMPU(env, a, b, 0);
++                }
++                env->fp_res[0] = env->crf[0];
++                env->crf[0] = crf;
++            }
++            helper_float_check_status(env);
++            return;
++        case 12:
++            r = helper_FRSP(env, b);
++            helper_compute_fprf_float64(env, r);
++            break;
++        case 14:
++            r = helper_FCTIW(env, b);
++            break;
++        case 15:
++            r = helper_FCTIWZ(env, b);
++            break;
++        default:
++            g_assert_not_reached();
++        }
++        env->fp_res[0] = r;
++    } else {
++        switch ((insn >> 1) & 31) {
++        case 18:
++            r = single ? helper_FDIVS(env, a, b) : helper_FDIV(env, a, b);
++            break;
++        case 20:
++            r = single ? helper_FSUBS(env, a, b) : helper_FSUB(env, a, b);
++            break;
++        case 21:
++            r = single ? helper_FADDS(env, a, b) : helper_FADD(env, a, b);
++            break;
++        case 24:
++            r = helper_FRES(env, b);
++            break;
++        case 25:
++            r = single ? helper_FMULS(env, a, c) : helper_FMUL(env, a, c);
++            break;
++        case 26:
++            r = helper_FRSQRTE(env, b);
++            break;
++        case 28:
++            r = single ? helper_FMSUBS(env, a, c, b)
++                       : helper_FMSUB(env, a, c, b);
++            break;
++        case 29:
++            r = single ? helper_FMADDS(env, a, c, b)
++                       : helper_FMADD(env, a, c, b);
++            break;
++        case 30:
++            r = single ? helper_FNMSUBS(env, a, c, b)
++                       : helper_FNMSUB(env, a, c, b);
++            break;
++        case 31:
++            r = single ? helper_FNMADDS(env, a, c, b)
++                       : helper_FNMADD(env, a, c, b);
++            break;
++        default:
++            g_assert_not_reached();
++        }
++        helper_compute_fprf_float64(env, r);
++    }
++    helper_float_check_status(env);
++    *cpu_fpr_ptr(env, (insn >> 21) & 31) = r;
++}
++
++/* TCGX87Info's slow() */
++void ppc_fp_slow(void *opaque, uint32_t insn)
++{
++    CPUPPCState *env = opaque;
++
++    if (insn == FPR_SLOW_LD32) {
++        uint64_t v = helper_todouble(env->fp_res[0]);
++
++        env->fp_res[0] = v;
++        env->fp_res[1] = v >> 32;
++    } else if (insn == FPR_SLOW_ST32) {
++        env->fp_res[0] = helper_tosingle((uint64_t)env->fp_res[1] << 32
++                                         | env->fp_res[0]);
++    } else {
++        ppc_fp_exact(env, insn);
++    }
++}
++
++/*
++ * QEMU$FloatCheck: each instruction done the exact way first (fp_note), then
++ * what the host made of it against that (fp_check).
++ */
++static uint64_t fp_want;
++static uint32_t fp_want_fprf;
++
++static uint64_t fp_got(CPUPPCState *env, uint32_t insn)
++{
++    if (insn >> 26 == 63 && !((insn >> 1) & 0x3df)) {
++        return env->fp_last >> 32 == FP_LAST_CMP ? env->fp_last & 15
++               : (env->fpscr & FP_FPCC) >> FPSCR_FPCC;
++    }
++    return *cpu_fpr_ptr(env, (insn >> 21) & 31);
++}
++
++void helper_fp_note(CPUPPCState *env, uint32_t insn)
++{
++    int d = (insn >> 21) & 31;
++    uint64_t was = *cpu_fpr_ptr(env, d), last = env->fp_last;
++    target_ulong fpscr = env->fpscr;
++
++    ppc_fp_exact(env, insn);
++    fp_want = fp_got(env, insn);
++    fp_want_fprf = env->fpscr & FP_FPRF;
++    env->fpscr = fpscr;
++    env->fp_last = last;
++    if (insn >> 26 != 63 || ((insn >> 1) & 0x3df)) {
++        *cpu_fpr_ptr(env, d) = was;
++    }
++}
++
++void helper_fp_check(CPUPPCState *env, uint32_t insn)
++{
++    static unsigned n, bad;
++    uint64_t got = fp_got(env, insn);
++
++    n++;
++    if (got != fp_want && bad++ < 40) {
++        fprintf(stderr, "fast float %u wrong: %08x want %016llx got %016llx"
++                " (nip about %08x fpscr %08x rounding %d hflags %08x)\n",
++                n, insn, (long long)fp_want, (long long)got,
++                (unsigned)env->nip, (unsigned)env->fpscr,
++                get_float_rounding_mode(&env->fp_status), env->hflags);
++    }
++    if (!(n & 0xfffff)) {
++        fprintf(stderr, "fast floats: %u checked, %u wrong\n", n, bad);
++    }
++}
++#endif
+diff --git a/target/ppc/helper.h b/target/ppc/helper.h
+index 6d2eb5b..4820133 100644
+--- a/target/ppc/helper.h
++++ b/target/ppc/helper.h
+@@ -88,6 +88,11 @@ DEF_HELPER_FLAGS_2(brinc, TCG_CALL_NO_RWG_SE, tl, tl, tl)
+ 
+ DEF_HELPER_1(float_check_status, void, env)
+ DEF_HELPER_1(fpscr_check_status, void, env)
++#if defined(__arm__) && !defined(TARGET_PPC64) && !defined(CONFIG_USER_ONLY)
++DEF_HELPER_1(fprf_sync, void, env)
++DEF_HELPER_2(fp_check, void, env, i32)
++DEF_HELPER_2(fp_note, void, env, i32)
++#endif
+ DEF_HELPER_1(reset_fpstatus, void, env)
+ DEF_HELPER_2(compute_fprf_float64, void, env, i64)
+ DEF_HELPER_3(store_fpscr, void, env, i64, i32)
+diff --git a/target/ppc/helper_regs.c b/target/ppc/helper_regs.c
+index a07e6a7..ca79309 100644
+--- a/target/ppc/helper_regs.c
++++ b/target/ppc/helper_regs.c
+@@ -242,6 +242,10 @@ static uint32_t hreg_compute_hflags_value(CPUPPCState *env)
+ 
+     hflags |= hreg_compute_pmu_hflags_value(env);
+ 
++#ifdef PPC_FP_FAST
++    hflags |= (uint32_t)ppc_fp_fast(env) << HFLAGS_FPFAST;
++#endif
++
+     return hflags | (msr & msr_mask);
+ }
+ 
+diff --git a/target/ppc/machine.c b/target/ppc/machine.c
+index d72e5ec..55ac348 100644
+--- a/target/ppc/machine.c
++++ b/target/ppc/machine.c
+@@ -123,6 +123,7 @@ static int cpu_pre_save(void *opaque)
+     CPUPPCState *env = &cpu->env;
+     int i;
+ 
++    ppc_fprf_sync(env);
+     env->spr[SPR_LR] = env->lr;
+     env->spr[SPR_CTR] = env->ctr;
+     env->spr[SPR_XER] = cpu_read_xer(env);
+@@ -185,6 +186,10 @@ static int cpu_post_load(void *opaque, int version_id)
+     CPUPPCState *env = &cpu->env;
+     int i;
+ 
++#ifdef PPC_FP_FAST
++    env->fp_last = FP_LAST_NONE;
++#endif
++
+     /*
+      * If we're operating in compat mode, we should be ok as long as
+      * the destination supports the same compatibility mode.
+diff --git a/target/ppc/translate.c b/target/ppc/translate.c
+index f0206ae..5079235 100644
+--- a/target/ppc/translate.c
++++ b/target/ppc/translate.c
+@@ -34,6 +34,7 @@
+ #include "exec/translation-block.h"
+ #include "exec/log.h"
+ #include "exec/fast-jump.h"
++#include "tcg/tcg-fpr.h"
+ #include "../../accel/tcg/tb-hash.h"
+ #include "qemu/atomic128.h"
+ #include "spr_common.h"
+@@ -81,10 +82,25 @@ static TCGv cpu_reserve_val;
+ #if defined(TARGET_PPC64)
+ static TCGv cpu_reserve_val2;
+ #endif
+-static TCGv cpu_fpscr;
++
++/*
++ * FPSCR isn't a TCG global: the exact code behind the host's floating point
++ * (ppc_fp_slow) changes it without TCG's knowledge.
++ */
++static TCGv gen_get_fpscr(void)
++{
++    TCGv t = tcg_temp_new();
++
++    tcg_gen_ld_tl(t, tcg_env, offsetof(CPUPPCState, fpscr));
++    return t;
++}
+ static TCGv_i32 cpu_access_type;
+ 
+ static bool fast_jump_on = true, fast_jump_check;
++#ifdef PPC_FP_FAST
++bool ppc_fp_fast_usable;
++static bool fp_check;
++#endif
+ 
+ static void ppc_translate_regs(void)
+ {
+@@ -162,8 +178,6 @@ static void ppc_translate_regs(void)
+                                           "reserve_val2");
+ #endif
+ 
+-    cpu_fpscr = tcg_global_mem_new(tcg_env,
+-                                   offsetof(CPUPPCState, fpscr), "fpscr");
+ 
+     cpu_access_type = tcg_global_mem_new_i32(tcg_env,
+                                              offsetof(CPUPPCState, access_type),
+@@ -180,6 +194,16 @@ void ppc_translate_init(void)
+     e = qemu_setting("JumpCheck");
+     fast_jump_check = e && atoi(e);
+     ppc_translate_regs();
++#ifdef PPC_FP_FAST
++    e = qemu_setting("PPCFloat");
++    ppc_fp_fast_usable = tcg_x87_usable() && !(e && !atoi(e));
++    e = qemu_setting("FloatCheck");
++    fp_check = e && atoi(e);
++    tcg_x87_info.slow = ppc_fp_slow;
++    tcg_fpr_info.regs = fpr_offset(0);
++    tcg_fpr_info.stride = fpr_offset(1) - fpr_offset(0);
++    tcg_fpr_info.res = offsetof(CPUPPCState, fp_res);
++#endif
+ }
+ 
+ /* internal defines */
+@@ -191,6 +215,10 @@ struct DisasContext {
+     bool pr, hv, dr, le_mode;
+     bool lazy_tlb_flush;
+     bool fast_jump;                     /* see gen_fast_jump */
++#ifdef PPC_FP_FAST
++    bool fp_fast;                       /* see ppc_fp_fast() */
++    TCGv_vec fp_due;                    /* for fp_last, not stored yet */
++#endif
+     bool need_access_type;
+     int mem_idx;
+     int access_type;
+@@ -5667,7 +5695,9 @@ static inline void set_fpr(int regno, TCGv_i64 src)
+      * Starting at ISA v3.1, the result for doubleword 1 is now defined
+      * to be 0.
+      */
++#ifdef TARGET_PPC64
+     tcg_gen_st_i64(tcg_constant_i64(0), tcg_env, vsr64_offset(regno, false));
++#endif
+ }
+ 
+ /*
+@@ -6595,6 +6625,10 @@ static void ppc_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
+     CPUPPCState *env = cpu_env(cs);
+     uint32_t hflags = ctx->base.tb->flags;
+ 
++#ifdef PPC_FP_FAST
++    ctx->fp_fast = (hflags >> HFLAGS_FPFAST) & 1;
++    ctx->fp_due = NULL;
++#endif
+     ctx->fast_jump = fast_jump_on && tb_cflags(ctx->base.tb) == cs->tcg_cflags;
+     ctx->spr_cb = env->spr_cb;
+     ctx->pr = (hflags >> HFLAGS_PR) & 1;
+@@ -6650,6 +6684,19 @@ static void ppc_tr_insn_start(DisasContextBase *dcbase, CPUState *cs)
+     tcg_gen_insn_start(dcbase->pc_next);
+ }
+ 
++/* What was put off, unless INSN is only more arithmetic. */
++static void gen_fp_due_before(DisasContext *ctx, uint32_t insn)
++{
++    uint32_t op = insn >> 26, xo = (insn >> 1) & 0x3ff;
++
++    if ((op == 59 || op == 63) && ((xo & 31) >= 18 || (op == 63 && (
++            xo == 0 || xo == 12 || xo == 14 || xo == 15 || xo == 32 ||
++            xo == 40 || xo == 72 || xo == 136 || xo == 264)))) {
++        return;
++    }
++    gen_fp_due(ctx);
++}
++
+ static bool is_prefix_insn(DisasContext *ctx, uint32_t insn)
+ {
+     REQUIRE_INSNS_FLAGS2(ctx, ISA310);
+@@ -6675,6 +6722,7 @@ static void ppc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
+ 
+     if (!is_prefix_insn(ctx, insn)) {
+         ctx->opcode = insn;
++        gen_fp_due_before(ctx, insn);
+         ok = (decode_insn32(ctx, insn) ||
+               decode_legacy(cpu, ctx, insn));
+     } else if ((pc & 63) == 0) {
+@@ -6707,6 +6755,8 @@ static void ppc_tr_tb_stop(DisasContextBase *dcbase, CPUState *cs)
+     DisasJumpType is_jmp = ctx->base.is_jmp;
+     target_ulong nip = ctx->base.pc_next;
+ 
++    gen_fp_due(ctx);
++
+     if (is_jmp == DISAS_NORETURN) {
+         /* We have already exited the TB. */
+         return;
+diff --git a/target/ppc/translate/fp-impl.c.inc b/target/ppc/translate/fp-impl.c.inc
+index 464fb1d..f1d00ee 100644
+--- a/target/ppc/translate/fp-impl.c.inc
++++ b/target/ppc/translate/fp-impl.c.inc
+@@ -15,28 +15,136 @@ static inline void gen_compute_fprf_float64(TCGv_i64 arg)
+     gen_helper_float_check_status(tcg_env);
+ }
+ 
+-#if defined(TARGET_PPC64)
+ static void gen_set_cr1_from_fpscr(DisasContext *ctx)
+ {
+     TCGv_i32 tmp = tcg_temp_new_i32();
+-    tcg_gen_trunc_tl_i32(tmp, cpu_fpscr);
++    tcg_gen_trunc_tl_i32(tmp, gen_get_fpscr());
+     tcg_gen_shri_i32(cpu_crf[1], tmp, 28);
+ }
+-#else
+-static void gen_set_cr1_from_fpscr(DisasContext *ctx)
++
++/* What was put off, before others may look at it: see ppc_fprf_sync(). */
++static void gen_fp_due(DisasContext *ctx)
++{
++#ifdef PPC_FP_FAST
++    if (ctx->fp_due) {
++        tcg_gen_st_vec(ctx->fp_due, tcg_env, offsetof(CPUPPCState, fp_last));
++        ctx->fp_due = NULL;
++    }
++#endif
++}
++
++/* FPSCR, with FPRF as it should be. */
++static TCGv gen_read_fpscr(DisasContext *ctx)
++{
++#ifdef PPC_FP_FAST
++    gen_fp_due(ctx);
++    gen_helper_fprf_sync(tcg_env);
++#endif
++    return gen_get_fpscr();
++}
++
++/* FPSCR may say now that the host's arithmetic will do, or that it won't. */
++static void gen_fpscr_written(DisasContext *ctx)
++{
++#ifdef PPC_FP_FAST
++    if (!ctx->base.is_jmp) {
++        ctx->base.is_jmp = DISAS_CHAIN_UPDATE;
++    }
++#endif
++}
++
++#ifdef PPC_FP_FAST
++static TCGv_vec gen_fpr_get(int reg)
++{
++    TCGv_vec t = tcg_temp_new_vec(TCG_TYPE_V64);
++
++    tcg_gen_ld_vec(t, tcg_env, fpr_offset(reg));
++    return t;
++}
++
++static void gen_fpr_put(int reg, TCGv_vec v)
++{
++    tcg_gen_st_vec(v, tcg_env, fpr_offset(reg));
++}
++
++static void gen_fp_done(DisasContext *ctx, int frt, TCGv_vec r)
++{
++    gen_fpr_put(frt, r);
++    ctx->fp_due = r;
++    if (fp_check) {
++        gen_helper_fp_check(tcg_env, tcg_constant_i32(ctx->opcode));
++    }
++    if (unlikely(ctx->opcode & 1)) {
++        gen_set_cr1_from_fpscr(ctx);
++    }
++}
++
++static void gen_fp_note(DisasContext *ctx)
++{
++    if (fp_check) {
++        gen_fp_due(ctx);
++        gen_helper_fp_note(tcg_env, tcg_constant_i32(ctx->opcode));
++    }
++}
++
++/* For all but multiply and add: OP is one of tcg-fpr.h's. */
++static bool fp_fast_alu(DisasContext *ctx, int op, int frt, int fra, int frb)
++{
++    TCGv_vec r;
++
++    if (!ctx->fp_fast) {
++        return false;
++    }
++    gen_fp_note(ctx);
++    r = tcg_temp_new_vec(TCG_TYPE_V64);
++    if (ctx->opcode >> 26 == 59) {
++        op |= FPR_SINGLE;
++    }
++    if (fra == frb) {
++        TCGv_vec a = gen_fpr_get(fra);
++
++        tcg_gen_fpr_alu(r, a, a, op, frt, ctx->opcode);
++    } else {
++        tcg_gen_fpr_alu(r, gen_fpr_get(fra), gen_fpr_get(frb), op, frt,
++                        ctx->opcode);
++    }
++    gen_fp_done(ctx, frt, r);
++    return true;
++}
++
++static bool fp_fast_madd(DisasContext *ctx, arg_A *a, int op)
+ {
+-    tcg_gen_shri_tl(cpu_crf[1], cpu_fpscr, 28);
++    bool single = ctx->opcode >> 26 == 59;
++    TCGv_vec r;
++
++    if (!ctx->fp_fast || (!single && !tcg_fpr_fused())) {
++        return false;
++    }
++    gen_fp_note(ctx);
++    r = tcg_temp_new_vec(TCG_TYPE_V64);
++    tcg_gen_fpr_madd(r, gen_fpr_get(a->fra), gen_fpr_get(a->frc),
++                     gen_fpr_get(a->frb), op | (single ? FPR_SINGLE : 0),
++                     a->frt, ctx->opcode);
++    gen_fp_done(ctx, a->frt, r);
++    return true;
+ }
++#else
++#define fp_fast_alu(ctx, op, frt, fra, frb) false
++#define fp_fast_madd(ctx, a, op) false
+ #endif
+ 
+ /***                       Floating-Point arithmetic                       ***/
+ static bool do_helper_acb(DisasContext *ctx, arg_A *a,
+                           void (*helper)(TCGv_i64, TCGv_ptr, TCGv_i64,
+-                                         TCGv_i64, TCGv_i64))
++                                         TCGv_i64, TCGv_i64), int op)
+ {
+     TCGv_i64 t0, t1, t2, t3;
+     REQUIRE_INSNS_FLAGS(ctx, FLOAT);
+     REQUIRE_FPU(ctx);
++    if (fp_fast_madd(ctx, a, op)) {
++        return true;
++    }
++    gen_fp_due(ctx);
+     t0 = tcg_temp_new_i64();
+     t1 = tcg_temp_new_i64();
+     t2 = tcg_temp_new_i64();
+@@ -56,11 +164,15 @@ static bool do_helper_acb(DisasContext *ctx, arg_A *a,
+ 
+ static bool do_helper_ab(DisasContext *ctx, arg_A_tab *a,
+                          void (*helper)(TCGv_i64, TCGv_ptr, TCGv_i64,
+-                                        TCGv_i64))
++                                        TCGv_i64), int op)
+ {
+     TCGv_i64 t0, t1, t2;
+     REQUIRE_INSNS_FLAGS(ctx, FLOAT);
+     REQUIRE_FPU(ctx);
++    if (fp_fast_alu(ctx, op, a->frt, a->fra, a->frb)) {
++        return true;
++    }
++    gen_fp_due(ctx);
+     t0 = tcg_temp_new_i64();
+     t1 = tcg_temp_new_i64();
+     t2 = tcg_temp_new_i64();
+@@ -78,11 +190,15 @@ static bool do_helper_ab(DisasContext *ctx, arg_A_tab *a,
+ 
+ static bool do_helper_ac(DisasContext *ctx, arg_A_tac *a,
+                          void (*helper)(TCGv_i64, TCGv_ptr, TCGv_i64,
+-                                        TCGv_i64))
++                                        TCGv_i64), int op)
+ {
+     TCGv_i64 t0, t1, t2;
+     REQUIRE_INSNS_FLAGS(ctx, FLOAT);
+     REQUIRE_FPU(ctx);
++    if (fp_fast_alu(ctx, op, a->frt, a->fra, a->frc)) {
++        return true;
++    }
++    gen_fp_due(ctx);
+     t0 = tcg_temp_new_i64();
+     t1 = tcg_temp_new_i64();
+     t2 = tcg_temp_new_i64();
+@@ -104,6 +220,30 @@ static bool do_round_convert(DisasContext *ctx, arg_X_tb_rc *a,
+ {
+     TCGv_i64 t0, t1;
+     REQUIRE_FPU(ctx);
++#ifdef PPC_FP_FAST
++    if (ctx->fp_fast && helper == gen_helper_FRSP) {
++        return fp_fast_alu(ctx, FPR_RSP, a->rt, a->rb, a->rb);
++    }
++    if (ctx->fp_fast && (helper == gen_helper_FCTIW ||
++                         helper == gen_helper_FCTIWZ)) {
++        TCGv_i32 lo = tcg_temp_new_i32(), hi = tcg_temp_new_i32();
++
++        gen_fp_note(ctx);
++        tcg_gen_fpr_toi(lo, gen_fpr_get(a->rb), helper == gen_helper_FCTIWZ,
++                        ctx->opcode);
++        tcg_gen_sari_i32(hi, lo, 31);
++        tcg_gen_st_i32(lo, tcg_env, fpr_offset(a->rt));
++        tcg_gen_st_i32(hi, tcg_env, fpr_offset(a->rt) + 4);
++        if (fp_check) {
++            gen_helper_fp_check(tcg_env, tcg_constant_i32(ctx->opcode));
++        }
++        if (unlikely(a->rc)) {
++            gen_set_cr1_from_fpscr(ctx);
++        }
++        return true;
++    }
++#endif
++    gen_fp_due(ctx);
+     t0 = tcg_temp_new_i64();
+     t1 = tcg_temp_new_i64();
+     gen_reset_fpstatus();
+@@ -121,10 +261,14 @@ static bool do_round_convert(DisasContext *ctx, arg_X_tb_rc *a,
+ }
+ 
+ static bool do_helper_bs(DisasContext *ctx, arg_A_tb *a,
+-                         void (*helper)(TCGv_i64, TCGv_ptr, TCGv_i64))
++                         void (*helper)(TCGv_i64, TCGv_ptr, TCGv_i64), int op)
+ {
+     TCGv_i64 t0, t1;
+     REQUIRE_FPU(ctx);
++    if (op >= 0 && fp_fast_alu(ctx, op, a->frt, a->frb, a->frb)) {
++        return true;
++    }
++    gen_fp_due(ctx);
+     t0 = tcg_temp_new_i64();
+     t1 = tcg_temp_new_i64();
+     gen_reset_fpstatus();
+@@ -144,6 +288,19 @@ static bool trans_FSEL(DisasContext *ctx, arg_A *a)
+ 
+     REQUIRE_INSNS_FLAGS(ctx, FLOAT_FSEL);
+     REQUIRE_FPU(ctx);
++#ifdef PPC_FP_FAST
++    if (ppc_fp_fast_usable) {
++        TCGv_vec r = tcg_temp_new_vec(TCG_TYPE_V64);
++
++        tcg_gen_fpr_sel(r, gen_fpr_get(a->fra), gen_fpr_get(a->frc),
++                        gen_fpr_get(a->frb));
++        gen_fpr_put(a->frt, r);
++        if (a->rc) {
++            gen_set_cr1_from_fpscr(ctx);
++        }
++        return true;
++    }
++#endif
+ 
+     t0 = tcg_temp_new_i64();
+     t1 = tcg_temp_new_i64();
+@@ -168,6 +325,7 @@ static bool do_helper_fsqrt(DisasContext *ctx, arg_A_tb *a,
+ 
+     REQUIRE_INSNS_FLAGS(ctx, FLOAT_FSQRT);
+     REQUIRE_FPU(ctx);
++    gen_fp_due(ctx);
+ 
+     t0 = tcg_temp_new_i64();
+     t1 = tcg_temp_new_i64();
+@@ -183,29 +341,29 @@ static bool do_helper_fsqrt(DisasContext *ctx, arg_A_tb *a,
+     return true;
+ }
+ 
+-TRANS(FADD, do_helper_ab, gen_helper_FADD);
+-TRANS(FADDS, do_helper_ab, gen_helper_FADDS);
+-TRANS(FSUB, do_helper_ab, gen_helper_FSUB);
+-TRANS(FSUBS, do_helper_ab, gen_helper_FSUBS);
+-TRANS(FDIV, do_helper_ab, gen_helper_FDIV);
+-TRANS(FDIVS, do_helper_ab, gen_helper_FDIVS);
+-TRANS(FMUL, do_helper_ac, gen_helper_FMUL);
+-TRANS(FMULS, do_helper_ac, gen_helper_FMULS);
+-
+-TRANS(FMADD, do_helper_acb, gen_helper_FMADD);
+-TRANS(FMADDS, do_helper_acb, gen_helper_FMADDS);
+-TRANS(FMSUB, do_helper_acb, gen_helper_FMSUB);
+-TRANS(FMSUBS, do_helper_acb, gen_helper_FMSUBS);
+-
+-TRANS(FNMADD, do_helper_acb, gen_helper_FNMADD);
+-TRANS(FNMADDS, do_helper_acb, gen_helper_FNMADDS);
+-TRANS(FNMSUB, do_helper_acb, gen_helper_FNMSUB);
+-TRANS(FNMSUBS, do_helper_acb, gen_helper_FNMSUBS);
+-
+-TRANS_FLAGS(FLOAT_EXT, FRE, do_helper_bs, gen_helper_FRE);
+-TRANS_FLAGS(FLOAT_FRES, FRES, do_helper_bs, gen_helper_FRES);
+-TRANS_FLAGS(FLOAT_FRSQRTE, FRSQRTE, do_helper_bs, gen_helper_FRSQRTE);
+-TRANS_FLAGS(FLOAT_FRSQRTES, FRSQRTES, do_helper_bs, gen_helper_FRSQRTES);
++TRANS(FADD, do_helper_ab, gen_helper_FADD, FPR_ADD);
++TRANS(FADDS, do_helper_ab, gen_helper_FADDS, FPR_ADD);
++TRANS(FSUB, do_helper_ab, gen_helper_FSUB, FPR_SUB);
++TRANS(FSUBS, do_helper_ab, gen_helper_FSUBS, FPR_SUB);
++TRANS(FDIV, do_helper_ab, gen_helper_FDIV, FPR_DIV);
++TRANS(FDIVS, do_helper_ab, gen_helper_FDIVS, FPR_DIV);
++TRANS(FMUL, do_helper_ac, gen_helper_FMUL, FPR_MUL);
++TRANS(FMULS, do_helper_ac, gen_helper_FMULS, FPR_MUL);
++
++TRANS(FMADD, do_helper_acb, gen_helper_FMADD, FPR_MADD);
++TRANS(FMADDS, do_helper_acb, gen_helper_FMADDS, FPR_MADD);
++TRANS(FMSUB, do_helper_acb, gen_helper_FMSUB, FPR_MSUB);
++TRANS(FMSUBS, do_helper_acb, gen_helper_FMSUBS, FPR_MSUB);
++
++TRANS(FNMADD, do_helper_acb, gen_helper_FNMADD, FPR_NMADD);
++TRANS(FNMADDS, do_helper_acb, gen_helper_FNMADDS, FPR_NMADD);
++TRANS(FNMSUB, do_helper_acb, gen_helper_FNMSUB, FPR_NMSUB);
++TRANS(FNMSUBS, do_helper_acb, gen_helper_FNMSUBS, FPR_NMSUB);
++
++TRANS_FLAGS(FLOAT_EXT, FRE, do_helper_bs, gen_helper_FRE, -1);
++TRANS_FLAGS(FLOAT_FRES, FRES, do_helper_bs, gen_helper_FRES, FPR_RECIP);
++TRANS_FLAGS(FLOAT_FRSQRTE, FRSQRTE, do_helper_bs, gen_helper_FRSQRTE, FPR_RSQRT);
++TRANS_FLAGS(FLOAT_FRSQRTES, FRSQRTES, do_helper_bs, gen_helper_FRSQRTES, -1);
+ 
+ TRANS(FSQRT, do_helper_fsqrt, gen_helper_FSQRT);
+ TRANS(FSQRTS, do_helper_fsqrt, gen_helper_FSQRTS);
+@@ -265,6 +423,26 @@ static bool do_helper_cmp(DisasContext *ctx, arg_X_bf *a,
+     TCGv_i64 t0, t1;
+     REQUIRE_INSNS_FLAGS(ctx, FLOAT);
+     REQUIRE_FPU(ctx);
++#ifdef PPC_FP_FAST
++    if (ctx->fp_fast) {
++        TCGv_i32 r = tcg_temp_new_i32();
++
++        gen_fp_note(ctx);
++        gen_fp_due(ctx);
++        tcg_gen_fpr_cmp(r, gen_fpr_get(a->ra), gen_fpr_get(a->rb),
++                        ctx->opcode);
++        tcg_gen_mov_i32(cpu_crf[a->bf], r);
++        /* FPRF's top bit is lost; it's for odd numbers and minus zero. */
++        tcg_gen_st_i32(r, tcg_env, offsetof(CPUPPCState, fp_last));
++        tcg_gen_st_i32(tcg_constant_i32(FP_LAST_CMP), tcg_env,
++                       offsetof(CPUPPCState, fp_last) + 4);
++        if (fp_check) {
++            gen_helper_fp_check(tcg_env, tcg_constant_i32(ctx->opcode));
++        }
++        return true;
++    }
++#endif
++    gen_fp_due(ctx);
+     t0 = tcg_temp_new_i64();
+     t1 = tcg_temp_new_i64();
+     gen_reset_fpstatus();
+@@ -288,6 +466,15 @@ static bool trans_FMR(DisasContext *ctx, arg_FMR *a)
+     TCGv_i64 t0;
+     REQUIRE_INSNS_FLAGS(ctx, FLOAT);
+     REQUIRE_FPU(ctx);
++#ifdef PPC_FP_FAST
++    if (ppc_fp_fast_usable) {
++        gen_fpr_put(a->rt, gen_fpr_get(a->rb));
++        if (unlikely(a->rc)) {
++            gen_set_cr1_from_fpscr(ctx);
++        }
++        return true;
++    }
++#endif
+     t0 = tcg_temp_new_i64();
+     get_fpr(t0, a->rb);
+     set_fpr(a->rt, t0);
+@@ -304,6 +491,21 @@ static bool do_move_b(DisasContext *ctx, arg_X_tb_rc *a, int64_t val,
+     TCGv_i64 t0, t1;
+     REQUIRE_INSNS_FLAGS(ctx, FLOAT);
+     REQUIRE_FPU(ctx);
++#ifdef PPC_FP_FAST
++    if (ppc_fp_fast_usable) {
++        TCGv_vec v = tcg_temp_new_vec(TCG_TYPE_V64);
++
++        tcg_gen_x87_sign(v, gen_fpr_get(a->rb), tcg_op != tcg_gen_xori_i64);
++        if (tcg_op == tcg_gen_ori_i64) {
++            tcg_gen_x87_sign(v, v, false);
++        }
++        gen_fpr_put(a->rt, v);
++        if (unlikely(a->rc)) {
++            gen_set_cr1_from_fpscr(ctx);
++        }
++        return true;
++    }
++#endif
+     t0 = tcg_temp_new_i64();
+     t1 = tcg_temp_new_i64();
+     get_fpr(t0, a->rb);
+@@ -375,7 +577,7 @@ static bool trans_FMRGOW(DisasContext *ctx, arg_FMRGOW *a)
+ /* mcrfs */
+ static void gen_mcrfs(DisasContext *ctx)
+ {
+-    TCGv tmp = tcg_temp_new();
++    TCGv tmp = tcg_temp_new(), fpscr;
+     TCGv_i32 tmask;
+     TCGv_i64 tnew_fpscr = tcg_temp_new_i64();
+     int bfa;
+@@ -389,32 +591,34 @@ static void gen_mcrfs(DisasContext *ctx)
+     bfa = crfS(ctx->opcode);
+     nibble = 7 - bfa;
+     shift = 4 * nibble;
+-    tcg_gen_shri_tl(tmp, cpu_fpscr, shift);
++    fpscr = gen_read_fpscr(ctx);
++    tcg_gen_shri_tl(tmp, fpscr, shift);
+     tcg_gen_trunc_tl_i32(cpu_crf[crfD(ctx->opcode)], tmp);
+     tcg_gen_andi_i32(cpu_crf[crfD(ctx->opcode)], cpu_crf[crfD(ctx->opcode)],
+                      0xf);
+-    tcg_gen_extu_tl_i64(tnew_fpscr, cpu_fpscr);
++    tcg_gen_extu_tl_i64(tnew_fpscr, fpscr);
+     /* Only the exception bits (including FX) should be cleared if read */
+     tcg_gen_andi_i64(tnew_fpscr, tnew_fpscr,
+                      ~(MAKE_64BIT_MASK(shift, 4) & FP_EX_CLEAR_BITS));
+     /* FEX and VX need to be updated, so don't set fpscr directly */
+     tmask = tcg_constant_i32(1 << nibble);
+     gen_helper_store_fpscr(tcg_env, tnew_fpscr, tmask);
++    gen_fpscr_written(ctx);
+ }
+ 
+-static TCGv_i64 place_from_fpscr(int rt, uint64_t mask)
++static TCGv_i64 place_from_fpscr(DisasContext *ctx, int rt, uint64_t mask)
+ {
+     TCGv_i64 fpscr = tcg_temp_new_i64();
+     TCGv_i64 fpscr_masked = tcg_temp_new_i64();
+ 
+-    tcg_gen_extu_tl_i64(fpscr, cpu_fpscr);
++    tcg_gen_extu_tl_i64(fpscr, gen_read_fpscr(ctx));
+     tcg_gen_andi_i64(fpscr_masked, fpscr, mask);
+     set_fpr(rt, fpscr_masked);
+ 
+     return fpscr;
+ }
+ 
+-static void store_fpscr_masked(TCGv_i64 fpscr, uint64_t clear_mask,
++static void store_fpscr_masked(DisasContext *ctx, TCGv_i64 fpscr, uint64_t clear_mask,
+                                TCGv_i64 set_mask, uint32_t store_mask)
+ {
+     TCGv_i64 fpscr_masked = tcg_temp_new_i64();
+@@ -423,6 +627,7 @@ static void store_fpscr_masked(TCGv_i64 fpscr, uint64_t clear_mask,
+     tcg_gen_andi_i64(fpscr_masked, fpscr, ~clear_mask);
+     tcg_gen_or_i64(fpscr_masked, fpscr_masked, set_mask);
+     gen_helper_store_fpscr(tcg_env, fpscr_masked, st_mask);
++    gen_fpscr_written(ctx);
+ }
+ 
+ static bool trans_MFFS_ISA207(DisasContext *ctx, arg_X_t_rc *a)
+@@ -446,7 +651,7 @@ static bool trans_MFFS(DisasContext *ctx, arg_X_t_rc *a)
+     REQUIRE_FPU(ctx);
+ 
+     gen_reset_fpstatus();
+-    place_from_fpscr(a->rt, UINT64_MAX);
++    place_from_fpscr(ctx, a->rt, UINT64_MAX);
+     if (a->rc) {
+         gen_set_cr1_from_fpscr(ctx);
+     }
+@@ -460,8 +665,8 @@ static bool trans_MFFSCE(DisasContext *ctx, arg_X_t *a)
+     REQUIRE_FPU(ctx);
+ 
+     gen_reset_fpstatus();
+-    fpscr = place_from_fpscr(a->rt, UINT64_MAX);
+-    store_fpscr_masked(fpscr, FP_ENABLES, tcg_constant_i64(0), 0x0003);
++    fpscr = place_from_fpscr(ctx, a->rt, UINT64_MAX);
++    store_fpscr_masked(ctx, fpscr, FP_ENABLES, tcg_constant_i64(0), 0x0003);
+     return true;
+ }
+ 
+@@ -476,8 +681,8 @@ static bool trans_MFFSCRN(DisasContext *ctx, arg_X_tb *a)
+     tcg_gen_andi_i64(t1, t1, FP_RN);
+ 
+     gen_reset_fpstatus();
+-    fpscr = place_from_fpscr(a->rt, FP_DRN | FP_ENABLES | FP_NI | FP_RN);
+-    store_fpscr_masked(fpscr, FP_RN, t1, 0x0001);
++    fpscr = place_from_fpscr(ctx, a->rt, FP_DRN | FP_ENABLES | FP_NI | FP_RN);
++    store_fpscr_masked(ctx, fpscr, FP_RN, t1, 0x0001);
+     return true;
+ }
+ 
+@@ -492,8 +697,8 @@ static bool trans_MFFSCDRN(DisasContext *ctx, arg_X_tb *a)
+     tcg_gen_andi_i64(t1, t1, FP_DRN);
+ 
+     gen_reset_fpstatus();
+-    fpscr = place_from_fpscr(a->rt, FP_DRN | FP_ENABLES | FP_NI | FP_RN);
+-    store_fpscr_masked(fpscr, FP_DRN, t1, 0x0100);
++    fpscr = place_from_fpscr(ctx, a->rt, FP_DRN | FP_ENABLES | FP_NI | FP_RN);
++    store_fpscr_masked(ctx, fpscr, FP_DRN, t1, 0x0100);
+     return true;
+ }
+ 
+@@ -507,8 +712,8 @@ static bool trans_MFFSCRNI(DisasContext *ctx, arg_X_imm2 *a)
+     tcg_gen_movi_i64(t1, a->imm);
+ 
+     gen_reset_fpstatus();
+-    fpscr = place_from_fpscr(a->rt, FP_DRN | FP_ENABLES | FP_NI | FP_RN);
+-    store_fpscr_masked(fpscr, FP_RN, t1, 0x0001);
++    fpscr = place_from_fpscr(ctx, a->rt, FP_DRN | FP_ENABLES | FP_NI | FP_RN);
++    store_fpscr_masked(ctx, fpscr, FP_RN, t1, 0x0001);
+     return true;
+ }
+ 
+@@ -522,8 +727,8 @@ static bool trans_MFFSCDRNI(DisasContext *ctx, arg_X_imm3 *a)
+     tcg_gen_movi_i64(t1, (uint64_t)a->imm << FPSCR_DRN0);
+ 
+     gen_reset_fpstatus();
+-    fpscr = place_from_fpscr(a->rt, FP_DRN | FP_ENABLES | FP_NI | FP_RN);
+-    store_fpscr_masked(fpscr, FP_DRN, t1, 0x0100);
++    fpscr = place_from_fpscr(ctx, a->rt, FP_DRN | FP_ENABLES | FP_NI | FP_RN);
++    store_fpscr_masked(ctx, fpscr, FP_DRN, t1, 0x0100);
+     return true;
+ }
+ 
+@@ -532,7 +737,7 @@ static bool trans_MFFSL(DisasContext *ctx, arg_X_t *a)
+     REQUIRE_FPU(ctx);
+ 
+     gen_reset_fpstatus();
+-    place_from_fpscr(a->rt, FP_DRN | FP_STATUS | FP_ENABLES | FP_NI | FP_RN);
++    place_from_fpscr(ctx, a->rt, FP_DRN | FP_STATUS | FP_ENABLES | FP_NI | FP_RN);
+     return true;
+ }
+ 
+@@ -545,15 +750,17 @@ static void gen_mtfsb0(DisasContext *ctx)
+         gen_exception(ctx, POWERPC_EXCP_FPU);
+         return;
+     }
++    gen_fp_due(ctx);
+     crb = 31 - crbD(ctx->opcode);
+     gen_reset_fpstatus();
+     if (likely(crb != FPSCR_FEX && crb != FPSCR_VX)) {
+         gen_helper_fpscr_clrbit(tcg_env, tcg_constant_i32(crb));
+     }
+     if (unlikely(Rc(ctx->opcode) != 0)) {
+-        tcg_gen_trunc_tl_i32(cpu_crf[1], cpu_fpscr);
++        tcg_gen_trunc_tl_i32(cpu_crf[1], gen_get_fpscr());
+         tcg_gen_shri_i32(cpu_crf[1], cpu_crf[1], FPSCR_OX);
+     }
++    gen_fpscr_written(ctx);
+ }
+ 
+ /* mtfsb1 */
+@@ -565,17 +772,19 @@ static void gen_mtfsb1(DisasContext *ctx)
+         gen_exception(ctx, POWERPC_EXCP_FPU);
+         return;
+     }
++    gen_fp_due(ctx);
+     crb = 31 - crbD(ctx->opcode);
+     /* XXX: we pretend we can only do IEEE floating-point computations */
+     if (likely(crb != FPSCR_FEX && crb != FPSCR_VX && crb != FPSCR_NI)) {
+         gen_helper_fpscr_setbit(tcg_env, tcg_constant_i32(crb));
+     }
+     if (unlikely(Rc(ctx->opcode) != 0)) {
+-        tcg_gen_trunc_tl_i32(cpu_crf[1], cpu_fpscr);
++        tcg_gen_trunc_tl_i32(cpu_crf[1], gen_get_fpscr());
+         tcg_gen_shri_i32(cpu_crf[1], cpu_crf[1], FPSCR_OX);
+     }
+     /* We can raise a deferred exception */
+     gen_helper_fpscr_check_status(tcg_env);
++    gen_fpscr_written(ctx);
+ }
+ 
+ /* mtfsf */
+@@ -589,6 +798,7 @@ static void gen_mtfsf(DisasContext *ctx)
+         gen_exception(ctx, POWERPC_EXCP_FPU);
+         return;
+     }
++    gen_fp_due(ctx);
+     flm = FPFLM(ctx->opcode);
+     l = FPL(ctx->opcode);
+     w = FPW(ctx->opcode);
+@@ -607,11 +817,12 @@ static void gen_mtfsf(DisasContext *ctx)
+     get_fpr(t1, rB(ctx->opcode));
+     gen_helper_store_fpscr(tcg_env, t1, t0);
+     if (unlikely(Rc(ctx->opcode) != 0)) {
+-        tcg_gen_trunc_tl_i32(cpu_crf[1], cpu_fpscr);
++        tcg_gen_trunc_tl_i32(cpu_crf[1], gen_get_fpscr());
+         tcg_gen_shri_i32(cpu_crf[1], cpu_crf[1], FPSCR_OX);
+     }
+     /* We can raise a deferred exception */
+     gen_helper_fpscr_check_status(tcg_env);
++    gen_fpscr_written(ctx);
+ }
+ 
+ /* mtfsfi */
+@@ -625,6 +836,7 @@ static void gen_mtfsfi(DisasContext *ctx)
+         gen_exception(ctx, POWERPC_EXCP_FPU);
+         return;
+     }
++    gen_fp_due(ctx);
+     w = FPW(ctx->opcode);
+     bf = FPBF(ctx->opcode);
+     if (unlikely(w & !(ctx->insns_flags2 & PPC2_ISA205))) {
+@@ -636,11 +848,12 @@ static void gen_mtfsfi(DisasContext *ctx)
+     t1 = tcg_constant_i32(1 << sh);
+     gen_helper_store_fpscr(tcg_env, t0, t1);
+     if (unlikely(Rc(ctx->opcode) != 0)) {
+-        tcg_gen_trunc_tl_i32(cpu_crf[1], cpu_fpscr);
++        tcg_gen_trunc_tl_i32(cpu_crf[1], gen_get_fpscr());
+         tcg_gen_shri_i32(cpu_crf[1], cpu_crf[1], FPSCR_OX);
+     }
+     /* We can raise a deferred exception */
+     gen_helper_fpscr_check_status(tcg_env);
++    gen_fpscr_written(ctx);
+ }
+ 
+ static void gen_qemu_ld32fs(DisasContext *ctx, TCGv_i64 dest, TCGv addr)
+@@ -900,6 +1113,22 @@ static bool do_lsfpsd(DisasContext *ctx, int rt, int ra, TCGv displ,
+     gen_set_access_type(ctx, ACCESS_FLOAT);
+     t0 = tcg_temp_new_i64();
+     ea = do_ea_calc(ctx, ra, displ);
++#ifdef PPC_FP_FAST
++    if (single && ppc_fp_fast_usable) {
++        TCGv_i32 t = tcg_temp_new_i32();
++
++        if (store) {
++            tcg_gen_fpr_st32(t, gen_fpr_get(rt));
++            tcg_gen_qemu_st_i32(t, ea, ctx->mem_idx, DEF_MEMOP(MO_UL));
++        } else {
++            TCGv_vec v = tcg_temp_new_vec(TCG_TYPE_V64);
++
++            tcg_gen_qemu_ld_i32(t, ea, ctx->mem_idx, DEF_MEMOP(MO_UL));
++            tcg_gen_fpr_ld32(v, t);
++            gen_fpr_put(rt, v);
++        }
++    } else
++#endif
+     if (store) {
+         get_fpr(t0, rt);
+         if (single) {
+diff --git a/tcg/arm/fpr.c.inc b/tcg/arm/fpr.c.inc
+new file mode 100644
+index 0000000..1176896
+--- /dev/null
++++ b/tcg/arm/fpr.c.inc
+@@ -0,0 +1,360 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * The guest's doubles in VFP; tcg/tcg-fpr.h says how it works. This uses
++ * x87.c.inc's parts, and its registers: R12, D30 and S16 are scratch.
++ */
++
++#include "tcg/tcg-fpr.h"
++
++enum {
++    VFP_VMOV_DD    = 0x0eb00b40,
++    VFP_VFMA       = 0x0ea00b00,  /* d + n * m */
++    VFP_VFMS       = 0x0ea00b40,  /* d - n * m */
++    VFP_VFNMA      = 0x0e900b40,  /* -d - n * m */
++    VFP_VFNMS      = 0x0e900b00,  /* -d + n * m */
++    ARM_BFI_0_30   = 0x07dd0010,
++};
++
++typedef struct TCGLabelFpr {
++    struct TCGLabelFpr *next;
++    TCGOpcode opc;
++    TCGArg args[4];
++    unsigned op;
++    int d;
++    uint32_t insn;
++    tcg_insn_unit *odd, *tie, *wide;    /* branches to be filled in */
++    const tcg_insn_unit *back, *tie_back;
++} TCGLabelFpr;
++
++/* Every processor with these has the integer division too, and the reverse. */
++bool tcg_fpr_fused(void)
++{
++    return use_neon_instructions && use_idiv_instructions;
++}
++
++static void vfp_d2(TCGContext *s, ARMCond cond, uint32_t insn, TCGReg d,
++                   TCGReg m)
++{
++    vfp_out(s, cond, insn | encode_vd(d) | encode_vm(m));
++}
++
++/* D to a single and back, looking at it on the way: EQ if it's odd. */
++static void fpr_to_single(TCGContext *s, TCGLabelFpr *l, TCGReg to, TCGReg d,
++                          bool tie)
++{
++    if (tie) {
++        /* Rounding twice is as good as once, unless the first left a tie. */
++        x87_low_bits(s, d, true);
++        l->tie = x87_branch(s, COND_EQ);
++        l->tie_back = tcg_splitwx_to_rx(s->code_ptr);
++    }
++    vfp_out(s, COND_AL, VFP_VCVT_SD | encode_vm(d));
++    vfp_out(s, COND_AL, VFP_VMOV_RS | TCG_REG_TMP << 12);
++    vfp_out(s, COND_AL, VFP_VCVT_DS | encode_vd(to));
++    x87_exponent_single(s, TCG_REG_TMP, true);
++    l->odd = x87_branch(s, COND_EQ);
++}
++
++static void tcg_out_fpr(TCGContext *s, TCGOpcode opc, const TCGArg *args)
++{
++    TCGLabelFpr *l;
++    TCGReg a0 = args[0], a1 = args[1], a2 = args[2], a3 = args[3], t;
++
++    if (opc == INDEX_op_fpr_sel) {      /* r = a >= 0 ? c : b */
++        vfp_cmp0(s, a1);
++        if (a0 == a2) {
++            vfp_d2(s, COND_LT, VFP_VMOV_DD, a0, a3);
++        } else {
++            if (a0 != a3) {
++                vfp_d2(s, COND_AL, VFP_VMOV_DD, a0, a3);
++            }
++            vfp_d2(s, COND_GE, VFP_VMOV_DD, a0, a2);
++        }
++        return;
++    }
++
++    l = tcg_malloc(sizeof(*l));
++    memset(l, 0, sizeof(*l));
++    l->next = s->fpr_labels;
++    s->fpr_labels = l;
++    l->opc = opc;
++    memcpy(l->args, args, sizeof(l->args));
++
++    switch (opc) {
++    case INDEX_op_fpr_alu:
++        l->op = args[3] & 31;
++        l->d = args[3] >> 5;
++        l->insn = args[4];
++        switch (FPR_OP(l->op)) {
++        case FPR_RSP:
++            fpr_to_single(s, l, a0, a1, false);
++            break;
++        case FPR_RSQRT:
++            vfp_d2(s, COND_AL, VFP_VSQRT, TCG_VEC_TMP, a1);
++            /* fall through */
++        case FPR_RECIP:
++            /* VMOV.F64 a0, #1.0 */
++            vfp_out(s, COND_AL, 0x0eb70b00 | encode_vd(a0));
++            vfp_d3(s, VFP_VDIV, a0, a0,
++                   FPR_OP(l->op) == FPR_RSQRT ? TCG_VEC_TMP : a1);
++            break;
++        default:
++            x87_arith(s, FPR_OP(l->op) == FPR_ADD ? X87F_ADD
++                      : FPR_OP(l->op) == FPR_SUB ? X87F_SUB
++                      : FPR_OP(l->op) == FPR_MUL ? X87F_MUL : X87F_DIV,
++                      a0, a1, a2);
++            break;
++        }
++        if (FPR_OP(l->op) == FPR_RSP) {
++            break;
++        } else if (l->op & FPR_SINGLE) {
++            fpr_to_single(s, l, a0, a0, true);
++        } else {
++            vfp_out(s, COND_AL, VFP_VMOV_RD1 | encode_vn(a0) |
++                    TCG_REG_TMP << 12);
++            x87_exponent(s, TCG_REG_TMP, 20, 11, 2, 2032);
++            l->odd = x87_branch(s, COND_HI);
++        }
++        break;
++
++    case INDEX_op_fpr_madd:
++        /* r = a * c + b and so on; r may be any of them */
++        l->op = args[4] & 31;
++        l->d = args[4] >> 5;
++        l->insn = args[5];
++        t = TCG_VEC_TMP;
++        if (tcg_fpr_fused()) {
++            static const uint32_t f[4] = {
++                VFP_VFMA, VFP_VFNMS, VFP_VFNMA, VFP_VFMS
++            };
++
++            vfp_d2(s, COND_AL, VFP_VMOV_DD, t, a3);
++            vfp_d3(s, f[FPR_OP(l->op) - FPR_MADD], t, a1, a2);
++        } else {
++            /* The product of two numbers of 24 bits is exact. */
++            assert(l->op & FPR_SINGLE);
++            x87_low_bits(s, a1, false);
++            if (a1 != a2) {
++                vfp_out(s, COND_EQ, VFP_VMOV_RD0 | encode_vn(a2) |
++                        TCG_REG_TMP << 12);
++                tcg_out_dat_reg(s, COND_EQ, ARITH_MOV | TO_CPSR, TCG_REG_TMP,
++                                0, TCG_REG_TMP, SHIFT_IMM_LSL(3));
++            }
++            l->wide = x87_branch(s, COND_NE);
++            vfp_d3(s, VFP_VMUL, t, a1, a2);
++            switch (FPR_OP(l->op)) {
++            case FPR_MADD:
++                vfp_d3(s, VFP_VADD, t, t, a3);
++                break;
++            case FPR_MSUB:
++                vfp_d3(s, VFP_VSUB, t, t, a3);
++                break;
++            case FPR_NMADD:
++                vfp_d3(s, VFP_VADD, t, t, a3);
++                vfp_d2(s, COND_AL, VFP_VNEG, t, t);
++                break;
++            default:
++                vfp_d3(s, VFP_VSUB, t, a3, t);
++                break;
++            }
++        }
++        if (l->op & FPR_SINGLE) {
++            fpr_to_single(s, l, t, t, true);
++        } else {
++            vfp_out(s, COND_AL, VFP_VMOV_RD1 | encode_vn(t) |
++                    TCG_REG_TMP << 12);
++            x87_exponent(s, TCG_REG_TMP, 20, 11, 2, 2032);
++            l->odd = x87_branch(s, COND_HI);
++        }
++        l->tie_back = tcg_splitwx_to_rx(s->code_ptr);   /* with it in T */
++        vfp_d2(s, COND_AL, VFP_VMOV_DD, a0, t);
++        break;
++
++    case INDEX_op_fpr_toi:
++        l->insn = args[3];
++        vfp_out(s, COND_AL, (a2 ? VFP_VCVT_IZ : VFP_VCVT_IR) |
++                encode_vm(a1));
++        vfp_out(s, COND_AL, VFP_VMOV_RS | a0 << 12);
++        /* 0 may have been a NaN, the largest and the smallest anything. */
++        tcg_out_dat_reg(s, COND_AL, ARITH_MOV | TO_CPSR, TCG_REG_TMP, 0, a0,
++                        0);
++        tcg_out_dat_reg(s, COND_NE, ARITH_EOR, TCG_REG_TMP, TCG_REG_TMP, a0,
++                        SHIFT_IMM_ASR(31));
++        tcg_out_dat_imm(s, COND_NE, ARITH_CMN, 0, TCG_REG_TMP,
++                        encode_imm_nofail(0x80000001));
++        l->odd = x87_branch(s, COND_EQ);
++        break;
++
++    case INDEX_op_fpr_cmp:
++        l->insn = args[3];
++        vfp_out(s, COND_AL, VFP_VCMP | encode_vd(a1) | encode_vm(a2));
++        vfp_out(s, COND_AL, VFP_VMRS_APSR);
++        l->odd = x87_branch(s, COND_VS);
++        tcg_out_dat_imm(s, COND_AL, ARITH_MOV, a0, 0, 4);
++        tcg_out_dat_imm(s, COND_MI, ARITH_MOV, a0, 0, 8);
++        tcg_out_dat_imm(s, COND_EQ, ARITH_MOV, a0, 0, 2);
++        break;
++
++    case INDEX_op_fpr_ld32:
++        /* VCVT takes the smallest as they are; it would alter some NaNs. */
++        l->insn = FPR_SLOW_LD32;
++        vfp_out(s, COND_AL, VFP_VMOV_SR | a1 << 12);
++        tcg_out_dat_reg(s, COND_AL, ARITH_MVN, TCG_REG_TMP, 0, a1,
++                        SHIFT_IMM_LSL(1));
++        vfp_out(s, COND_AL, VFP_VCVT_DS | encode_vd(a0));
++        tcg_out_dat_imm(s, COND_AL, ARITH_CMP, 0, TCG_REG_TMP,
++                        encode_imm_nofail(0x01000000));
++        l->odd = x87_branch(s, COND_CC);
++        break;
++
++    case INDEX_op_fpr_st32:
++        /* The bits as they are, not rounded, if the exponent will fit. */
++        l->insn = FPR_SLOW_ST32;
++        vfp_out(s, COND_AL, VFP_VMOV_RRD | a0 << 16 | TCG_REG_TMP << 12 |
++                encode_vm(a1));         /* A0 the high word */
++        tcg_out_dat_reg(s, COND_AL, ARITH_MOV, TCG_REG_TMP, 0, TCG_REG_TMP,
++                        SHIFT_IMM_LSR(29));
++        tcg_out_dat_reg(s, COND_AL, ARITH_ORR, TCG_REG_TMP, TCG_REG_TMP, a0,
++                        SHIFT_IMM_LSL(3));
++        tcg_out32(s, COND_AL << 28 | ARM_BFI_0_30 | a0 << 12 | TCG_REG_TMP);
++        vfp_out(s, COND_AL, VFP_VMOV_RD1 | encode_vn(a1) |
++                TCG_REG_TMP << 12);
++        tcg_out32(s, COND_AL << 28 | ARM_UBFX | 10 << 16 |
++                  TCG_REG_TMP << 12 | 20 << 7 | TCG_REG_TMP);
++        tcg_out_dat_imm(s, COND_AL, ARITH_CMP, 0, TCG_REG_TMP,
++                        encode_imm_nofail(896));
++        l->odd = x87_branch(s, COND_LS);
++        break;
++
++    default:
++        g_assert_not_reached();
++    }
++    l->back = tcg_splitwx_to_rx(s->code_ptr);
++}
++
++/* What the code above left out: zeros, and the calls for all else. */
++static void tcg_out_fpr_odd(TCGContext *s, TCGLabelFpr *l)
++{
++    const int regs = 1 << TCG_REG_R0 | 1 << TCG_REG_R1 | 1 << TCG_REG_R2 |
++                     1 << TCG_REG_R3 | 1 << TCG_REG_R12 | 1 << TCG_REG_R14;
++    const int res = tcg_fpr_info.res;
++    tcg_insn_unit *slow[2] = { }, *next;
++    TCGReg a0 = l->args[0], a1 = l->args[1], a2 = l->args[2];
++
++    assert(res + 4 < 0x1000);
++    if (l->tie && l->opc == INDEX_op_fpr_alu &&
++        FPR_OP(l->op) <= FPR_DIV) {
++        /* Two numbers of 24 bits can be rounded twice. */
++        x87_here(s, l->tie);
++        l->tie = NULL;
++        x87_low_bits(s, a1, false);
++        if (a1 != a2) {
++            slow[0] = x87_branch(s, COND_NE);
++            x87_low_bits(s, a2, false);
++        }
++        tcg_out_goto(s, COND_EQ, l->tie_back);
++        slow[1] = x87_branch(s, COND_AL);
++    }
++
++    x87_here(s, l->odd);
++    switch (l->opc) {
++    case INDEX_op_fpr_alu:
++        /* Zero is right if it is not something too small. */
++        switch (FPR_OP(l->op)) {
++        case FPR_ADD:
++        case FPR_SUB:
++            x87_arith(s, FPR_OP(l->op) == FPR_ADD ? X87F_ADD : X87F_SUB,
++                      TCG_VEC_TMP, a1, a2);
++            vfp_cmp0(s, TCG_VEC_TMP);
++            tcg_out_goto(s, COND_EQ, l->back);
++            break;
++        case FPR_RSP:
++            vfp_cmp0(s, a1);
++            tcg_out_goto(s, COND_EQ, l->back);
++            break;
++        case FPR_MUL:
++        case FPR_DIV:
++            vfp_cmp0(s, a0);
++            next = x87_branch(s, COND_NE);
++            vfp_cmp0(s, a1);
++            tcg_out_goto(s, COND_EQ, l->back);
++            if (FPR_OP(l->op) == FPR_MUL) {
++                vfp_cmp0(s, a2);
++                tcg_out_goto(s, COND_EQ, l->back);
++            }
++            x87_here(s, next);
++            break;
++        }
++        break;
++    case INDEX_op_fpr_madd:
++        if (FPR_OP(l->op) == FPR_MADD || FPR_OP(l->op) == FPR_MSUB) {
++            vfp_cmp0(s, TCG_VEC_TMP);
++            next = x87_branch(s, COND_NE);
++            vfp_cmp0(s, a1);
++            vfp_out(s, COND_NE, VFP_VCMP0 | encode_vd(a2));
++            vfp_out(s, COND_NE, VFP_VMRS_APSR);
++            slow[0] = x87_branch(s, COND_NE);
++            tcg_out_goto(s, COND_AL, l->back - 1);      /* the VMOV */
++            x87_here(s, next);
++        }
++        break;
++    case INDEX_op_fpr_toi:
++        tcg_out_dat_imm(s, COND_AL, ARITH_CMP, 0, a0, 0);
++        next = x87_branch(s, COND_NE);
++        vfp_cmp0(s, a1);
++        tcg_out_goto(s, COND_VC, l->back);
++        x87_here(s, next);
++        break;
++    case INDEX_op_fpr_st32:
++        vfp_cmp0(s, a1);
++        next = x87_branch(s, COND_NE);
++        vfp_out(s, COND_AL, VFP_VMOV_RD1 | encode_vn(a1) | a0 << 12);
++        tcg_out_goto(s, COND_AL, l->back);
++        x87_here(s, next);
++        vfp_out(s, COND_AL, VFP_VMOV_RRD | a0 << 16 | TCG_REG_TMP << 12 |
++                encode_vm(a1));
++        tcg_out_st32_12(s, COND_AL, a0, TCG_AREG0, res + 4);
++        tcg_out_st32_12(s, COND_AL, TCG_REG_TMP, TCG_AREG0, res);
++        break;
++    case INDEX_op_fpr_ld32:
++        tcg_out_st32_12(s, COND_AL, a1, TCG_AREG0, res);
++        break;
++    default:
++        break;
++    }
++    x87_here(s, l->wide);
++    x87_here(s, l->tie);
++    x87_here(s, slow[0]);
++    x87_here(s, slow[1]);
++
++    tcg_out_ldstm(s, COND_AL, INSN_STMDB, TCG_REG_CALL_STACK, regs);
++    tcg_out_movi32(s, COND_AL, TCG_REG_R1, l->insn);
++    tcg_out_call_int(s, x87_stub);
++    tcg_out_ldstm(s, COND_AL, INSN_LDMIA, TCG_REG_CALL_STACK, regs);
++
++    switch (l->opc) {
++    case INDEX_op_fpr_alu:
++    case INDEX_op_fpr_madd:
++        tcg_out_ld(s, TCG_TYPE_V64, a0, TCG_AREG0,
++                   tcg_fpr_info.regs + tcg_fpr_info.stride * l->d);
++        break;
++    case INDEX_op_fpr_ld32:
++        tcg_out_ld(s, TCG_TYPE_V64, a0, TCG_AREG0, res);
++        break;
++    default:
++        tcg_out_ld32_12(s, COND_AL, a0, TCG_AREG0, res);
++        break;
++    }
++    tcg_out_goto(s, COND_AL, l->back);
++}
++
++static bool tcg_out_fpr_finalize(TCGContext *s)
++{
++    for (TCGLabelFpr *l = s->fpr_labels; l; l = l->next) {
++        tcg_out_fpr_odd(s, l);
++        if (unlikely((void *)s->code_ptr > s->code_gen_highwater)) {
++            return false;
++        }
++    }
++    return true;
++}
+diff --git a/tcg/arm/tcg-target-opc.h.inc b/tcg/arm/tcg-target-opc.h.inc
+index b763240..6027cde 100644
+--- a/tcg/arm/tcg-target-opc.h.inc
++++ b/tcg/arm/tcg-target-opc.h.inc
+@@ -30,3 +30,12 @@ DEF(x87_sti64, 2, 1, 1, TCG_OPF_VECTOR)
+ DEF(x87_cmp, 1, 2, 1, TCG_OPF_VECTOR)
+ DEF(x87_sign, 1, 1, 1, TCG_OPF_VECTOR)
+ DEF(x87_chk, 0, 2, 1, TCG_OPF_VECTOR)
++
++/* The guest's doubles in VFP; see tcg/tcg-fpr.h. */
++DEF(fpr_alu, 1, 2, 2, TCG_OPF_VECTOR)
++DEF(fpr_madd, 1, 3, 2, TCG_OPF_VECTOR)
++DEF(fpr_sel, 1, 3, 0, TCG_OPF_VECTOR)
++DEF(fpr_toi, 1, 1, 2, TCG_OPF_VECTOR)
++DEF(fpr_cmp, 1, 2, 1, TCG_OPF_VECTOR)
++DEF(fpr_ld32, 1, 1, 0, TCG_OPF_VECTOR)
++DEF(fpr_st32, 1, 1, 0, TCG_OPF_VECTOR)
+diff --git a/tcg/arm/tcg-target.c.inc b/tcg/arm/tcg-target.c.inc
+index 34ba7ab..afc0c61 100644
+--- a/tcg/arm/tcg-target.c.inc
++++ b/tcg/arm/tcg-target.c.inc
+@@ -3147,19 +3147,27 @@ tcg_target_op_def(TCGOpcode op, TCGType type, unsigned flags)
+     case INDEX_op_x87_sign:
+         return C_O1_I1(w, w);
+     case INDEX_op_x87_alu:
++    case INDEX_op_fpr_alu:
+         return C_N1_I2(w, w, w);
++    case INDEX_op_fpr_madd:
++    case INDEX_op_fpr_sel:
++        return C_O1_I3(w, w, w, w);
+     case INDEX_op_x87_ld32:
+     case INDEX_op_x87_ldi:
++    case INDEX_op_fpr_ld32:
+         return C_O1_I1(w, r);
+     case INDEX_op_x87_ld64:
+         return C_O1_I2(w, r, r);
+     case INDEX_op_x87_st32:
+     case INDEX_op_x87_sti:
++    case INDEX_op_fpr_toi:
++    case INDEX_op_fpr_st32:
+         return C_O1_I1(r, w);
+     case INDEX_op_x87_st64:
+     case INDEX_op_x87_sti64:
+         return C_O2_I1(r, r, w);
+     case INDEX_op_x87_cmp:
++    case INDEX_op_fpr_cmp:
+         return C_O1_I2(r, w, w);
+     case INDEX_op_x87_chk:
+         return C_O0_I2(w, w);
+@@ -3522,6 +3530,7 @@ static const ARMInsn vec_cmp0_insn[16] = {
+ };
+ 
+ #include "x87.c.inc"
++#include "fpr.c.inc"
+ 
+ static void tcg_out_vec_op(TCGContext *s, TCGOpcode opc,
+                            unsigned vecl, unsigned vece,
+@@ -3738,6 +3747,16 @@ static void tcg_out_vec_op(TCGContext *s, TCGOpcode opc,
+         tcg_out_x87(s, opc, args);
+         return;
+ 
++    case INDEX_op_fpr_alu:
++    case INDEX_op_fpr_madd:
++    case INDEX_op_fpr_sel:
++    case INDEX_op_fpr_toi:
++    case INDEX_op_fpr_cmp:
++    case INDEX_op_fpr_ld32:
++    case INDEX_op_fpr_st32:
++        tcg_out_fpr(s, opc, args);
++        return;
++
+     case INDEX_op_mov_vec:  /* Always emitted via tcg_out_mov.  */
+     case INDEX_op_dup_vec:  /* Always emitted via tcg_out_dup_vec.  */
+     default:
+diff --git a/tcg/tcg-op-vec.c b/tcg/tcg-op-vec.c
+index 04d083c..0bf3047 100644
+--- a/tcg/tcg-op-vec.c
++++ b/tcg/tcg-op-vec.c
+@@ -175,6 +175,7 @@ void vec_gen_4(TCGOpcode opc, TCGType type, unsigned vece,
+ 
+ #ifdef TCG_TARGET_HAS_x87
+ #include "tcg/tcg-x87.h"
++#include "tcg/tcg-fpr.h"
+ 
+ TCGX87Info tcg_x87_info;
+ 
+@@ -249,6 +250,61 @@ void tcg_gen_x87_chk(TCGv_vec a, TCGv_vec b, unsigned desc)
+     vec_gen_3(INDEX_op_x87_chk, TCG_TYPE_V64, 0, tcgv_vec_arg(a),
+               tcgv_vec_arg(b), desc);
+ }
++
++/* The guest's doubles in the host's: see tcg/tcg-fpr.h. */
++TCGFprInfo tcg_fpr_info;
++
++void tcg_gen_fpr_alu(TCGv_vec r, TCGv_vec a, TCGv_vec b, unsigned op,
++                     int d, uint32_t insn)
++{
++    TCGOp *o = tcg_emit_op(INDEX_op_fpr_alu, 5);
++
++    TCGOP_TYPE(o) = TCG_TYPE_V64;
++    TCGOP_VECE(o) = 0;
++    o->args[0] = tcgv_vec_arg(r);
++    o->args[1] = tcgv_vec_arg(a);
++    o->args[2] = tcgv_vec_arg(b);
++    o->args[3] = op | d << 5;
++    o->args[4] = insn;
++}
++
++void tcg_gen_fpr_madd(TCGv_vec r, TCGv_vec a, TCGv_vec c, TCGv_vec b,
++                      unsigned op, int d, uint32_t insn)
++{
++    vec_gen_6(INDEX_op_fpr_madd, TCG_TYPE_V64, 0, tcgv_vec_arg(r),
++              tcgv_vec_arg(a), tcgv_vec_arg(c), tcgv_vec_arg(b),
++              op | d << 5, insn);
++}
++
++void tcg_gen_fpr_sel(TCGv_vec r, TCGv_vec a, TCGv_vec c, TCGv_vec b)
++{
++    vec_gen_4(INDEX_op_fpr_sel, TCG_TYPE_V64, 0, tcgv_vec_arg(r),
++              tcgv_vec_arg(a), tcgv_vec_arg(c), tcgv_vec_arg(b));
++}
++
++void tcg_gen_fpr_toi(TCGv_i32 r, TCGv_vec a, bool chop, uint32_t insn)
++{
++    vec_gen_4(INDEX_op_fpr_toi, TCG_TYPE_V64, 0, tcgv_i32_arg(r),
++              tcgv_vec_arg(a), chop, insn);
++}
++
++void tcg_gen_fpr_cmp(TCGv_i32 r, TCGv_vec a, TCGv_vec b, uint32_t insn)
++{
++    vec_gen_4(INDEX_op_fpr_cmp, TCG_TYPE_V64, 0, tcgv_i32_arg(r),
++              tcgv_vec_arg(a), tcgv_vec_arg(b), insn);
++}
++
++void tcg_gen_fpr_ld32(TCGv_vec r, TCGv_i32 a)
++{
++    vec_gen_2(INDEX_op_fpr_ld32, TCG_TYPE_V64, 0, tcgv_vec_arg(r),
++              tcgv_i32_arg(a));
++}
++
++void tcg_gen_fpr_st32(TCGv_i32 r, TCGv_vec a)
++{
++    vec_gen_2(INDEX_op_fpr_st32, TCG_TYPE_V64, 0, tcgv_i32_arg(r),
++              tcgv_vec_arg(a));
++}
+ #endif
+ 
+ void vec_gen_6(TCGOpcode opc, TCGType type, unsigned vece, TCGArg r,
+diff --git a/tcg/tcg.c b/tcg/tcg.c
+index 40724a0..4e06f47 100644
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -7148,6 +7148,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+ 
+     QSIMPLEQ_INIT(&s->ldst_labels);
+     s->x87_labels = NULL;
++    s->fpr_labels = NULL;
+     s->pool_labels = NULL;
+ 
+     s->gen_insn_data =
+@@ -7262,7 +7263,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+ 
+     /* Generate TB finalization at the end of block */
+ #ifdef TCG_TARGET_HAS_x87
+-    if (!tcg_out_x87_finalize(s)) {
++    if (!tcg_out_x87_finalize(s) || !tcg_out_fpr_finalize(s)) {
+         return -1;
+     }
+ #endif
+diff --git a/tests/ppcf/bench.c b/tests/ppcf/bench.c
+new file mode 100644
+index 0000000..06844e9
+--- /dev/null
++++ b/tests/ppcf/bench.c
+@@ -0,0 +1,40 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/* A 3D game's usual work: points through a matrix, and 1 / z. As t.c. */
++asm(".section .start,\"ax\"\n .globl _start\n_start: .space 0x100\n"
++    " mfmsr 3\n ori 3,3,0x2000\n mtmsr 3\n isync\n lis 1,8\n"
++    " bl cmain\n lis 3,0x40\n mtspr 1008,3\n sync\n mfmsr 4\n"
++    " oris 4,4,4\n mtmsr 4\n isync\n1: b 1b\n .text\n");  /* sleep */
++#define N 512
++void cmain(void)
++{
++    float *m = (void *)0x90000, *p = (void *)0x91000, *q = (void *)0x98000;
++    volatile unsigned *done = (void *)0x100000;
++    int i, j, in = 0;
++
++    asm volatile("mtfsb1 6" ::: "memory");
++    for (i = 0; i < 16; i++) {
++        m[i] = (float)(i * 3 % 7) * 0.31f + 0.1f;
++    }
++    for (i = 0; i < N * 3; i++) {
++        p[i] = (float)(i * 37 % 101) * 0.173f;
++    }
++    for (j = 0; j < LOOPS; j++) {
++        float *a = p, *b = q;
++
++        for (i = 0; i < N; i++, a += 3, b += 4) {
++            float x = a[0], y = a[1], z = a[2];
++            float w = m[12] * x + m[13] * y + m[14] * z + m[15];
++            float r = 1.0f / w;
++
++            b[0] = (m[0] * x + m[1] * y + m[2] * z + m[3]) * r;
++            b[1] = (m[4] * x + m[5] * y + m[6] * z + m[7]) * r;
++            b[2] = (m[8] * x + m[9] * y + m[10] * z + m[11]) * r;
++            b[3] = r;
++            if (b[0] < 1.0f && b[1] > -1.0f) {
++                in++;
++            }
++        }
++    }
++    done[1] = in;
++    done[0] = 0x600df00d;
++}
+diff --git a/tests/ppcf/run.sh b/tests/ppcf/run.sh
+new file mode 100644
+index 0000000..f9d78a7
+--- /dev/null
++++ b/tests/ppcf/run.sh
+@@ -0,0 +1,39 @@
++#!/bin/bash
++# run.sh QEMU [ROUNDS] [SEED]: QEMU is a command that starts an ARM build of
++# qemu-system-ppc. Says which instructions differ with the host's floating
++# point off and on.
++Q=$1 R=${2:-20000} S=${3:-1}; T=$(mktemp -d); H=$(cd "$(dirname "$0")" && pwd)
++powerpc-linux-gnu-gcc -O2 -mcpu=750 -mregnames -ffreestanding -fno-pic -no-pie \
++  -fno-stack-protector -nostdlib -DROUNDS=$R -DSEED=${S}ull -Wl,-T,"$H/t.ld" \
++  -Wl,--build-id=none -o $T/t.elf "$H/t.c" -lgcc || exit 1
++powerpc-linux-gnu-objcopy -O binary $T/t.elf $T/t.bin
++truncate -s 1M $T/t.bin
++one() {
++    env "QEMU\$PPCFloat=$1" $Q -M mac99 -cpu 750 -m 64 -bios $T/t.bin \
++      -display none -nic none -audiodev none,id=s -M audiodev=s \
++      -monitor unix:$T/m$1,server=on,wait=off > $T/log$1 2>&1 &
++    for i in $(seq 1 600); do
++        sleep 1
++        kill -0 $! 2>/dev/null || { echo "QEMU stopped:"; tail -n 3 $T/log$1; break; }
++        (echo "pmemsave 0x100000 580 \"$T/o$1\""; sleep .5) |
++            timeout 5 socat - UNIX-CONNECT:$T/m$1 > /dev/null 2>&1
++        [ "$(tail -c 4 $T/o$1 2>/dev/null | od -An -tx1 | tr -d ' \n')" = 600df00d ] && break
++    done
++    echo "PPCFloat $1: $i s"
++    (echo quit; sleep .5) | timeout 5 socat - UNIX-CONNECT:$T/m$1 > /dev/null 2>&1
++    wait
++}
++one 0; one 1
++python3 - $T/o0 $T/o1 <<'P'
++import struct, sys
++a, b = [struct.unpack('>145I', open(f, 'rb').read()) for f in sys.argv[1:]]
++bad = 0
++for i in range(36):
++    x, y = a[i*4:i*4+4], b[i*4:i*4+4]
++    if x != y:
++        bad += 1
++        print('instruction', i, 'differs:', ' '.join(
++            n for n, p, q in zip(('high', 'low', 'cr', 'fpscr'), x, y) if p != q))
++print('all the same' if not bad else '%d differ' % bad)
++P
++cat $T/log1 | grep -v preload | head -5; rm -rf $T
+diff --git a/tests/ppcf/t.c b/tests/ppcf/t.c
+new file mode 100644
+index 0000000..cb9bfd7
+--- /dev/null
++++ b/tests/ppcf/t.c
+@@ -0,0 +1,157 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * PowerPC floating point on odd and ordinary numbers: a checksum for each
++ * instruction, to compare QEMU$PPCFloat 0 and 1 (run.sh). It runs on the
++ * bare machine, as a Power Mac's ROM.
++ */
++typedef unsigned u32;
++typedef unsigned long long u64;
++
++asm(".section .start,\"ax\"\n .globl _start\n_start: .space 0x100\n"
++    " mfmsr 3\n ori 3,3,0x2000\n mtmsr 3\n isync\n lis 1,8\n"
++    " bl cmain\n1: b 1b\n .text\n");
++
++#define OUT ((volatile u32 *)0x100000)
++#define seed (*(u64 *)0x92000)            /* the rest is ROM */
++
++static u32 rnd(void)
++{
++    seed = seed * 6364136223846793005ull + 1442695040888963407ull;
++    return (u32)(seed >> 33) ^ (u32)(seed >> 17);
++}
++
++static u64 number(void)
++{
++    u32 k = rnd() % 24, hi = rnd(), lo = rnd(), e;
++
++    switch (k) {
++    case 0: return (u64)(hi & 0x80000000) << 32;                /* zeros */
++    case 1: return (u64)((hi & 0x80000000) | 0x7ff00000) << 32; /* infinity */
++    case 2: return (u64)(hi | 0x7ff00000) << 32 | lo;           /* a NaN */
++    case 3: return (u64)(hi & 0x800fffff) << 32 | lo;           /* tiny */
++    case 4: return (u64)hi << 32 | lo;                          /* anything */
++    case 5: return (u64)((hi & 0x800fffff) | (rnd() % 60 + 860) << 20) << 32
++                   | (lo & 0xe0000000);         /* round a single's smallest */
++    case 6: return (u64)((hi & 0x800fffff) | (rnd() % 8 + 1147) << 20) << 32
++                   | (lo & 0xe0000000);         /* and its largest */
++    case 7: return (u64)((hi & 0x800fffff) | (rnd() % 8 + 1) << 20) << 32 | lo;
++    case 8: return (u64)((hi & 0x800fffff) | (rnd() % 8 + 2039) << 20) << 32
++                   | lo;
++    case 9: return (u64)((hi & 0x800fffff) | (rnd() % 4 + 1052) << 20) << 32
++                   | lo;                        /* round an integer's largest */
++    case 10: case 11:                           /* small integers */
++        e = rnd() % 5 + 1023;
++        return (u64)((hi & 0x800c0000) | e << 20) << 32;
++    case 12:                                    /* half way for a single */
++        return (u64)((hi & 0x800fffff) | (rnd() % 8 + 1020) << 20) << 32
++               | (lo & 0xe0000000) | 0x10000000;
++    case 13: case 14: case 15: case 16: case 17: case 18:       /* singles */
++        return (u64)((hi & 0x800fffff) | (rnd() % 40 + 1003) << 20) << 32
++               | (lo & 0xe0000000);
++    default:                                    /* doubles */
++        return (u64)((hi & 0x800fffff) | (rnd() % 40 + 1003) << 20) << 32 | lo;
++    }
++}
++
++#define OPS 36
++static void one(int op, volatile u64 *m, volatile u32 *r)
++{
++#define DO(t) asm volatile("lfd 1,0(%0)\n lfd 2,8(%0)\n lfd 3,16(%0)\n" \
++                           "lfd 4,16(%0)\n" t "\n stfd 4,0(%1)\n" \
++                           "mfcr 0\n stw 0,8(%1)\n mffs 5\n stfd 5,16(%1)\n" \
++                           :: "b"(m), "b"(r) : "0", "fr1", "fr2", "fr3", \
++                           "fr4", "fr5", "fr6", "fr7", "memory", "cr0", \
++                           "cr1", "cr2", "cr3")
++    switch (op) {
++    case 0: DO("fadd 4,1,2"); break;
++    case 1: DO("fadds 4,1,2"); break;
++    case 2: DO("fsub 4,1,2"); break;
++    case 3: DO("fsubs 4,1,2"); break;
++    case 4: DO("fmul 4,1,2"); break;
++    case 5: DO("fmuls 4,1,2"); break;
++    case 6: DO("fdiv 4,1,2"); break;
++    case 7: DO("fdivs 4,1,2"); break;
++    case 8: DO("fmadd 4,1,2,3"); break;
++    case 9: DO("fmadds 4,1,2,3"); break;
++    case 10: DO("fmsub 4,1,2,3"); break;
++    case 11: DO("fmsubs 4,1,2,3"); break;
++    case 12: DO("fnmadd 4,1,2,3"); break;
++    case 13: DO("fnmadds 4,1,2,3"); break;
++    case 14: DO("fnmsub 4,1,2,3"); break;
++    case 15: DO("fnmsubs 4,1,2,3"); break;
++    case 16: DO("fres 4,1"); break;
++    case 17: DO("frsqrte 4,1"); break;
++    case 18: DO("frsp 4,1"); break;
++    case 19: DO("fctiw 4,1"); break;
++    case 20: DO("fctiwz 4,1"); break;
++    case 21: DO("fcmpu 0,1,2"); break;
++    case 22: DO("fcmpo 3,1,2"); break;
++    case 23: DO("fsel 4,1,2,3"); break;
++    case 24: DO("fneg 4,1"); break;
++    case 25: DO("fabs 4,1"); break;
++    case 26: DO("fnabs 4,1"); break;
++    case 27: DO("fmr 4,1"); break;
++    case 28: DO("lfs 4,0(%0)"); break;
++    case 29: DO("li 0,0\n stfd 0,0(%1)\n stfs 1,24(%1)\n lwz 0,24(%1)\n"
++                "stw 0,28(%1)\n lfd 4,24(%1)"); break;
++    /* registers that are the same */
++    case 30: DO("fmadds 1,1,2,1\n fmr 4,1"); break;
++    case 31: DO("fmsub 2,1,2,3\n fmr 4,2"); break;
++    case 32: DO("fadds 1,1,1\n fmuls 1,1,1\n fmr 4,1"); break;
++    case 33: DO("fsel 1,1,1,2\n fsel 2,3,1,2\n fmr 4,2"); break;
++    /* one after another */
++    case 34: DO("fmuls 6,1,2\n fmadds 6,1,3,6\n fmadds 6,2,3,6\n"
++                "fsubs 7,6,1\n frsqrte 5,7\n fmuls 4,5,7"); break;
++    case 35: DO("fadd. 6,1,2\n fmul. 7,1,3\n fcmpu 2,6,7\n fsub 4,6,7");
++             break;
++    }
++}
++
++void cmain(void)
++{
++    volatile u64 *m = (void *)0x90000;
++    volatile u32 *r = (void *)0x91000;
++    int i, op, rounds = ROUNDS;
++
++    for (i = 0; i < OPS * 4; i++) {
++        OUT[i] = 0;
++    }
++    /* FX too: QEMU sets it for all that is inexact, not only the first */
++    seed = SEED;
++    asm volatile("mtfsfi 7,0\n mtfsfi 6,0\n mtfsb1 6\n mtfsb1 0" ::: "memory");
++    for (i = 0; i < rounds; i++) {
++        if (i % 64 == 0) {              /* other ways to round, and clear */
++            u32 k = (i / 64) % 16;
++
++            asm volatile("mtfsfi 7,0" ::: "memory");
++            if (k == 5) {
++                asm volatile("mtfsfi 7,1" ::: "memory");
++            } else if (k == 9) {
++                asm volatile("mtfsfi 7,2" ::: "memory");
++            } else if (k == 13) {
++                asm volatile("mtfsb0 6" ::: "memory");
++            }
++        }
++        m[0] = number();
++        m[1] = number();
++        m[2] = number();
++        for (op = 0; op < OPS; op++) {
++            u32 *h = (u32 *)&OUT[op * 4], f;
++
++            one(op, m, r);
++            /* FI and FR aren't kept, nor the class's top bit once compared */
++            f = r[5] & ~0x00060000;
++            if (op == 21 || op == 22 || op == 35) {
++                f &= ~0x00010000;
++            }
++            if (op == 19 || op == 20) {
++                r[0] = 0;               /* undefined */
++            }
++            h[0] = (h[0] ^ r[0]) * 16777619u + i;
++            h[1] = (h[1] ^ r[1]) * 16777619u + i;
++            h[2] = (h[2] ^ r[2]) * 16777619u + i;
++            h[3] = (h[3] ^ f) * 16777619u + i;
++        }
++    }
++    OUT[OPS * 4] = 0x600df00d;
++}
+diff --git a/tests/ppcf/t.ld b/tests/ppcf/t.ld
+new file mode 100644
+index 0000000..e0d4e71
+--- /dev/null
++++ b/tests/ppcf/t.ld
+@@ -0,0 +1,6 @@
++ENTRY(_start)
++SECTIONS {
++  . = 0xfff00000;
++  .text : { *(.start) *(.text*) *(.rodata*) }
++  /DISCARD/ : { *(.note*) *(.comment) *(.eh_frame*) *(.gnu*) }
++}

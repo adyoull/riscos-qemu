@@ -13,9 +13,17 @@ All the changes made to QEMU 10.2.0 and its libraries for RISC OS. The numbers i
 | Menu bar, after switching on | 2 min 20 s or so | 1 min 40 s |
 | Finished desktop | over 2 min 25 s | under 2 min |
 
+- **Floating point in the ARM's own registers** (57), not in software: arithmetic, multiply and add in one, reciprocals, comparing, converting, and loads and stores of single precision. It's on while the Mac rounds to nearest and takes no traps. A result that isn't an ordinary number is worked out exactly, as before. The ARMX6's processor can't multiply and add in one step, so it takes two for single precision, and does double precision the old way. `QEMU$PPCFloat 0` turns it off, and `QEMU$FloatCheck 1` checks every result.
+
+| Raspberry Pi 4 | Off | On |
+|---|---|---|
+| Graphing Calculator, a lit surface turning, pictures a second | 8.9 | 23.5 |
+| ARM instructions to turn a point through a matrix and divide by its depth (counted, not timed) | 12,900 | 734 |
+
 - The keyboard and pointer work, and the Windows key is Command. It needs patch 53: without that it stopped soon after its desktop appeared.
-- Not done: 3D. Not tried yet on RISC OS: the network, a G4, the ARMX6.
+- Not done: 3D cards. Not tried yet on RISC OS: the network, a G4, the ARMX6.
 - The G4s from the 7450 on stick at the end of "Starting Up", and the 603e and 604e show nothing, so they aren't offered.
+- For testing: `tests/ppcf` in the patched QEMU puts odd and ordinary numbers through 36 kinds of calculation with it off and on. 180 million on each were the same.
 
 ## 10.2.0-riscos1-beta3 (28 December 2026)
 
