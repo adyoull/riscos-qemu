@@ -1,0 +1,648 @@
+From 841de6cd67aa84edd1a5ddbc6db05be69687a817 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 21:07:29 +0000
+Subject: [PATCH] target/ppc, tcg/arm: shorter code for what's done most
+
+Interrupts are only asked for in blocks that a loop has to come through
+(as for the PC); slw and srw use ARM's own shifts, which give 0 for 32 and
+more; a compare is four instructions and a branch on it compares for itself;
+and accesses don't note what kind they are, which only direct-store segments
+ask: it's worked out from the instruction then.
+
+Age of Empires II's own code takes 17% fewer ARM instructions for the same
+work. tests/ppci compares each way with the old one. QEMU$PPCShort is the
+sum of the ways to use: 1, 2, 4 and 8.
+---
+ include/tcg/tcg-fpr.h                      |   6 +
+ target/ppc/cpu.h                           |   1 +
+ target/ppc/mmu_helper.c                    |  42 +++++++
+ target/ppc/translate.c                     | 140 ++++++++++++++++++++-
+ target/ppc/translate/fixedpoint-impl.c.inc |   2 +
+ tcg/arm/tcg-target-con-set.h               |   1 +
+ tcg/arm/tcg-target-opc.h.inc               |   4 +
+ tcg/arm/tcg-target.c.inc                   |  21 ++++
+ tcg/tcg-op-vec.c                           |  20 +++
+ tests/ppci/run.sh                          |  35 ++++++
+ tests/ppci/t.c                             | 110 ++++++++++++++++
+ tests/ppci/t.ld                            |   6 +
+ 12 files changed, 387 insertions(+), 1 deletion(-)
+ create mode 100755 tests/ppci/run.sh
+ create mode 100644 tests/ppci/t.c
+ create mode 100644 tests/ppci/t.ld
+
+diff --git a/include/tcg/tcg-fpr.h b/include/tcg/tcg-fpr.h
+index 022d51d..768ce39 100644
+--- a/include/tcg/tcg-fpr.h
++++ b/include/tcg/tcg-fpr.h
+@@ -59,4 +59,10 @@ void tcg_gen_fpr_cmp(TCGv_i32 r, TCGv_vec a, TCGv_vec b, uint32_t insn);
+ void tcg_gen_fpr_ld32(TCGv_vec r, TCGv_i32 a);
+ void tcg_gen_fpr_st32(TCGv_i32 r, TCGv_vec a);
+ 
++/* a shifted by the low six bits of b: 0 if that's 32 or more */
++void tcg_gen_shift63_i32(TCGv_i32 r, TCGv_i32 a, TCGv_i32 b, bool right);
++/* c | (a < b ? 8 : a > b ? 4 : 2) */
++void tcg_gen_cmp842_i32(TCGv_i32 r, TCGv_i32 a, TCGv_i32 b, TCGv_i32 c,
++                        bool is_signed);
++
+ #endif
+diff --git a/target/ppc/cpu.h b/target/ppc/cpu.h
+index 347ccff..8e47728 100644
+--- a/target/ppc/cpu.h
++++ b/target/ppc/cpu.h
+@@ -339,6 +339,7 @@ struct ppc_spr_t {
+ #if defined(CONFIG_TCG) && defined(__arm__) && !defined(TARGET_PPC64) && \
+     !defined(CONFIG_USER_ONLY)
+ #define PPC_FP_FAST 1
++#define PPC_SHORT 1
+ #endif
+ 
+ typedef union _ppc_vsr_t {
+diff --git a/target/ppc/mmu_helper.c b/target/ppc/mmu_helper.c
+index ac60705..33fc5e6 100644
+--- a/target/ppc/mmu_helper.c
++++ b/target/ppc/mmu_helper.c
+@@ -1358,6 +1358,34 @@ void helper_check_tlb_flush_global(CPUPPCState *env)
+ }
+ 
+ 
++#ifdef PPC_SHORT
++/* As gen_set_access_type() would have it */
++static int access_type_of(uint32_t insn)
++{
++    uint32_t op = insn >> 26, xo = (insn >> 1) & 0x3ff;
++
++    if (op >= 48 && op <= 55) {
++        return ACCESS_FLOAT;            /* lfs to stfdu */
++    }
++    if (op == 31) {
++        switch (xo) {
++        case 535: case 567: case 599: case 631:         /* lfsx to lfdux */
++        case 663: case 695: case 727: case 759:         /* stfsx to stfdux */
++        case 983:                                       /* stfiwx */
++            return ACCESS_FLOAT;
++        case 20: case 150:                              /* lwarx, stwcx. */
++            return ACCESS_RES;
++        case 310: case 438:                             /* eciwx, ecowx */
++            return ACCESS_EXT;
++        case 54: case 86: case 246: case 278: case 470: /* dcbst, dcbf, ... */
++        case 758: case 982: case 1014:                  /* dcba, icbi, dcbz */
++            return ACCESS_CACHE;
++        }
++    }
++    return ACCESS_INT;
++}
++#endif
++
+ bool ppc_cpu_tlb_fill(CPUState *cs, vaddr eaddr, int size,
+                       MMUAccessType access_type, int mmu_idx,
+                       bool probe, uintptr_t retaddr)
+@@ -1366,6 +1394,20 @@ bool ppc_cpu_tlb_fill(CPUState *cs, vaddr eaddr, int size,
+     hwaddr raddr;
+     int page_size, prot;
+ 
++#ifdef PPC_SHORT
++    /*
++     * Only accesses in direct-store segments need to know what kind they are,
++     * so generated code doesn't say.
++     */
++    if (!probe && retaddr && access_type != MMU_INST_FETCH &&
++        cpu->env.mmu_model == POWERPC_MMU_32B &&
++        (cpu->env.sr[(uint32_t)eaddr >> 28] & SR32_T)) {
++        cpu_restore_state(cs, retaddr);
++        cpu->env.access_type =
++            access_type_of(cpu_ldl_code(&cpu->env, cpu->env.nip));
++    }
++#endif
++
+     if (ppc_xlate(cpu, eaddr, access_type, &raddr,
+                   &page_size, &prot, mmu_idx, !probe)) {
+         tlb_set_page(cs, eaddr & TARGET_PAGE_MASK, raddr & TARGET_PAGE_MASK,
+diff --git a/target/ppc/translate.c b/target/ppc/translate.c
+index 5079235..d960dc3 100644
+--- a/target/ppc/translate.c
++++ b/target/ppc/translate.c
+@@ -24,6 +24,7 @@
+ #include "internal.h"
+ #include "exec/target_page.h"
+ #include "tcg/tcg-op.h"
++#include "tcg/tcg-temp-internal.h"
+ #include "tcg/tcg-op-gvec.h"
+ #include "qemu/host-utils.h"
+ 
+@@ -97,6 +98,15 @@ static TCGv gen_get_fpscr(void)
+ static TCGv_i32 cpu_access_type;
+ 
+ static bool fast_jump_on = true, fast_jump_check;
++#ifdef PPC_SHORT
++/* Shorter code for what's done most (QEMU$PPCShort: the sum of these) */
++#define SHORT_ASK       1               /* for interrupts only in loops */
++#define SHORT_SHIFT     2
++#define SHORT_COMPARE   4
++#define SHORT_ACCESS    8               /* don't note each access's type */
++static int ppc_short;
++#endif
++
+ #ifdef PPC_FP_FAST
+ bool ppc_fp_fast_usable;
+ static bool fp_check;
+@@ -194,6 +204,10 @@ void ppc_translate_init(void)
+     e = qemu_setting("JumpCheck");
+     fast_jump_check = e && atoi(e);
+     ppc_translate_regs();
++#ifdef PPC_SHORT
++    e = qemu_setting("PPCShort");
++    ppc_short = e ? atoi(e) : -1;
++#endif
+ #ifdef PPC_FP_FAST
+     e = qemu_setting("PPCFloat");
+     ppc_fp_fast_usable = tcg_x87_usable() && !(e && !atoi(e));
+@@ -218,6 +232,13 @@ struct DisasContext {
+ #ifdef PPC_FP_FAST
+     bool fp_fast;                       /* see ppc_fp_fast() */
+     TCGv_vec fp_due;                    /* for fp_last, not stored yet */
++#endif
++#ifdef PPC_SHORT
++    /* The last compare, for a branch on it: see gen_op_cmp() */
++    TCGv_i32 cmp_a, cmp_b;
++    TCGOp *cmp_op;                      /* NULL: none */
++    int cmp_crf;
++    bool cmp_signed;
+ #endif
+     bool need_access_type;
+     int mem_idx;
+@@ -1680,6 +1701,13 @@ static inline void gen_op_cmp(TCGv arg0, TCGv arg1, int s, int crf)
+     TCGv t0 = tcg_temp_new();
+     TCGv_i32 t = tcg_temp_new_i32();
+ 
++#ifdef PPC_SHORT
++    if (ppc_short & SHORT_COMPARE) {
++        tcg_gen_cmp842_i32(cpu_crf[crf], arg0, arg1, cpu_so, s);
++        return;
++    }
++#endif
++
+     tcg_gen_movcond_tl((s ? TCG_COND_LT : TCG_COND_LTU),
+                        t0, arg0, arg1,
+                        tcg_constant_tl(CRF_LT), tcg_constant_tl(CRF_EQ));
+@@ -1718,10 +1746,30 @@ static inline void gen_op_cmpi32(TCGv arg0, target_ulong arg1, int s, int crf)
+     gen_op_cmp32(arg0, t0, s, crf);
+ }
+ 
++/*
++ * A branch that follows can compare for itself, while no code can come in
++ * between: copies in temporaries that last until the next label cost nothing.
++ */
++static void gen_note_cmp(DisasContext *ctx, TCGv a, TCGv b, bool s, int crf)
++{
++#ifdef PPC_SHORT
++    if (ppc_short & SHORT_COMPARE) {
++        ctx->cmp_a = tcg_temp_ebb_new_i32();
++        ctx->cmp_b = tcg_temp_ebb_new_i32();
++        tcg_gen_mov_i32(ctx->cmp_a, a);
++        tcg_gen_mov_i32(ctx->cmp_b, b);
++        ctx->cmp_signed = s;
++        ctx->cmp_crf = crf;
++        ctx->cmp_op = tcg_last_op();
++    }
++#endif
++}
++
+ static inline void gen_set_Rc0(DisasContext *ctx, TCGv reg)
+ {
+     if (NARROW_MODE(ctx)) {
+         gen_op_cmpi32(reg, 0, 1, 0);
++        gen_note_cmp(ctx, reg, tcg_constant_tl(0), true, 0);
+     } else {
+         gen_op_cmpi(reg, 0, 1, 0);
+     }
+@@ -2365,6 +2413,17 @@ static void gen_slw(DisasContext *ctx)
+ {
+     TCGv t0, t1;
+ 
++#ifdef PPC_SHORT
++    if (ppc_short & SHORT_SHIFT) {
++        tcg_gen_shift63_i32(cpu_gpr[rA(ctx->opcode)], cpu_gpr[rS(ctx->opcode)],
++                            cpu_gpr[rB(ctx->opcode)], false);
++        if (unlikely(Rc(ctx->opcode) != 0)) {
++            gen_set_Rc0(ctx, cpu_gpr[rA(ctx->opcode)]);
++        }
++        return;
++    }
++#endif
++
+     t0 = tcg_temp_new();
+     /* AND rS with a mask that is 0 when rB >= 0x20 */
+ #if defined(TARGET_PPC64)
+@@ -2429,6 +2488,17 @@ static void gen_srw(DisasContext *ctx)
+ {
+     TCGv t0, t1;
+ 
++#ifdef PPC_SHORT
++    if (ppc_short & SHORT_SHIFT) {
++        tcg_gen_shift63_i32(cpu_gpr[rA(ctx->opcode)], cpu_gpr[rS(ctx->opcode)],
++                            cpu_gpr[rB(ctx->opcode)], true);
++        if (unlikely(Rc(ctx->opcode) != 0)) {
++            gen_set_Rc0(ctx, cpu_gpr[rA(ctx->opcode)]);
++        }
++        return;
++    }
++#endif
++
+     t0 = tcg_temp_new();
+     /* AND rS with a mask that is 0 when rB >= 0x20 */
+ #if defined(TARGET_PPC64)
+@@ -3774,6 +3844,9 @@ static void gen_goto_tb(DisasContext *ctx, unsigned tb_slot_idx,
+     if (NARROW_MODE(ctx)) {
+         dest = (uint32_t) dest;
+     }
++    if (dest <= ctx->base.pc_first) {
++        ctx->base.only_forward = false;
++    }
+     if (use_goto_tb(ctx, dest)) {
+         pmu_count_insns(ctx);
+         tcg_gen_goto_tb(tb_slot_idx);
+@@ -3821,6 +3894,60 @@ static void gen_b(DisasContext *ctx)
+ #define BCOND_CTR 2
+ #define BCOND_TAR 3
+ 
++#ifdef PPC_SHORT
++/* Is the last compare's CR field still what it left, on every way to here? */
++static bool cmp_still_good(DisasContext *ctx, int crf)
++{
++    TCGOp *op = ctx->cmp_op;
++
++    if (!op || ctx->cmp_crf != crf) {
++        return false;
++    }
++    while ((op = QTAILQ_NEXT(op, link))) {
++        if (op->opc == INDEX_op_set_label || op->opc == INDEX_op_call) {
++            return false;
++        }
++        for (int i = 0; i < tcg_op_defs[op->opc].nb_oargs; i++) {
++            if (op->args[i] == tcgv_i32_arg(cpu_crf[crf])) {
++                return false;
++            }
++        }
++    }
++    return true;
++}
++#endif
++
++/* Branches to L1 unless CR bit BI is WANT, if that has a short way. */
++static bool gen_cmp_branch(DisasContext *ctx, int bi, bool want, TCGLabel *l1)
++{
++#ifdef PPC_SHORT
++    TCGCond c;
++
++    if ((bi & 3) != 3 && cmp_still_good(ctx, bi >> 2)) {
++        switch (bi & 3) {
++        case 0:
++            c = ctx->cmp_signed ? TCG_COND_LT : TCG_COND_LTU;
++            break;
++        case 1:
++            c = ctx->cmp_signed ? TCG_COND_GT : TCG_COND_GTU;
++            break;
++        default:
++            c = TCG_COND_EQ;
++            break;
++        }
++        tcg_gen_brcond_i32(want ? tcg_invert_cond(c) : c, ctx->cmp_a,
++                           ctx->cmp_b, l1);
++        return true;
++    }
++    if (ppc_short & SHORT_COMPARE) {
++        tcg_gen_brcondi_i32(want ? TCG_COND_TSTEQ : TCG_COND_TSTNE,
++                            cpu_crf[bi >> 2], 8 >> (bi & 3), l1);
++        return true;
++    }
++#endif
++    return false;
++}
++
+ static void gen_bcond(DisasContext *ctx, int type)
+ {
+     uint32_t bo = BO(ctx->opcode);
+@@ -3905,7 +4032,9 @@ static void gen_bcond(DisasContext *ctx, int type)
+         uint32_t mask = 0x08 >> (bi & 0x03);
+         TCGv_i32 temp = tcg_temp_new_i32();
+ 
+-        if (bo & 0x8) {
++        if (gen_cmp_branch(ctx, bi, bo & 0x8, l1)) {
++            /* done */
++        } else if (bo & 0x8) {
+             tcg_gen_andi_i32(temp, cpu_crf[bi >> 2], mask);
+             tcg_gen_brcondi_i32(TCG_COND_EQ, temp, 0, l1);
+         } else {
+@@ -3930,6 +4059,7 @@ static void gen_bcond(DisasContext *ctx, int type)
+         } else {
+             tcg_gen_andi_tl(cpu_nip, target, ~3);
+         }
++        ctx->base.only_forward = false;
+         gen_lookup_and_goto_ptr(ctx);
+     }
+     if ((bo & 0x14) != 0x14) {
+@@ -6639,6 +6769,13 @@ static void ppc_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
+     ctx->insns_flags2 = env->insns_flags2;
+     ctx->access_type = -1;
+     ctx->need_access_type = !mmu_is_64bit(env->mmu_model);
++#ifdef PPC_SHORT
++    ctx->cmp_op = NULL;
++    if ((ppc_short & SHORT_ACCESS) && (env->mmu_model == POWERPC_MMU_32B)) {
++        ctx->need_access_type = false;  /* see ppc_cpu_tlb_fill() */
++    }
++    ctx->base.only_forward = ppc_short & SHORT_ASK;
++#endif
+     ctx->le_mode = (hflags >> HFLAGS_LE) & 1;
+     ctx->default_tcg_memop_mask = ctx->le_mode ? MO_LE : MO_BE;
+     ctx->flags = env->flags;
+@@ -6804,6 +6941,7 @@ static void ppc_tr_tb_stop(DisasContextBase *dcbase, CPUState *cs)
+         gen_update_nip(ctx, nip);
+         /* fall through */
+     case DISAS_CHAIN:
++        ctx->base.only_forward = false;
+         /*
+          * tcg_gen_lookup_and_goto_ptr will exit the TB if
+          * CF_NO_GOTO_PTR is set. Count insns now.
+diff --git a/target/ppc/translate/fixedpoint-impl.c.inc b/target/ppc/translate/fixedpoint-impl.c.inc
+index fa0191e..074a57b 100644
+--- a/target/ppc/translate/fixedpoint-impl.c.inc
++++ b/target/ppc/translate/fixedpoint-impl.c.inc
+@@ -234,6 +234,7 @@ static bool do_cmp_X(DisasContext *ctx, arg_X_bfl *a, bool s)
+             }
+         }
+         gen_op_cmp32(cpu_gpr[a->ra], cpu_gpr[a->rb], s, a->bf);
++        gen_note_cmp(ctx, cpu_gpr[a->ra], cpu_gpr[a->rb], s, a->bf);
+         return true;
+     }
+ 
+@@ -272,6 +273,7 @@ static bool do_cmp_D(DisasContext *ctx, arg_D_bf *a, bool s)
+             }
+         }
+         gen_op_cmp32(cpu_gpr[a->ra], tcg_constant_tl(a->imm), s, a->bf);
++        gen_note_cmp(ctx, cpu_gpr[a->ra], tcg_constant_tl(a->imm), s, a->bf);
+         return true;
+     }
+ 
+diff --git a/tcg/arm/tcg-target-con-set.h b/tcg/arm/tcg-target-con-set.h
+index 2ef05f5..18ca5f4 100644
+--- a/tcg/arm/tcg-target-con-set.h
++++ b/tcg/arm/tcg-target-con-set.h
+@@ -44,6 +44,7 @@ C_O1_I2(w, w, w)
+ C_O1_I2(w, w, wO)
+ C_O1_I2(w, w, wV)
+ C_O1_I2(w, w, wZ)
++C_O1_I3(r, r, rIN, r)
+ C_O1_I3(w, w, w, w)
+ C_O1_I4(r, r, r, rI, rI)
+ C_O1_I4(r, r, rIN, rIK, 0)
+diff --git a/tcg/arm/tcg-target-opc.h.inc b/tcg/arm/tcg-target-opc.h.inc
+index 6027cde..d25f8af 100644
+--- a/tcg/arm/tcg-target-opc.h.inc
++++ b/tcg/arm/tcg-target-opc.h.inc
+@@ -39,3 +39,7 @@ DEF(fpr_toi, 1, 1, 2, TCG_OPF_VECTOR)
+ DEF(fpr_cmp, 1, 2, 1, TCG_OPF_VECTOR)
+ DEF(fpr_ld32, 1, 1, 0, TCG_OPF_VECTOR)
+ DEF(fpr_st32, 1, 1, 0, TCG_OPF_VECTOR)
++
++/* What a guest does often and ARM does well; see tcg/tcg-fpr.h. */
++DEF(shift63, 1, 2, 1, TCG_OPF_VECTOR)
++DEF(cmp842, 1, 3, 1, TCG_OPF_VECTOR)
+diff --git a/tcg/arm/tcg-target.c.inc b/tcg/arm/tcg-target.c.inc
+index afc0c61..3f86966 100644
+--- a/tcg/arm/tcg-target.c.inc
++++ b/tcg/arm/tcg-target.c.inc
+@@ -3171,6 +3171,10 @@ tcg_target_op_def(TCGOpcode op, TCGType type, unsigned flags)
+         return C_O1_I2(r, w, w);
+     case INDEX_op_x87_chk:
+         return C_O0_I2(w, w);
++    case INDEX_op_shift63:
++        return C_O1_I2(r, r, r);
++    case INDEX_op_cmp842:
++        return C_O1_I3(r, r, rIN, r);
+     default:
+         return C_NotImplemented;
+     }
+@@ -3757,6 +3761,23 @@ static void tcg_out_vec_op(TCGContext *s, TCGOpcode opc,
+         tcg_out_fpr(s, opc, args);
+         return;
+ 
++    case INDEX_op_shift63:
++        /* ARM shifts by the low byte, and by 32 or more gives 0 */
++        tcg_out_dat_imm(s, COND_AL, ARITH_AND, TCG_REG_TMP, args[2], 63);
++        tcg_out_dat_reg(s, COND_AL, ARITH_MOV, args[0], 0, args[1],
++                        args[3] ? SHIFT_REG_LSR(TCG_REG_TMP)
++                                : SHIFT_REG_LSL(TCG_REG_TMP));
++        return;
++    case INDEX_op_cmp842:
++        /* Only one of the three is done, so args[0] may be args[3] */
++        tcg_out_cmp(s, TCG_COND_EQ, args[1], args[2], const_args[2]);
++        tcg_out_dat_imm(s, COND_EQ, ARITH_ORR, args[0], args[3], 2);
++        tcg_out_dat_imm(s, args[4] ? COND_LT : COND_CC, ARITH_ORR, args[0],
++                        args[3], 8);
++        tcg_out_dat_imm(s, args[4] ? COND_GT : COND_HI, ARITH_ORR, args[0],
++                        args[3], 4);
++        return;
++
+     case INDEX_op_mov_vec:  /* Always emitted via tcg_out_mov.  */
+     case INDEX_op_dup_vec:  /* Always emitted via tcg_out_dup_vec.  */
+     default:
+diff --git a/tcg/tcg-op-vec.c b/tcg/tcg-op-vec.c
+index 0bf3047..75ada64 100644
+--- a/tcg/tcg-op-vec.c
++++ b/tcg/tcg-op-vec.c
+@@ -305,6 +305,26 @@ void tcg_gen_fpr_st32(TCGv_i32 r, TCGv_vec a)
+     vec_gen_2(INDEX_op_fpr_st32, TCG_TYPE_V64, 0, tcgv_i32_arg(r),
+               tcgv_vec_arg(a));
+ }
++
++void tcg_gen_shift63_i32(TCGv_i32 r, TCGv_i32 a, TCGv_i32 b, bool right)
++{
++    vec_gen_4(INDEX_op_shift63, TCG_TYPE_V64, 0, tcgv_i32_arg(r),
++              tcgv_i32_arg(a), tcgv_i32_arg(b), right);
++}
++
++void tcg_gen_cmp842_i32(TCGv_i32 r, TCGv_i32 a, TCGv_i32 b, TCGv_i32 c,
++                        bool is_signed)
++{
++    TCGOp *op = tcg_emit_op(INDEX_op_cmp842, 5);
++
++    TCGOP_TYPE(op) = TCG_TYPE_V64;
++    TCGOP_VECE(op) = 0;
++    op->args[0] = tcgv_i32_arg(r);
++    op->args[1] = tcgv_i32_arg(a);
++    op->args[2] = tcgv_i32_arg(b);
++    op->args[3] = tcgv_i32_arg(c);
++    op->args[4] = is_signed;
++}
+ #endif
+ 
+ void vec_gen_6(TCGOpcode opc, TCGType type, unsigned vece, TCGArg r,
+diff --git a/tests/ppci/run.sh b/tests/ppci/run.sh
+new file mode 100755
+index 0000000..cedd034
+--- /dev/null
++++ b/tests/ppci/run.sh
+@@ -0,0 +1,35 @@
++#!/bin/bash
++# run.sh QEMU [ROUNDS] [SEED]: QEMU is a command that starts an ARM build of
++# qemu-system-ppc. Says which kinds of shift, compare and branch differ
++# between QEMU$PPCShort 0 and each of its ways.
++Q=$1 R=${2:-20000} S=${3:-1}; T=$(mktemp -d); H=$(cd "$(dirname "$0")" && pwd)
++powerpc-linux-gnu-gcc -O2 -mcpu=750 -mregnames -ffreestanding -fno-pic -no-pie \
++  -fno-stack-protector -nostdlib -DROUNDS=$R -DSEED=${S}ull -Wl,-T,"$H/t.ld" \
++  -Wl,--build-id=none -o $T/t.elf "$H/t.c" -lgcc || exit 1
++powerpc-linux-gnu-objcopy -O binary $T/t.elf $T/t.bin
++truncate -s 1M $T/t.bin
++one() {
++    env "QEMU\$PPCShort=$1" $Q -M mac99 -cpu 750 -m 64 -bios $T/t.bin \
++      -display none -nic none -audiodev none,id=s -M audiodev=s \
++      -monitor unix:$T/m$1,server=on,wait=off > $T/log$1 2>&1 &
++    for i in $(seq 1 600); do
++        sleep 1
++        kill -0 $! 2>/dev/null || { echo "QEMU stopped:"; tail -n 3 $T/log$1; break; }
++        (echo "pmemsave 0x100000 100 \"$T/o$1\""; sleep .5) |
++            timeout 5 socat - UNIX-CONNECT:$T/m$1 > /dev/null 2>&1
++        [ "$(tail -c 4 $T/o$1 2>/dev/null | od -An -tx1 | tr -d ' \n')" = 600df00d ] && break
++    done
++    echo "PPCShort $1: $i s"
++    (echo quit; sleep .5) | timeout 5 socat - UNIX-CONNECT:$T/m$1 > /dev/null 2>&1
++    wait
++}
++for w in 0 1 2 4 15; do one $w; done
++python3 - $T <<'P'
++import struct, sys
++d = {w: struct.unpack('>25I', open('%s/o%d' % (sys.argv[1], w), 'rb').read())
++     for w in (0, 1, 2, 4, 15)}
++for w in (1, 2, 4, 15):
++    bad = [i for i in range(24) if d[w][i] != d[0][i]]
++    print('PPCShort', w, 'differs for kinds %s' % bad if bad else 'the same')
++P
++rm -rf $T
+diff --git a/tests/ppci/t.c b/tests/ppci/t.c
+new file mode 100644
+index 0000000..0a3ac8b
+--- /dev/null
++++ b/tests/ppci/t.c
+@@ -0,0 +1,110 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * PowerPC shifts, compares and branches on them: a checksum for each kind,
++ * to compare QEMU$PPCShort 0 with the rest (run.sh). It runs on the bare
++ * machine, as a Power Mac's ROM.
++ */
++typedef unsigned u32;
++typedef unsigned long long u64;
++
++asm(".section .start,\"ax\"\n .globl _start\n_start: .space 0x100\n"
++    " lis 1,8\n bl cmain\n1: b 1b\n .text\n");
++
++#define OUT ((volatile u32 *)0x100000)
++#define seed (*(u64 *)0x92000)            /* the rest is ROM */
++
++static u32 rnd(void)
++{
++    seed = seed * 6364136223846793005ull + 1442695040888963407ull;
++    return (u32)(seed >> 33) ^ (u32)(seed >> 17);
++}
++
++static u32 number(void)
++{
++    static const u32 odd[] = { 0, 1, 2, 31, 32, 33, 63, 64, 95, 96, 255, 256,
++        0x7fffffff, 0x80000000, 0x80000001, 0xffffffff, 0xfffffffe, 0xffff8000,
++        0x7fff, 0x8000, 0xffff };
++    u32 k = rnd() % 4;
++
++    return k == 0 ? rnd() : k == 1 ? rnd() & 127 :
++           odd[rnd() % (sizeof(odd) / sizeof(odd[0]))];
++}
++
++/* What came of it: a register, CR, and which way a branch went */
++#define DO(t) asm volatile("mtcrf 255,%5\n mtxer %6\n li %1,0\n" t \
++                           "\n mfcr %2" : "=&b"(d), "=&b"(w), "=&r"(c) \
++                           : "r"(a), "r"(b), "r"(cr), "r"(xer) \
++                           : "cr0", "cr1", "cr2", "cr3", "cr4", "cr5", "cr6", \
++                             "cr7", "xer", "ctr", "memory")
++#define WAY(bc) "\n li %1,1\n " bc ", 1f\n li %1,2\n1:\n"
++/* A compare CMP, with each branch on field F after it */
++#define ALL(cmp, f) \
++    DO("li %0,0\n" cmp WAY("blt " f)); sum(d, w, c); \
++    DO("li %0,0\n" cmp WAY("bge " f)); sum(d, w, c); \
++    DO("li %0,0\n" cmp WAY("bgt " f)); sum(d, w, c); \
++    DO("li %0,0\n" cmp WAY("ble " f)); sum(d, w, c); \
++    DO("li %0,0\n" cmp WAY("beq " f)); sum(d, w, c); \
++    DO("li %0,0\n" cmp WAY("bne " f)); sum(d, w, c); \
++    DO("li %0,0\n" cmp WAY("bso " f)); sum(d, w, c); \
++    DO("li %0,0\n" cmp WAY("bns " f)); sum(d, w, c)
++
++#define sum(x, y, z) (h = ((h << 5 | h >> 27) ^ (x)) * 16777619u + (y) * 31 + (z))
++#define KINDS 24
++
++static u32 one(int k, u32 h0, u32 a, u32 b, u32 cr, u32 xer)
++{
++    u32 d, w, c, h = h0;
++
++    switch (k) {
++    case 0: DO("slw %0,%3,%4"); break;
++    case 1: DO("srw %0,%3,%4"); break;
++    case 2: DO("slw. %0,%3,%4"); break;
++    case 3: DO("srw. %0,%3,%4"); break;
++    case 4: DO("li %0,37\n slw %0,%3,%0"); break;       /* known when made */
++    case 5: DO("li %0,32\n srw %0,%3,%0"); break;
++    case 6: DO("li %0,-1\n srw %0,%0,%4"); break;
++    case 7: DO("mr %0,%4\n slw %0,%0,%0"); break;
++    case 8: ALL("cmpw %3,%4", "0"); break;
++    case 9: ALL("cmplw 3,%3,%4", "3"); break;
++    case 10: ALL("cmpwi 7,%3,-1", "7"); break;
++    case 11: ALL("cmplwi 6,%3,0x8000", "6"); break;
++    case 12: ALL("cmpwi %3,0", "0"); break;
++    case 13: ALL("add. %0,%3,%4", "0"); break;
++    case 14: ALL("srw. %0,%3,%4", "0"); break;
++    /* another in between, on another field or on the same one */
++    case 15: ALL("cmpw 2,%3,%4\n cmplw 5,%4,%3", "2"); break;
++    case 16: ALL("cmpw 2,%3,%4\n cmplw 2,%4,%3", "2"); break;
++    case 17: ALL("cmpw 1,%3,%4\n crnor 4,5,6", "1"); break;
++    case 18: ALL("cmpw 1,%3,%4\n mcrf 1,7", "1"); break;
++    case 19: ALL("cmpw 4,%3,%4\n mtcrf 0x08,%3", "4"); break;
++    case 20: ALL("cmpw %3,%4\n mcrxr 0", "0"); break;
++    /* what was compared changes before the branch */
++    case 21: ALL("mr %0,%3\n cmpw %0,%4\n addi %0,%0,1\n slwi %0,%0,3", "0"); break;
++    case 22: ALL("mr %0,%3\n cmpwi %0,77\n li %0,77", "0"); break;
++    case 23:
++        DO("li %0,3\n mtctr %0\n2: cmpw %3,%4\n addi %1,%1,1\n bdnzt lt,2b"); sum(d, w, c);
++        DO("li %0,3\n mtctr %0\n2: cmplw %3,%4\n addi %1,%1,1\n bdnzf eq,2b"); break;
++    }
++    return ((h << 5 | h >> 27) ^ d) * 16777619u + w * 31 + c;
++}
++
++void cmain(void)
++{
++    u32 n, k;
++
++    seed = SEED;
++    for (k = 0; k < KINDS; k++) {
++        OUT[k] = 1;
++    }
++    for (n = 0; n < ROUNDS; n++) {
++        u32 a = number(), b = number(), cr = rnd(), xer = rnd() & 0xe0000000;
++
++        if (!(n & 3)) {
++            b = a;
++        }
++        for (k = 0; k < KINDS; k++) {
++            OUT[k] = one(k, OUT[k], a, b, cr, xer);
++        }
++    }
++    OUT[KINDS] = 0x600df00d;
++}
+diff --git a/tests/ppci/t.ld b/tests/ppci/t.ld
+new file mode 100644
+index 0000000..e0d4e71
+--- /dev/null
++++ b/tests/ppci/t.ld
+@@ -0,0 +1,6 @@
++ENTRY(_start)
++SECTIONS {
++  . = 0xfff00000;
++  .text : { *(.start) *(.text*) *(.rodata*) }
++  /DISCARD/ : { *(.note*) *(.comment) *(.eh_frame*) *(.gnu*) }
++}

@@ -1,0 +1,25 @@
+From 0c22b870fabdd3274ea38b4ba03438516875dcd0 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 21:40:02 +0000
+Subject: [PATCH] hw/display/d3d: say how long the Mac waited
+
+---
+ hw/display/d3d/mac.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/hw/display/d3d/mac.c b/hw/display/d3d/mac.c
+index 6febb79..3e6bdab 100644
+--- a/hw/display/d3d/mac.c
++++ b/hw/display/d3d/mac.c
+@@ -636,8 +636,9 @@ static void drawn(void *opaque)
+     if (qemu_setting("VoodooTimes") && t - s->said > 10000) {
+         d3g_flips = s->pictures;
+         d3g_statistics(b, sizeof b, t - s->said);
+-        info_report("d3d: %s; %.1f ms converting", b, s->us_convert / 1000.0 / MAX(s->pictures, 1));
+-        s->pictures = s->us_convert = 0;
++        info_report("d3d: %s; %.1f ms converting, %.1f ms the Mac waited", b,
++                    s->us_convert / 1000.0 / MAX(s->pictures, 1), s->us_wait / 1000.0 / MAX(s->pictures, 1));
++        s->pictures = s->us_convert = s->us_wait = 0;
+         s->said = t;
+     }
+ }

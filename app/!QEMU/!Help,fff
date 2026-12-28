@@ -46,8 +46,9 @@ While a PC is on
               back and opens the menu.
   Keyboard    goes to the PC while the window has the input focus.
   Shift-F11   full screen and back.
-  CD, floppy  drop an ISO or a floppy image on the window. Eject is on the
-              menu. Hard discs are only changed in Choices.
+  CD, floppy  drop an ISO or a floppy image on the window or the icon. The
+              menu has the last eight of each, and Eject. Hard discs are only
+              changed in Choices.
   Close       hides the window, and the PC keeps running. Click its icon to
               see it again.
   Switch off  on the menu, or Quit on the icon's: as if at the wall. Shut it

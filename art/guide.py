@@ -100,11 +100,11 @@ ch('Installing a system',
  fig('install-floppy','The FreeDOS floppy\'s first screen','The floppy tells you what to type.'),
  steps('Type <code>FDISK /AUTO</code> and press Return.','Press Menu, choose <b>Reset...</b>, then <b>Reset</b>. The computer starts from the floppy again.','Type <code>FORMAT C: /S</code> and press Return. Type <code>YES</code>. Press Return again when it asks for a label.'),
  h('3. Run Setup'),
- p('Type <code>D:\\WIN95\\SETUP /IS</code> and press Return. Then follow the instructions. Most questions only need <b>Next</b>, but:'),
+ p('Type <code>WIN95</code> and press Return (an older floppy has you type <code>D:\\WIN95\\SETUP /IS</code>). Then follow the instructions. Most questions only need <b>Next</b>, but:'),
  ul('<b>Analyzing Your Computer:</b> tick the CD-ROM drive, network adapter and sound card. The bar can stop for half a minute at a time.','<b>Startup Disk:</b> choose <b>No</b>. Making one failed when it was tried, and it would wipe the floppy image.'),
  fig('install-setup','Setup looking at the hardware','Setup looks at the computer\'s hardware.'),
  fig('install-copying','Setup copying files','Copying the files takes about six minutes.'),
- p('When it says <b>Finishing Setup</b>, press Menu and choose <b>Eject</b>, then <b>Floppy</b>. Then click <b>Finish</b>. If Setup says there\'s still a floppy in the drive, just click <b>OK</b>.'),
+ p('When it says <b>Finishing Setup</b>, press Menu and choose <b>Floppy</b>, then <b>Eject</b>. Then click <b>Finish</b>. If Setup says there\'s still a floppy in the drive, just click <b>OK</b>.'),
  fig('install-eject','Ejecting the floppy','Take the floppy out before the computer restarts.'),
  h('4. Windows starts'),
  p('Windows sets itself up, asks for your time zone and offers to add a printer (choose <b>Cancel</b>). It restarts by itself once or twice. Some versions then install Internet Explorer.'),
@@ -138,7 +138,7 @@ ch('Using the computer',
  table(['Item','What it does'],[
   ['Full screen','Fills the screen, or goes back to a window.'],
   ['Size','How large the screen is shown in the window.'],
-  ['Eject','Takes out the CD or the floppy.'],
+  ['CD, Floppy','<b>Eject</b> takes it out. Below that are the last eight images that were in the drive: click one to put it in.'],
   ['Send Ctrl-Alt-Delete','Presses those keys on the computer.'],
   ['Pause','Stops the computer until you choose it again. Its clock stops too.'],
   ['Press power button','Presses its power button. Later systems shut themselves down; Windows 95 takes no notice.'],
@@ -161,7 +161,7 @@ ch('Size and full screen',
 
 part('part3','Part III: Doing More','CDs, sound, the network and games',[
 ch('CDs and floppies',
- p('While a computer is on, drop an ISO or a floppy image on its window to put it in the drive. Choose <b>Eject</b> from the menu to take it out. The computer notices as if you\'d changed a real disc.',
+ p('While a computer is on, drop an ISO or a floppy image on its window or its icon to put it in the drive. After that it\'s in the menu too, under <b>CD</b> or <b>Floppy</b>, with <b>Eject</b> to take it out. The computer notices as if you\'d changed a real disc.',
    'You can also set them in Choices, so that they\'re in the drives when it starts.'),
  box('rem','Hard discs can\'t be changed while the computer is on. Set them in Choices.'),
  h('Getting files into the computer'),
@@ -262,7 +262,7 @@ ch('Ten things for experienced users',
 
 appendix='''<h2 class="part" id="appA">Appendix: keys, mouse and menus</h2>
 
-'''+h('In a computer\'s window')+table(['Do this','And'],[['Select','Gives the computer the pointer'],['Menu','Takes the pointer back and opens the menu'],['<kbd>Shift</kbd>+<kbd>F11</kbd>','Full screen and back'],['Drop an ISO or floppy image on it','Puts it in the drive'],['Close','Hides the window; the computer keeps running']])+h('On the icon bar')+table(['Do this','And'],[['Select on the plain QEMU icon','Opens Choices'],['Select on a computer\'s icon','Shows its window'],['Menu on either','Opens its menu']])+h('Menus')+table(['Menu','Items'],[['QEMU\'s icon','Info, Help..., User guide, Start, Choices..., Quit'],['A computer\'s icon','Info, Help..., User guide, Choices..., Quit'],['A computer\'s window','Full screen, Size, Eject, Send Ctrl-Alt-Delete, Pause, Press power button, Reset..., Switch off...']])+h('In Choices')+table(['Key','Does'],[['<kbd>Return</kbd>','Start'],['<kbd>Escape</kbd>','Cancel']])+'''
+'''+h('In a computer\'s window')+table(['Do this','And'],[['Select','Gives the computer the pointer'],['Menu','Takes the pointer back and opens the menu'],['<kbd>Shift</kbd>+<kbd>F11</kbd>','Full screen and back'],['Drop an ISO or floppy image on it','Puts it in the drive'],['Close','Hides the window; the computer keeps running']])+h('On the icon bar')+table(['Do this','And'],[['Select on the plain QEMU icon','Opens Choices'],['Select on a computer\'s icon','Shows its window'],['Menu on either','Opens its menu']])+h('Menus')+table(['Menu','Items'],[['QEMU\'s icon','Info, Help..., User guide, Start, Choices..., Quit'],['A computer\'s icon','Info, Help..., User guide, Choices..., Quit'],['A computer\'s window','Full screen, Size, CD, Floppy, Send Ctrl-Alt-Delete, Pause, Press power button, Reset..., Switch off...']])+h('In Choices')+table(['Key','Does'],[['<kbd>Return</kbd>','Start'],['<kbd>Escape</kbd>','Cancel']])+'''
 <p class="small">QEMU is by Fabrice Bellard and the QEMU team. The RISC OS port, the Choices window, the RISC3D GFX card and the 3dfx card\'s OpenGL drawing are &copy; 2026 Andrew Youll; written with Claude as a coding assistant. Windows, Internet Explorer and Age of Empires are Microsoft\'s, Populous is Electronic Arts\', and 3dfx and Voodoo were 3dfx Interactive\'s. They\'re shown here running on QEMU, and none is supplied with it.</p>'''
 
 intro=p('QEMU lets your RISC OS computer be a PC as well. Windows 95 and the games and programs of its time run in a window on your desktop, beside everything else.','You don\'t need to know how PCs work inside. If you can drag a file and follow a set-up program, you can use it.')+h('About this guide')+p('The guide comes with QEMU: choose <b>User guide</b> from the menu on its icon bar icon, and it opens in your web browser. The file is <code>!QEMU.Guide.index/html</code>, if you\'d rather open it yourself.','You don\'t need to read it in order. If you already have a disc image with Windows on it, read %s and then go to %s.'%(C(3),C(5)),'The pictures are of QEMU on a Raspberry Pi 4 and an ARMX6.')+h('This is a beta')+p('This is the second public version, beta 2. It has only been used in earnest with Windows 95, on those two machines. Where something hasn\'t been tried, this guide says so.')+h('What we assume you know')+p('The three mouse buttons (<b>Select</b> on the left, <b>Menu</b> in the middle, <b>Adjust</b> on the right), how to drag files, and that you have your own copy of the system you want to run.')+h('The boxes in this guide')+box('tip','A quicker or easier way to do something.')+box('rem','Worth keeping in mind.')+box('warn','Get this wrong and you could lose work.')+box('tech','How it works underneath. You can skip these.')+box('try','A short exercise to do as you read.')
