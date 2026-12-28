@@ -1,0 +1,120 @@
+From c5371fe0a84e5efdca325b9be2c26759f9a84846 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 22:23:29 +0000
+Subject: [PATCH] RISC OS: give the desktop its turns when a PC keeps the main
+ loop busy
+
+Our poll word comes before everything else in the desktop. A DOS PC on an
+ARMX6 had the main loop send over a thousand SWIs a second, which set it
+again before each of our polls, and nobody else had a turn: the desktop's
+clock stood still, and clicks weren't seen. Poll without it every 2 cs.
+
+Don't look at files again if nothing has been signalled since the last look
+found nothing. And give the pointer back if the input focus has gone, as
+nothing would see the Menu button.
+---
+ ui/riscos.c       | 24 ++++++++++++++++++++----
+ util/qemu-timer.c | 34 +++++++++++++++++++++++++++++++++-
+ 2 files changed, 53 insertions(+), 5 deletions(-)
+
+diff --git a/ui/riscos.c b/ui/riscos.c
+index 346b633..8c3e2dc 100644
+--- a/ui/riscos.c
++++ b/ui/riscos.c
+@@ -1649,7 +1649,7 @@ static void find_mwc(void)
+ int riscos_ui_main(bool workers, bool (*ended)(int *status))
+ {
+     static int b[64];
+-    unsigned t_idle = time_cs(), t_log = t_idle;
++    unsigned t_idle = time_cs(), t_log = t_idle, t_others = t_idle;
+     int status = 0;
+ 
+     ran = true;
+@@ -1683,9 +1683,22 @@ int riscos_ui_main(bool workers, bool (*ended)(int *status))
+             wait = 0;
+         }
+         if (pollword) {
+-            e = _swix(Wimp_PollIdle, _INR(0, 3) | _OUT(0), 3 << 22, b,
+-                      time_cs() + wait, pollword, &reason);
+-            *pollword = 0;
++            /*
++             * Our poll word comes before everything else in the desktop. A PC
++             * whose timers keep the main loop sending SWIs could set it again
++             * before each of our polls, and then nobody else had a turn: the
++             * clock stood still, and clicks weren't seen. So every 2 cs we
++             * poll without it, once round everybody. The SWIs that can't wait
++             * for our turn are served in callbacks meanwhile.
++             */
++            if (time_cs() - t_others >= 2) {
++                e = _swix(Wimp_Poll, _INR(0, 1) | _OUT(0), 0, b, &reason);
++                t_others = time_cs();
++            } else {
++                e = _swix(Wimp_PollIdle, _INR(0, 3) | _OUT(0), 3 << 22, b,
++                          time_cs() + wait, pollword, &reason);
++                *pollword = 0;
++            }
+         } else {
+             e = _swix(Wimp_PollIdle, _INR(0, 2) | _OUT(0), 0, b,
+                       time_cs() + wait, &reason);
+@@ -1699,6 +1712,9 @@ int riscos_ui_main(bool workers, bool (*ended)(int *status))
+             event(reason, b);
+         }
+         focus = !closed && have_focus();
++        if (captured && !focus) {
++            release_mouse();        /* or nothing would see the Menu button */
++        }
+         if (focus && !paused) {
+             scan_keys();
+         }
+diff --git a/util/qemu-timer.c b/util/qemu-timer.c
+index e3a69a4..00e0333 100644
+--- a/util/qemu-timer.c
++++ b/util/qemu-timer.c
+@@ -374,6 +374,38 @@ void qemu_poll_let_go(void)
+     }
+ }
+ 
++/*
++ * Looking costs SWIs for each file, and a guest's timers can bring the main
++ * loop here a thousand times a second. Nothing can be new if no notifier has
++ * been signalled since the last look found nothing, except what would be
++ * looked for only every 10 ms anyway (1 ms with traffic on the sockets).
++ */
++static int look(GPollFD *fds, guint nfds, unsigned seen, int64_t now)
++{
++    static __thread unsigned last_seen, last_which;
++    static __thread int64_t last_look;
++    static __thread bool nothing;
++    unsigned which = nfds;
++    int i, r;
++
++    for (i = 0; i < nfds; i++) {
++        which = which * 31 + fds[i].fd * 64 + fds[i].events;
++    }
++    if (nothing && seen == last_seen && which == last_which &&
++        now - last_look < (now < sockets_until ? SCALE_MS : 10 * SCALE_MS)) {
++        for (i = 0; i < nfds; i++) {
++            fds[i].revents = 0;
++        }
++        return 0;
++    }
++    r = g_poll(fds, nfds, 0);
++    nothing = r == 0;
++    last_seen = seen;
++    last_which = which;
++    last_look = now;
++    return r;
++}
++
+ static int riscos_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
+ {
+     int64_t now = get_clock();
+@@ -387,7 +419,7 @@ static int riscos_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
+         pthread_mutex_lock(&kick_lock);
+         seen = kick_count;
+         pthread_mutex_unlock(&kick_lock);
+-        r = g_poll(fds, nfds, 0);
++        r = look(fds, nfds, seen, get_clock());
+         now = get_clock();
+         if (r != 0 || now >= end) {
+             return r;
