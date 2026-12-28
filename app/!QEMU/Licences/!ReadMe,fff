@@ -23,11 +23,13 @@ Front (the Choices window) is GPL 2 or later, (C) 2026 Andrew Youll, with
 UnixLib in it.
 PThrTicker (PThreadTicker) is part of UnixLib.
 
-The files in "bios" run inside the emulated PC:
+The files in "bios" run inside the emulated computer:
 bios-256k             SeaBIOS 1.17.0 with one correction, LGPL 3: LGPL3 and
                       GPL3
 vgabios-...           SeaVGABIOS, from SeaBIOS: the same
 kvmvapic, linuxboot   parts of QEMU, GPL 2
+openbios-ppc          OpenBIOS with one addition, GPL 2: ../COPYING
+qemu_vga.ndrv         QemuMacDrivers, as it comes with QEMU
 
 Drivers.RISC3DGFX is a floppy disc with the RISC3D GFX card's driver for
 Windows 95 and 98: MIT, (C) 2026 Andrew Youll, with VMDISP9x in it (also MIT;

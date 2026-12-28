@@ -1,0 +1,589 @@
+From e9f680ed5886975c7e24f76371245f6ea7764705 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 13:25:36 +0000
+Subject: [PATCH 55/56] hw/audio: Screamer, the Power Mac's sound
+
+Mac OS 9 plays through it with its own driver. The registers follow Mark
+Cave-Ayland's screamer.c of 2016 (MIT); its samples go through a FIFO, so a
+DMA command ends as it's taken and there are no gaps between them. Nothing
+is recorded. The machine's audiodev option says where it plays. OpenBIOS
+must say it's there: openbios/ in the port has the change.
+
+In Choices the sound card works for a Mac too.
+---
+ hw/audio/Kconfig              |   3 +
+ hw/audio/meson.build          |   1 +
+ hw/audio/screamer.c           | 297 ++++++++++++++++++++++++++++++++++
+ hw/misc/macio/macio.c         |  16 ++
+ hw/ppc/Kconfig                |   1 +
+ hw/ppc/mac_newworld.c         |   7 +
+ include/hw/audio/screamer.h   |  41 +++++
+ include/hw/misc/macio/macio.h |   5 +
+ ui/riscos-front/front.c       |   8 +-
+ ui/riscos-front/machine.c     |  17 +-
+ 10 files changed, 388 insertions(+), 8 deletions(-)
+ create mode 100644 hw/audio/screamer.c
+ create mode 100644 include/hw/audio/screamer.h
+
+diff --git a/hw/audio/Kconfig b/hw/audio/Kconfig
+index daf060e..7d7a3cf 100644
+--- a/hw/audio/Kconfig
++++ b/hw/audio/Kconfig
+@@ -51,6 +51,9 @@ config CS4231
+ config ASC
+     bool
+ 
++config SCREAMER
++    bool
++
+ config VIRTIO_SND
+     bool
+     default y
+diff --git a/hw/audio/meson.build b/hw/audio/meson.build
+index 2154cbd..39314d5 100644
+--- a/hw/audio/meson.build
++++ b/hw/audio/meson.build
+@@ -11,6 +11,7 @@ system_ss.add(when: 'CONFIG_MARVELL_88W8618', if_true: files('marvell_88w8618.c'
+ system_ss.add(when: 'CONFIG_PCSPK', if_true: files('pcspk.c'))
+ system_ss.add(when: 'CONFIG_PL041', if_true: files('pl041.c', 'lm4549.c'))
+ system_ss.add(when: 'CONFIG_SB16', if_true: files('sb16.c'))
++system_ss.add(when: 'CONFIG_SCREAMER', if_true: files('screamer.c'))
+ system_ss.add(when: 'CONFIG_VT82C686', if_true: files('via-ac97.c'))
+ system_ss.add(when: 'CONFIG_WM8750', if_true: files('wm8750.c'))
+ system_ss.add(when: ['CONFIG_VIRTIO_SND', 'CONFIG_VIRTIO'], if_true: files('virtio-snd.c'))
+diff --git a/hw/audio/screamer.c b/hw/audio/screamer.c
+new file mode 100644
+index 0000000..e677525
+--- /dev/null
++++ b/hw/audio/screamer.c
+@@ -0,0 +1,297 @@
++/*
++ * Power Mac "Screamer" (AWACS) sound
++ *
++ * The registers and the DMA for recording follow Mark Cave-Ayland's screamer.c:
++ * Copyright (c) 2016 Mark Cave-Ayland
++ * The rest:
++ * Copyright (c) 2026 Andrew Youll
++ *
++ * SPDX-License-Identifier: MIT
++ *
++ * A DMA command ends when its last sample has gone into the FIFO here, and the
++ * FIFO empties at the rate the sound is played: that's the clock Mac OS goes
++ * by.  Nothing is recorded.
++ */
++
++#include "qemu/osdep.h"
++#include "hw/audio/screamer.h"
++#include "hw/irq.h"
++#include "hw/qdev-properties.h"
++#include "migration/vmstate.h"
++#include "qapi/error.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "system/dma.h"
++
++enum { SND_CTRL, CODEC_CTRL, CODEC_STAT, CLIP_COUNT, BYTE_SWAP, FRAME_COUNT };
++
++#define CODEC_CTRL_BUSY             (1 << 24)
++#define CODEC_CTRL1_RECALIBRATE     0x4
++#define CODEC_CTRL1_MUTE            0x80
++
++#define CODEC_STAT_CRYSTAL          0x100
++#define CODEC_STAT_SCREAMER         0x3000
++#define CODEC_STAT_VALID            (1 << 22)
++
++static void screamer_fill(ScreamerState *s)
++{
++    if (s->filling) {
++        return;                         /* from io->dma_end() below */
++    }
++    s->filling = true;
++    while (s->io && s->count < SCREAMER_FIFO) {
++        DBDMA_io *io = s->io;
++        uint32_t wpos = (s->rpos + s->count) % SCREAMER_FIFO;
++        uint32_t n = MIN(SCREAMER_FIFO - s->count, SCREAMER_FIFO - wpos);
++
++        n = MIN(n, io->len);
++        dma_memory_read(&address_space_memory, io->addr, &s->fifo[wpos], n,
++                        MEMTXATTRS_UNSPECIFIED);
++        s->count += n;
++        io->addr += n;
++        io->len -= n;
++        if (!io->len) {
++            s->io = NULL;
++            io->dma_end(io);            /* may start the next command */
++        }
++    }
++    s->filling = false;
++}
++
++static void screamer_play(void *opaque, int avail)
++{
++    ScreamerState *s = opaque;
++
++    while (avail > 0) {
++        size_t n;
++
++        screamer_fill(s);
++        n = MIN(MIN(s->count, SCREAMER_FIFO - s->rpos), (uint32_t)avail) & ~3;
++        if (n) {
++            n = AUD_write(s->voice, &s->fifo[s->rpos], n);
++        }
++        if (!n) {
++            break;
++        }
++        s->rpos = (s->rpos + n) % SCREAMER_FIFO;
++        s->count -= n;
++        s->regs[FRAME_COUNT] += n / 4;
++        avail -= n;
++    }
++    screamer_fill(s);
++}
++
++static void screamer_tx(DBDMA_io *io)
++{
++    ScreamerState *s = io->opaque;
++
++    s->io = io;
++    screamer_fill(s);
++}
++
++/* The channel is being stopped or flushed: say how far it got */
++static void screamer_say_residue(DBDMA_io *io)
++{
++    DBDMA_channel *ch = io->channel;
++    dbdma_cmd *current = &ch->current;
++
++    switch (le16_to_cpu(current->command) & COMMAND_MASK) {
++    case OUTPUT_MORE:
++    case OUTPUT_LAST:
++    case INPUT_MORE:
++    case INPUT_LAST:
++        current->xfer_status = cpu_to_le16(ch->regs[DBDMA_STATUS]);
++        current->res_count = cpu_to_le16(io->len);
++        dma_memory_write(&address_space_memory, ch->regs[DBDMA_CMDPTR_LO],
++                         current, sizeof(*current), MEMTXATTRS_UNSPECIFIED);
++        break;
++    }
++}
++
++static void screamer_tx_flush(DBDMA_io *io)
++{
++    ScreamerState *s = io->opaque;
++    DBDMA_channel *ch = io->channel;
++
++    screamer_say_residue(io);
++    if (!(ch->regs[DBDMA_STATUS] & FLUSH) && s->io) {
++        s->io = NULL;                   /* stopped: it won't be finished */
++        io->processing = false;
++    }
++}
++
++static void screamer_rx(DBDMA_io *io)
++{
++    DBDMA_channel *ch = io->channel;
++
++    /* Mac OS 9 freezes if this goes on */
++    ch->regs[DBDMA_STATUS] = 0;
++    io->dma_end(io);
++}
++
++void screamer_register_dma(ScreamerState *s, DBDMAState *dbdma,
++                           int txchannel, int rxchannel)
++{
++    DBDMA_register_channel(dbdma, txchannel, s->tx_irq, screamer_tx,
++                           screamer_tx_flush, s);
++    DBDMA_register_channel(dbdma, rxchannel, s->rx_irq, screamer_rx,
++                           screamer_say_residue, s);
++}
++
++static void screamer_volume(ScreamerState *s)
++{
++    uint8_t left = s->codec[4] & 0xf, right = (s->codec[4] >> 6) & 0xf;
++
++    if (s->voice) {                     /* 15 steps down, 0 the loudest */
++        AUD_set_volume_out_lr(s->voice, s->codec[1] & CODEC_CTRL1_MUTE,
++                              (15 - left) * 17, (15 - right) * 17);
++    }
++}
++
++static void screamer_open(ScreamerState *s)
++{
++    static const uint16_t rates[] = {
++        44100, 29400, 22050, 17640, 14700, 11025, 8820, 7350
++    };
++    struct audsettings as = {
++        .freq = rates[(s->regs[SND_CTRL] >> 8) & 7],
++        .nchannels = 2,
++        .fmt = AUDIO_FORMAT_S16,
++        .endianness = !s->regs[BYTE_SWAP],
++    };
++
++    s->voice = AUD_open_out(s->audio_be, s->voice, "screamer", s,
++                            screamer_play, &as);
++    if (s->voice) {
++        AUD_set_active_out(s->voice, true);
++        screamer_volume(s);
++    }
++}
++
++static uint64_t screamer_read(void *opaque, hwaddr addr, unsigned size)
++{
++    ScreamerState *s = opaque;
++
++    addr >>= 4;
++    switch (addr) {
++    case CODEC_CTRL:
++        return s->regs[addr] & ~CODEC_CTRL_BUSY;
++    case CODEC_STAT:
++        if (s->codec[7] & 1) {          /* reading a codec register back */
++            return s->codec[(s->codec[7] >> 1) & 7] << 4;
++        }
++        return (s->regs[addr] & ~0xff00) | CODEC_STAT_CRYSTAL |
++               CODEC_STAT_SCREAMER | CODEC_STAT_VALID;
++    case SND_CTRL:
++    case CLIP_COUNT:
++    case BYTE_SWAP:
++    case FRAME_COUNT:
++        return s->regs[addr];
++    }
++    qemu_log_mask(LOG_UNIMP, "screamer: read of register %d\n", (int)addr);
++    return 0;
++}
++
++static void screamer_write(void *opaque, hwaddr addr, uint64_t val,
++                           unsigned size)
++{
++    ScreamerState *s = opaque;
++    uint32_t old;
++    int reg;
++
++    addr >>= 4;
++    switch (addr) {
++    case SND_CTRL:
++    case BYTE_SWAP:
++        old = s->regs[addr];
++        s->regs[addr] = val;
++        if (addr == BYTE_SWAP ? !old != !val : (old ^ val) & 0x700) {
++            screamer_open(s);
++        }
++        break;
++    case CODEC_CTRL:
++        s->regs[addr] = val;
++        reg = (val >> 12) & 7;
++        s->codec[reg] = val & 0xfff;
++        if (reg == 1) {
++            s->codec[reg] &= ~CODEC_CTRL1_RECALIBRATE;
++        }
++        if (reg == 1 || reg == 4) {
++            screamer_volume(s);
++        }
++        break;
++    case CODEC_STAT:
++    case CLIP_COUNT:
++    case FRAME_COUNT:
++        s->regs[addr] = val;
++        break;
++    default:
++        qemu_log_mask(LOG_UNIMP, "screamer: write of %x to register %d\n",
++                      (unsigned)val, (int)addr);
++    }
++}
++
++static const MemoryRegionOps screamer_ops = {
++    .read = screamer_read,
++    .write = screamer_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static void screamer_reset(DeviceState *dev)
++{
++    ScreamerState *s = SCREAMER(dev);
++
++    memset(s->regs, 0, sizeof(s->regs));
++    memset(s->codec, 0, sizeof(s->codec));
++    s->rpos = s->count = 0;
++    s->io = NULL;
++    screamer_open(s);
++}
++
++static void screamer_realize(DeviceState *dev, Error **errp)
++{
++    ScreamerState *s = SCREAMER(dev);
++
++    AUD_backend_check(&s->audio_be, errp);
++}
++
++static void screamer_init(Object *obj)
++{
++    SysBusDevice *d = SYS_BUS_DEVICE(obj);
++    ScreamerState *s = SCREAMER(obj);
++
++    memory_region_init_io(&s->mem, obj, &screamer_ops, s, "screamer", 0x1000);
++    sysbus_init_mmio(d, &s->mem);
++    sysbus_init_irq(d, &s->irq);
++    sysbus_init_irq(d, &s->tx_irq);
++    sysbus_init_irq(d, &s->rx_irq);
++}
++
++static const Property screamer_properties[] = {
++    DEFINE_AUDIO_PROPERTIES(ScreamerState, audio_be),
++};
++
++static void screamer_class_init(ObjectClass *oc, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(oc);
++
++    dc->realize = screamer_realize;
++    dc->desc = "Power Mac Screamer sound";
++    dc->user_creatable = false;
++    device_class_set_legacy_reset(dc, screamer_reset);
++    device_class_set_props(dc, screamer_properties);
++    set_bit(DEVICE_CATEGORY_SOUND, dc->categories);
++}
++
++static const TypeInfo screamer_types[] = {
++    {
++        .name = TYPE_SCREAMER,
++        .parent = TYPE_SYS_BUS_DEVICE,
++        .instance_size = sizeof(ScreamerState),
++        .instance_init = screamer_init,
++        .class_init = screamer_class_init,
++    }
++};
++DEFINE_TYPES(screamer_types)
+diff --git a/hw/misc/macio/macio.c b/hw/misc/macio/macio.c
+index 6710485..2e554a7 100644
+--- a/hw/misc/macio/macio.c
++++ b/hw/misc/macio/macio.c
+@@ -344,6 +344,20 @@ static void macio_newworld_realize(PCIDevice *d, Error **errp)
+         memory_region_add_subregion(&s->bar, 0x16000,
+                                     sysbus_mmio_get_region(sbd, 0));
+     }
++
++    /* Sound */
++    sbd = SYS_BUS_DEVICE(&ns->screamer);
++    if (!qdev_realize(DEVICE(sbd), BUS(&s->macio_bus), errp)) {
++        return;
++    }
++    memory_region_add_subregion(&s->bar, 0x14000,
++                                sysbus_mmio_get_region(sbd, 0));
++    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(pic_dev, NEWWORLD_SOUND_IRQ));
++    sysbus_connect_irq(sbd, 1,
++                       qdev_get_gpio_in(pic_dev, NEWWORLD_SOUND_TX_IRQ));
++    sysbus_connect_irq(sbd, 2,
++                       qdev_get_gpio_in(pic_dev, NEWWORLD_SOUND_RX_IRQ));
++    screamer_register_dma(&ns->screamer, &s->dbdma, 0x10, 0x12);
+ }
+ 
+ static void macio_newworld_init(Object *obj)
+@@ -356,6 +370,8 @@ static void macio_newworld_init(Object *obj)
+ 
+     object_initialize_child(obj, "gpio", &ns->gpio, TYPE_MACIO_GPIO);
+ 
++    object_initialize_child(obj, "sound", &ns->screamer, TYPE_SCREAMER);
++
+     for (i = 0; i < 2; i++) {
+         macio_init_ide(s, &ns->ide[i], i);
+     }
+diff --git a/hw/ppc/Kconfig b/hw/ppc/Kconfig
+index 347dcce..089815b 100644
+--- a/hw/ppc/Kconfig
++++ b/hw/ppc/Kconfig
+@@ -145,6 +145,7 @@ config MAC_NEWWORLD
+     select MACIO
+     select MACIO_GPIO
+     select MAC_PMU
++    select SCREAMER
+     select UNIN_PCI
+     select FW_CFG_PPC
+ 
+diff --git a/hw/ppc/mac_newworld.c b/hw/ppc/mac_newworld.c
+index 951de4b..1870b90 100644
+--- a/hw/ppc/mac_newworld.c
++++ b/hw/ppc/mac_newworld.c
+@@ -354,6 +354,12 @@ static void ppc_core99_init(MachineState *machine)
+     qdev_prop_set_bit(dev, "has-pmu", has_pmu);
+     qdev_prop_set_bit(dev, "has-adb", has_adb);
+ 
++    if (machine->audiodev) {
++        qdev_prop_set_string(DEVICE(object_resolve_path_component(macio,
++                                                                  "sound")),
++                             "audiodev", machine->audiodev);
++    }
++
+     dev = DEVICE(object_resolve_path_component(macio, "escc"));
+     qdev_prop_set_chr(dev, "chrA", serial_hd(0));
+     qdev_prop_set_chr(dev, "chrB", serial_hd(1));
+@@ -569,6 +575,7 @@ static void core99_machine_class_init(ObjectClass *oc, const void *data)
+     mc->default_boot_order = "cd";
+     mc->default_display = "std";
+     mc->default_nic = "sungem";
++    machine_add_audiodev_property(mc);
+     mc->kvm_type = core99_kvm_type;
+ #ifdef TARGET_PPC64
+     mc->default_cpu_type = POWERPC_CPU_TYPE_NAME("970fx_v3.1");
+diff --git a/include/hw/audio/screamer.h b/include/hw/audio/screamer.h
+new file mode 100644
+index 0000000..c18b1e0
+--- /dev/null
++++ b/include/hw/audio/screamer.h
+@@ -0,0 +1,41 @@
++/*
++ * Power Mac "Screamer" (AWACS) sound
++ *
++ * SPDX-License-Identifier: MIT
++ */
++#ifndef HW_AUDIO_SCREAMER_H
++#define HW_AUDIO_SCREAMER_H
++
++#include "hw/sysbus.h"
++#include "hw/ppc/mac_dbdma.h"
++#include "qemu/audio.h"
++
++#define TYPE_SCREAMER "screamer"
++OBJECT_DECLARE_SIMPLE_TYPE(ScreamerState, SCREAMER)
++
++#define SCREAMER_FIFO 0x2000            /* 46 ms at 44.1 kHz */
++
++struct ScreamerState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion mem;
++    qemu_irq irq, tx_irq, rx_irq;
++
++    AudioBackend *audio_be;
++    SWVoiceOut *voice;
++
++    uint32_t regs[6];
++    uint32_t codec[8];
++    uint32_t rate;
++
++    /* The samples taken from memory and not played yet */
++    uint8_t fifo[SCREAMER_FIFO];
++    uint32_t rpos, count;
++    DBDMA_io *io;                       /* the DMA command being taken */
++    bool filling;
++};
++
++void screamer_register_dma(ScreamerState *s, DBDMAState *dbdma,
++                           int txchannel, int rxchannel);
++
++#endif
+diff --git a/include/hw/misc/macio/macio.h b/include/hw/misc/macio/macio.h
+index 16aa95b..f73b89e 100644
+--- a/include/hw/misc/macio/macio.h
++++ b/include/hw/misc/macio/macio.h
+@@ -36,6 +36,7 @@
+ #include "hw/nvram/mac_nvram.h"
+ #include "hw/ppc/mac_dbdma.h"
+ #include "hw/ppc/openpic.h"
++#include "hw/audio/screamer.h"
+ #include "qom/object.h"
+ 
+ /* Old World IRQs */
+@@ -56,6 +57,9 @@
+ #define NEWWORLD_IDE0_DMA_IRQ  0x2
+ #define NEWWORLD_IDE1_IRQ      0xe
+ #define NEWWORLD_IDE1_DMA_IRQ  0x3
++#define NEWWORLD_SOUND_IRQ     0x18
++#define NEWWORLD_SOUND_TX_IRQ  0x9
++#define NEWWORLD_SOUND_RX_IRQ  0xa
+ #define NEWWORLD_EXTING_GPIO1  0x2f
+ #define NEWWORLD_EXTING_GPIO9  0x37
+ 
+@@ -140,6 +144,7 @@ struct NewWorldMacIOState {
+     bool has_pmu;
+     bool has_adb;
+     OpenPICState pic;
++    ScreamerState screamer;
+     MACIOIDEState ide[2];
+     MacIOGPIOState gpio;
+ };
+diff --git a/ui/riscos-front/front.c b/ui/riscos-front/front.c
+index 69524b2..fe68592 100644
+--- a/ui/riscos-front/front.c
++++ b/ui/riscos-front/front.c
+@@ -110,7 +110,8 @@ static const char *const help[N_ICONS] = {
+     [I_GPU] = "Draw the 3dfx card's pictures with OpenGL, so on this "
+               "computer's graphics processor with !RISC3D. Otherwise the ARM "
+               "draws them.",
+-    [I_SOUND] = "Gives the computer a Sound Blaster 16.",
++    [I_SOUND] = "Gives the computer sound: a Sound Blaster 16 in a PC, and "
++                "Apple's own in a Mac.",
+     [I_QUEUE] = "How much sound is kept ready, in thousandths of a second. "
+                 "Try 200 if the sound breaks up.",
+     [I_NET] = "Gives the computer an AMD PCnet network card, which shares "
+@@ -393,7 +394,7 @@ static void make_windows(void)
+     option(&i[I_GPU], 96, 660, -524, "Draw 3D with the GPU");
+ 
+     group(&i[G_SND], &i[T_SND], 16, -740, 672, -616, "Sound and network");
+-    option(&i[I_SOUND], 48, 368, -640, "Sound Blaster 16");
++    option(&i[I_SOUND], 48, 368, -640, "Sound card");
+     label(&i[I_QUEUE_L], 372, 484, -638, "Queue");
+     writable(&i[I_QUEUE], 500, 596, -638, t_queue, sizeof(t_queue), V_NUMBER);
+     after(&i[I_QUEUE_U], 604, 664, -638, "ms", 7);
+@@ -499,9 +500,8 @@ static void shading(void)
+     shade(I_FD_L, mac);
+     shade(I_FD, mac);
+     shade(I_X87, mac);
+-    shade(I_SOUND, mac);
+     for (int i = I_QUEUE_L; i <= I_QUEUE_U; i++) {
+-        shade(i, mac || !ticked(I_SOUND));
++        shade(i, !ticked(I_SOUND));
+     }
+     shade(I_DELETE, !leaf[0]);
+ }
+diff --git a/ui/riscos-front/machine.c b/ui/riscos-front/machine.c
+index c67c8dd..a04f783 100644
+--- a/ui/riscos-front/machine.c
++++ b/ui/riscos-front/machine.c
+@@ -11,7 +11,8 @@
+ #include "machine.h"
+ 
+ #define MACH_RISC3D "risc3d-gfx"        /* a VGA, and our Direct3D for it */
+-#define MAC_TYPE "mac99,via=pmu"        /* USB keyboard and mouse */
++#define MAC_TYPE "mac99,via=pmu,audiodev=snd"        /* USB keyboard and mouse */
++#define MAC_SILENT "none,id=snd"
+ #define ITS_VGA "VGA,vgamem_mb=32"
+ #define ITS_DISC "/<QEMU$Dir>/Drivers/RISC3DGFX"
+ #define ITS_DRIVE "file=" ITS_DISC ",format=raw,if=floppy,index=0,readonly=on"
+@@ -396,11 +397,16 @@ int mach_args(const Machine *m, char **argv, int max, char *buf, size_t size,
+         add(&a, "-nic");
+         add(&a, "none");
+     }
+-    if (m->sound && !mac) {
++    if (m->sound) {
+         add(&a, "-audiodev");
+         add(&a, "riscos,id=snd,out.buffer-length=%d", m->sound_ms * 1000);
+-        add(&a, "-device");
+-        add(&a, "sb16,audiodev=snd");
++        if (!mac) {
++            add(&a, "-device");
++            add(&a, "sb16,audiodev=snd");
++        }
++    } else if (mac) {
++        add(&a, "-audiodev");           /* its sound is always there */
++        add(&a, MAC_SILENT);
+     }
+     if (m->voodoo && !mac) {
+         add(&a, "-device");
+@@ -550,6 +556,8 @@ int mach_import(Machine *m, const char *text)
+ 
+             m->sound = 1;
+             m->sound_ms = b ? atoi(b + 18) / 1000 : 120;
++        } else if (!strcmp(o, "-audiodev") && !strcmp(v, MAC_SILENT)) {
++            m->sound = 0;
+         } else if (!strcmp(o, "-device") && !strcmp(v, "voodoo")) {
+             m->voodoo = 1;
+         } else if (!strcmp(o, "-device") && !strcmp(v, "voodoo,gl=off")) {
+@@ -557,6 +565,7 @@ int mach_import(Machine *m, const char *text)
+             m->voodoo_gpu = 0;
+         } else if ((!strcmp(o, "-M") && !strcmp(v, "pc")) ||
+                    (!strcmp(o, "-M") && !strcmp(v, MAC_TYPE)) ||
++                   (!strcmp(o, "-M") && !strcmp(v, "mac99,via=pmu")) ||
+                    (!strcmp(o, "-device") && m->network &&
+                     !strcmp(v, "sungem,netdev=net")) ||
+                    (!strcmp(o, "-accel") && !strcmp(v, "tcg,tb-size=64")) ||

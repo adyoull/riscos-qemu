@@ -5,8 +5,16 @@ All the changes made to QEMU 10.2.0 and its libraries for RISC OS. The numbers i
 ## Not released yet: Power Macs
 
 - **A PowerPC processor makes the computer a Power Mac** (54). Choices offers the PowerPC 750 and 750CX (G3) and the 7400 and 7410 (G4) in the same menu as the PC's. The cards, discs and network card offered follow the processor, and `!QEMU` starts `qemu-ppc`, not `qemu-i386`.
-- Mac OS 9.2.1 starts on a Raspberry Pi 4 in about 2 minutes 20 seconds, with a G3 and 256 MB. The keyboard works, and the Windows key is Command. It needs patch 53: without that it stopped soon after its desktop appeared.
-- Not done: sound. Not tried yet on RISC OS: the network, a G4, the ARMX6.
+- **Sound** (55), through the Mac's own Screamer chip and Mac OS 9's own driver. The registers follow Mark Cave-Ayland's `screamer.c`, and OpenBIOS has his patch to announce the chip (`openbios/`). Nothing is recorded. In Choices, "Sound Blaster 16" is now "Sound card".
+- **Quicker jumps** (56). A PowerPC jump through a register took over 100 ARM instructions to find the next block; it's now done in the generated code, as patch 26 does for the PC. Mac OS 9 runs its older parts with a 68000 emulator, which does one for each instruction. 889 million were checked against the long way, with none wrong. `QEMU$FastJump 0` turns it off.
+
+| Mac OS 9.2.1 on a Raspberry Pi 4 (G3, 256 MB), one run each | Before (56) | After |
+|---|---|---|
+| Menu bar, after switching on | 2 min 20 s or so | 1 min 40 s |
+| Finished desktop | over 2 min 25 s | under 2 min |
+
+- The keyboard and pointer work, and the Windows key is Command. It needs patch 53: without that it stopped soon after its desktop appeared.
+- Not done: 3D. Not tried yet on RISC OS: the network, a G4, the ARMX6.
 - The G4s from the 7450 on stick at the end of "Starting Up", and the 603e and 604e show nothing, so they aren't offered.
 
 ## 10.2.0-riscos1-beta3 (28 December 2026)

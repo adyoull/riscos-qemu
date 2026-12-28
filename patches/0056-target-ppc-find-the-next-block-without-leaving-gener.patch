@@ -1,0 +1,270 @@
+From 976525e00b312922b358d67f5869ee123b53551d Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 13:45:31 +0000
+Subject: [PATCH] target/ppc: find the next block without leaving generated
+ code
+
+As patch 26 does for the PC. Mac OS 9's 68000 emulator jumps through a
+register for each instruction it does, and that was over 100 ARM
+instructions each time. Starting Mac OS 9.2.1 to its menu bar takes 279 s
+in the ARM test, not 356. QEMU$FastJump 0 turns it off; QEMU$JumpCheck 1
+checks each against the long way.
+---
+ target/ppc/helper.h    |  2 +
+ target/ppc/meson.build |  1 +
+ target/ppc/tb-lookup.c | 70 ++++++++++++++++++++++++++++++++++
+ target/ppc/translate.c | 86 ++++++++++++++++++++++++++++++++++++++++--
+ 4 files changed, 156 insertions(+), 3 deletions(-)
+ create mode 100644 target/ppc/tb-lookup.c
+
+diff --git a/target/ppc/helper.h b/target/ppc/helper.h
+index e99c8c8..6d2eb5b 100644
+--- a/target/ppc/helper.h
++++ b/target/ppc/helper.h
+@@ -1,3 +1,5 @@
++DEF_HELPER_FLAGS_1(ppc_lookup_tb_ptr, TCG_CALL_NO_WG_SE, cptr, env)
++DEF_HELPER_2(ppc_check_jump, void, env, ptr)
+ DEF_HELPER_FLAGS_3(raise_exception_err, TCG_CALL_NO_WG, noreturn, env, i32, i32)
+ DEF_HELPER_FLAGS_2(raise_exception, TCG_CALL_NO_WG, noreturn, env, i32)
+ DEF_HELPER_FLAGS_4(TW, TCG_CALL_NO_WG, void, env, tl, tl, i32)
+diff --git a/target/ppc/meson.build b/target/ppc/meson.build
+index 8eed1fa..41bfeb7 100644
+--- a/target/ppc/meson.build
++++ b/target/ppc/meson.build
+@@ -14,6 +14,7 @@ ppc_ss.add(when: 'CONFIG_TCG', if_true: files(
+   'int_helper.c',
+   'mem_helper.c',
+   'misc_helper.c',
++  'tb-lookup.c',
+   'tcg-excp_helper.c',
+   'timebase_helper.c',
+   'translate.c',
+diff --git a/target/ppc/tb-lookup.c b/target/ppc/tb-lookup.c
+new file mode 100644
+index 0000000..0ed1e41
+--- /dev/null
++++ b/target/ppc/tb-lookup.c
+@@ -0,0 +1,70 @@
++/*
++ * PowerPC: the usual case of finding the next translation block.
++ *
++ * As target/i386/tcg/tb-lookup.c. Mac OS 9's 68000 emulator jumps through a
++ * register for each instruction it does. It works out what
++ * ppc_get_tb_cpu_state() and curr_cflags() do: keep them in step.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "cpu.h"
++#include "exec/helper-proto.h"
++#include "exec/translation-block.h"
++#include "exec/target_page.h"
++#include "exec/fast-jump.h"
++#include "../../accel/tcg/tb-hash.h"
++#include "../../accel/tcg/internal-common.h"
++#include "tcg/tcg.h"
++
++extern bool one_insn_per_tb;
++
++const void *HELPER(ppc_lookup_tb_ptr)(CPUPPCState *env)
++{
++#if !defined(TARGET_PPC64) && !defined(CONFIG_USER_ONLY)
++    CPUState *cpu = env_cpu(env);
++    CPUJumpCache *jc = cpu->tb_jmp_cache;
++    uint32_t pc = env->nip;
++    uint32_t tmp = pc ^ (pc >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS))
++                   ^ tb_jmp_cache_variant(0);
++    uint32_t hash = ((tmp >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS))
++                     & TB_JMP_PAGE_MASK) | (tmp & TB_JMP_ADDR_MASK);
++    TranslationBlock *tb = qatomic_read(&jc->array[hash].tb);
++
++    if (likely(tb) && likely((uint32_t)jc->array[hash].pc == pc)
++        && likely(!tb->cs_base && tb->flags == env->hflags
++                  && tb_cflags(tb) == cpu->tcg_cflags)
++        /* All of these are for debugging. */
++        && likely(!cpu->singlestep_enabled
++                  && QTAILQ_EMPTY(&cpu->breakpoints)
++                  && !qatomic_read(&one_insn_per_tb)
++                  && !qemu_loglevel_mask(CPU_LOG_TB_CPU | CPU_LOG_EXEC
++                                         | CPU_LOG_TB_NOCHAIN))) {
++        cpu->neg.can_do_io = true;
++        fast_jump_fill(cpu, tb, pc, hash);
++        return tb->tc.ptr;
++    }
++#endif
++    return HELPER(lookup_tb_ptr)(env);
++}
++
++/* QEMU$JumpCheck: what the generated code found against the long way. */
++void HELPER(ppc_check_jump)(CPUPPCState *env, void *code)
++{
++    static unsigned n, bad;
++    const void *want;
++
++    if (qatomic_read(&env_cpu(env)->interrupt_request)) {
++        return;                         /* state may be about to change */
++    }
++    want = HELPER(lookup_tb_ptr)(env);
++    n++;
++    if (want != code && bad++ < 20) {
++        fprintf(stderr, "fast jump %u wrong: nip %x want %p got %p\n",
++                n, (unsigned)env->nip, want, code);
++    }
++    if (!(n & 0xffffff)) {
++        fprintf(stderr, "fast jumps: %u checked, %u wrong\n", n, bad);
++    }
++}
+diff --git a/target/ppc/translate.c b/target/ppc/translate.c
+index 17e6d07..f0206ae 100644
+--- a/target/ppc/translate.c
++++ b/target/ppc/translate.c
+@@ -19,6 +19,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "qemu/settings.h"
+ #include "cpu.h"
+ #include "internal.h"
+ #include "exec/target_page.h"
+@@ -32,6 +33,8 @@
+ #include "exec/translator.h"
+ #include "exec/translation-block.h"
+ #include "exec/log.h"
++#include "exec/fast-jump.h"
++#include "../../accel/tcg/tb-hash.h"
+ #include "qemu/atomic128.h"
+ #include "spr_common.h"
+ #include "power8-pmu.h"
+@@ -81,7 +84,9 @@ static TCGv cpu_reserve_val2;
+ static TCGv cpu_fpscr;
+ static TCGv_i32 cpu_access_type;
+ 
+-void ppc_translate_init(void)
++static bool fast_jump_on = true, fast_jump_check;
++
++static void ppc_translate_regs(void)
+ {
+     int i;
+     char *p;
+@@ -165,6 +170,18 @@ void ppc_translate_init(void)
+                                              "access_type");
+ }
+ 
++void ppc_translate_init(void)
++{
++    const char *e = qemu_setting("FastJump");
++
++    if (e && !atoi(e)) {
++        fast_jump_on = false;
++    }
++    e = qemu_setting("JumpCheck");
++    fast_jump_check = e && atoi(e);
++    ppc_translate_regs();
++}
++
+ /* internal defines */
+ struct DisasContext {
+     DisasContextBase base;
+@@ -173,6 +190,7 @@ struct DisasContext {
+     /* Routine used to access memory */
+     bool pr, hv, dr, le_mode;
+     bool lazy_tlb_flush;
++    bool fast_jump;                     /* see gen_fast_jump */
+     bool need_access_type;
+     int mem_idx;
+     int access_type;
+@@ -3650,6 +3668,56 @@ static inline bool use_goto_tb(DisasContext *ctx, target_ulong dest)
+     return translator_use_goto_tb(&ctx->base, dest);
+ }
+ 
++/*
++ * The next block, at NIP, without leaving generated code. Nothing here has
++ * changed what this block's flags hold: what does ends its block another way.
++ * As target/i386/tcg/translate.c's gen_lookup_and_goto_ptr().
++ */
++static void gen_fast_jump(DisasContext *ctx)
++{
++    TCGv_ptr ptr;
++#if !defined(TARGET_PPC64) && !defined(CONFIG_USER_ONLY)
++    uint32_t cflags = tb_cflags(ctx->base.tb);
++    uint32_t id = 0;
++
++    if (ctx->fast_jump) {
++        id = fast_jump_id(ctx->base.tb->flags, 0, cflags);
++    }
++    if (id) {
++        TCGLabel *miss = gen_new_label();
++        TCGv_i32 h = tcg_temp_new_i32(), t = tcg_temp_new_i32();
++        TCGv_ptr p = tcg_temp_new_ptr(), e = tcg_temp_new_ptr();
++
++        /* tb_jmp_cache_hash_func(), times the size of an entry */
++        QEMU_BUILD_BUG_ON(FAST_JUMP_SIZE != TB_JMP_CACHE_SIZE);
++        tcg_gen_shri_i32(h, cpu_nip, TARGET_PAGE_BITS - TB_JMP_PAGE_BITS);
++        tcg_gen_xor_i32(h, h, cpu_nip);
++        tcg_gen_xori_i32(h, h, tb_jmp_cache_variant(0));
++        tcg_gen_shri_i32(t, h, TARGET_PAGE_BITS - TB_JMP_PAGE_BITS);
++        tcg_gen_deposit_i32(t, t, h, 0, TB_JMP_PAGE_BITS);
++        tcg_gen_deposit_z_i32(t, t, FAST_JUMP_SHIFT, TB_JMP_CACHE_BITS);
++        tcg_gen_ld_ptr(p, tcg_env,
++                       (intptr_t)offsetof(ArchCPU, parent_obj.fast_jmp)
++                       - (intptr_t)offsetof(ArchCPU, env));
++        tcg_gen_ext_i32_ptr(e, t);
++        tcg_gen_add_ptr(e, e, p);
++        tcg_gen_ld_i32(t, e, offsetof(CPUFastJump, pc));
++        tcg_gen_brcond_i32(TCG_COND_NE, t, cpu_nip, miss);
++        tcg_gen_ld_i32(t, e, offsetof(CPUFastJump, id));
++        tcg_gen_brcondi_i32(TCG_COND_NE, t, id, miss);
++        tcg_gen_ld_ptr(p, e, offsetof(CPUFastJump, code));
++        if (fast_jump_check) {
++            gen_helper_ppc_check_jump(tcg_env, p);
++        }
++        tcg_gen_goto_ptr(p);
++        gen_set_label(miss);
++    }
++#endif
++    ptr = tcg_temp_new_ptr();
++    gen_helper_ppc_lookup_tb_ptr(ptr, tcg_env);
++    tcg_gen_goto_ptr(ptr);
++}
++
+ static void gen_lookup_and_goto_ptr(DisasContext *ctx)
+ {
+     if (unlikely(ctx->singlestep_enabled)) {
+@@ -3663,7 +3731,11 @@ static void gen_lookup_and_goto_ptr(DisasContext *ctx)
+             pmu_count_insns(ctx);
+         }
+ 
+-        tcg_gen_lookup_and_goto_ptr();
++        if (tb_cflags(ctx->base.tb) & CF_NO_GOTO_PTR) {
++            tcg_gen_exit_tb(NULL, 0);
++        } else {
++            gen_fast_jump(ctx);
++        }
+     }
+ }
+ 
+@@ -6523,6 +6595,7 @@ static void ppc_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
+     CPUPPCState *env = cpu_env(cs);
+     uint32_t hflags = ctx->base.tb->flags;
+ 
++    ctx->fast_jump = fast_jump_on && tb_cflags(ctx->base.tb) == cs->tcg_cflags;
+     ctx->spr_cb = env->spr_cb;
+     ctx->pr = (hflags >> HFLAGS_PR) & 1;
+     ctx->mem_idx = (hflags >> HFLAGS_DMMU_IDX) & 7;
+@@ -6689,7 +6762,14 @@ static void ppc_tr_tb_stop(DisasContextBase *dcbase, CPUState *cs)
+             pmu_count_insns(ctx);
+         }
+ 
+-        tcg_gen_lookup_and_goto_ptr();
++        if (tb_cflags(ctx->base.tb) & CF_NO_GOTO_PTR) {
++            tcg_gen_exit_tb(NULL, 0);
++        } else {
++            TCGv_ptr ptr = tcg_temp_new_ptr();
++
++            gen_helper_ppc_lookup_tb_ptr(ptr, tcg_env);
++            tcg_gen_goto_ptr(ptr);
++        }
+         break;
+ 
+     case DISAS_EXIT_UPDATE:
