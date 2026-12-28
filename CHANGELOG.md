@@ -40,6 +40,7 @@ A graphics card of our own for Direct3D games, and two faults put right on RISC 
 - **Red and blue were swapped on RISC OS on Linux with a GPU,** in 16 million colours (50). Patch 39 only put it right without one. Until then, use a screen of 32 thousand colours. Reported by Chris Gransden, on a Windows Dev Kit 2023. Not yet run there.
 - **QEMU's window came and went at once on RISC OS on Linux with MWC,** on a Windows Dev Kit 2023. UnixLib took the processor's word for which mode it was in, which isn't dependable there, so the program's own core could go on without UnixLib's lock, and two threads mixed up their return addresses. Put right in UnixLib 5.0.3.20, which this is built with. NativeSupport 0.57 should also cure it for beta 2. Found from Chris Gransden's log. Not yet run there. Until then, `Set QEMU$MWC 0`.
 - **A PC started from the command line without `-nic` stopped with "failed to find romfile"** (51). Its network card's boot ROM isn't supplied, and is only for starting from a network. Reported by the RISC OS on Linux project.
+- **A program could stop QEMU with an "Illegal instruction"** (53). Where the code made for an addition or subtraction knew the carry in advance, it set the flag with an instruction programs aren't allowed. This is QEMU's own fault, on every 32-bit ARM. Mac OS 9 showed it, on the PowerPC port that isn't in this release. We haven't seen it with a PC.
 - QEMU for computers other than ARM builds again: patch 46 left it unable to link (47).
 
 ### Known problems

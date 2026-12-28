@@ -1,0 +1,26 @@
+From 1ed28204a7889a7b6ba13c9eddee22ec587d33b1 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 12:26:50 +0000
+Subject: [PATCH] tcg/arm: set the carry flag in CPSR, not SPSR
+
+INSN_MSRI_CPSR was the encoding of MSR SPSR (bit 22 set), which User mode
+can't use: code that adds or subtracts with a carry known in advance
+stopped with an illegal instruction. Mac OS 9 does it soon after its
+desktop appears.
+---
+ tcg/arm/tcg-target.c.inc | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/tcg/arm/tcg-target.c.inc b/tcg/arm/tcg-target.c.inc
+index 297b281..34ba7ab 100644
+--- a/tcg/arm/tcg-target.c.inc
++++ b/tcg/arm/tcg-target.c.inc
+@@ -187,7 +187,7 @@ typedef enum {
+     INSN_DMB_ISHLD = 0xf57ff059,
+     INSN_DMB_MCR   = 0xee070fba,
+ 
+-    INSN_MSRI_CPSR = 0x0360f000,
++    INSN_MSRI_CPSR = 0x0320f000,
+ 
+     /* Architected nop introduced in v6k.  */
+     /* ??? This is an MSR (imm) 0,0,0 insn.  Anyone know if this
