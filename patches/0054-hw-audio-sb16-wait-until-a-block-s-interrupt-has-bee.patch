@@ -1,0 +1,99 @@
+From 4356378e44a3fdb8957b8726b51e2f1016f69e74 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 21:40:02 +0000
+Subject: [PATCH] hw/audio/sb16: wait until a block's interrupt has been seen
+
+Automatic DMA read as much as the host had room for, past any number of
+block ends, for one interrupt. A program that fills half of its buffer when
+told that the other half has begun was then heard before it had filled it:
+Impulse Tracker clicked about ten times a second. Read up to the end of a
+block, and go on when the program has seen its interrupt, or after as long
+as the card would have taken.
+---
+ hw/audio/sb16.c | 31 ++++++++++++++++++++++++++++---
+ 1 file changed, 28 insertions(+), 3 deletions(-)
+
+diff --git a/hw/audio/sb16.c b/hw/audio/sb16.c
+index 1e3c4ca..1d21d69 100644
+--- a/hw/audio/sb16.c
++++ b/hw/audio/sb16.c
+@@ -100,6 +100,7 @@ struct SB16State {
+     int nzero;
+ 
+     int left_till_irq;
++    int64_t irq_at;             /* when a block last ended: see SB_read_DMA() */
+ 
+     int dma_running;
+     int bytes_per_second;
+@@ -996,6 +997,16 @@ static void dsp_write(void *opaque, uint32_t nport, uint32_t val)
+     }
+ }
+ 
++/* The interrupt has been seen: the next block can be read now */
++static void go_on(SB16State *s)
++{
++    IsaDma *dma = s->use_hdma ? s->isa_hdma : s->isa_dma;
++
++    if (s->dma_running && s->dma_auto && dma) {
++        ISADMA_GET_CLASS(dma)->schedule(dma);
++    }
++}
++
+ static uint32_t dsp_read(void *opaque, uint32_t nport)
+ {
+     SB16State *s = opaque;
+@@ -1038,6 +1049,7 @@ static uint32_t dsp_read(void *opaque, uint32_t nport)
+             ack = 1;
+             s->mixer_regs[0x82] &= ~1;
+             qemu_irq_lower (s->pic);
++            go_on(s);
+         }
+         break;
+ 
+@@ -1047,6 +1059,7 @@ static uint32_t dsp_read(void *opaque, uint32_t nport)
+             ack = 1;
+             s->mixer_regs[0x82] &= ~2;
+             qemu_irq_lower (s->pic);
++            go_on(s);
+         }
+         break;
+ 
+@@ -1231,6 +1244,19 @@ static int SB_read_DMA (void *opaque, int nchan, int dma_pos, int dma_len)
+         if ((free <= 0) || !dma_len) {
+             return dma_pos;
+         }
++        /*
++         * The sound goes ahead of what's heard, as far as the host has room.
++         * But a program that fills one half of its buffer while the other is
++         * played needs to be told of each half's end before the next is read:
++         * wait until it has seen the last interrupt, or if it takes none, as
++         * long as the card would take.
++         */
++        if (s->dma_auto && (s->mixer_regs[0x82] & 3) && s->bytes_per_second &&
++            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->irq_at <
++            muldiv64(s->block_size, NANOSECONDS_PER_SECOND,
++                     s->bytes_per_second)) {
++            return dma_pos;
++        }
+     }
+     else {
+         free = dma_len;
+@@ -1245,9 +1271,7 @@ static int SB_read_DMA (void *opaque, int nchan, int dma_pos, int dma_len)
+ #endif
+ 
+     if (till <= copy) {
+-        if (s->dma_auto == 0) {
+-            copy = till;
+-        }
++        copy = till;
+     }
+ 
+     written = write_audio (s, nchan, dma_pos, dma_len, copy);
+@@ -1256,6 +1280,7 @@ static int SB_read_DMA (void *opaque, int nchan, int dma_pos, int dma_len)
+ 
+     if (s->left_till_irq <= 0) {
+         s->mixer_regs[0x82] |= (nchan & 4) ? 2 : 1;
++        s->irq_at = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+         qemu_irq_raise (s->pic);
+         if (s->dma_auto == 0) {
+             control (s, 0);

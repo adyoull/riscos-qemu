@@ -1,0 +1,340 @@
+From fac1d72492057b2fa5da099d43c04e0ea62b09c7 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 20:43:10 +0000
+Subject: [PATCH] RISC OS: CDs and floppies from the window's menu
+
+---
+ ui/riscos.c | 189 +++++++++++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 166 insertions(+), 23 deletions(-)
+
+diff --git a/ui/riscos.c b/ui/riscos.c
+index e060c89..346b633 100644
+--- a/ui/riscos.c
++++ b/ui/riscos.c
+@@ -26,6 +26,7 @@
+ #include "qemu/cutils.h"
+ #include "qemu/error-report.h"
+ #include "qemu/timer.h"
++#include "qemu/target-info.h"
+ #include "qemu-main.h"
+ #include "qemu-version.h"
+ #include "ui/console.h"
+@@ -35,6 +36,7 @@
+ #include "system/runstate-action.h"
+ #include "system/system.h"
+ #include "system/block-backend.h"
++#include "block/block_int.h"
+ #include "ui/riscos-main.h"
+ #include "riscos.h"
+ #include "riscos-front/machine.h"
+@@ -137,10 +139,19 @@ static void publish(void)
+ }
+ 
+ /* The console's refresh timer, in the main loop with the big lock held. */
++static void look_at_media(void);
++
+ static void ro_refresh(DisplayChangeListener *l)
+ {
+     static int interval;
++    static int64_t looked;
+     int want = visible ? 16 : 200;
++    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
++
++    if (now - looked >= 1000) {
++        looked = now;
++        look_at_media();
++    }
+ 
+     if (want != interval) {
+         interval = want;
+@@ -196,23 +207,60 @@ static void post(enum ev_type type, int a, int b, int c, int d)
+ 
+ /*
+  * The CD (0) and the floppy (1): the Wimp part writes the name, "" to take
+- * it out, and the main loop changes it and says how that went.
++ * it out, and the main loop changes it and says how that went. What's in the
++ * drives is the main loop's to write, under medium_lock.
+  */
++#define RECENT 8
+ static struct {
+     char want[MACH_PATH];
+     char in[MACH_PATH];
+     char error[200];
+     volatile bool busy;
++    volatile bool drive;                /* the computer has one */
++    bool locked;                        /* and won't have it opened */
++    char recent[RECENT][MACH_PATH];     /* the Wimp part's */
+ } medium[2];
+ static const char *const medium_drive[2] = { "ide1-cd0", "floppy0" };
++static const char *const medium_name[2] = { "CD", "floppy" };
+ static volatile bool medium_news;
++static pthread_mutex_t medium_lock = PTHREAD_MUTEX_INITIALIZER;
++static bool is_mac;
++
++/* The computer can open the drive itself, so this looks. */
++static void look_at_media(void)
++{
++    for (int i = 0; i < 2; i++) {
++        BlockBackend *blk = blk_by_name(medium_drive[i]);
++        bool open = blk && blk_dev_is_tray_open(blk);
++        char name[MACH_PATH] = "";
++
++        medium[i].drive = blk && blk_get_attached_dev(blk);
++        medium[i].locked = blk && !open && blk_dev_is_medium_locked(blk);
++        if (blk && blk_bs(blk) && !open) {
++            mach_to_riscos(name, sizeof(name), blk_bs(blk)->filename);
++        }
++        if (strcmp(name, medium[i].in)) {
++            pthread_mutex_lock(&medium_lock);
++            pstrcpy(medium[i].in, sizeof(medium[i].in), name);
++            pthread_mutex_unlock(&medium_lock);
++        }
++    }
++}
+ 
+ static void change_medium(int i)
+ {
+     Error *err = NULL;
+     char name[MACH_PATH + 2];
+ 
+-    if (medium[i].want[0]) {
++    look_at_media();
++    if (is_mac && medium[i].locked) {
++        /*
++         * Mac OS has the disc on its desktop, and would ask for it for ever.
++         * It ejects it itself, which opens the drive.
++         */
++        error_setg(&err, "the Mac is using the one that's in. Drag its icon "
++                   "to the Trash, inside the Mac, to take it out");
++    } else if (medium[i].want[0]) {
+         mach_to_unix(name, sizeof(name), medium[i].want);
+         qmp_blockdev_change_medium(medium_drive[i], NULL, name, "raw",
+                                    true, true, i == 0, i == 0 ?
+@@ -226,9 +274,8 @@ static void change_medium(int i)
+         pstrcpy(medium[i].error, sizeof(medium[i].error),
+                 error_get_pretty(err));
+         error_free(err);
+-    } else {
+-        pstrcpy(medium[i].in, sizeof(medium[i].in), medium[i].want);
+     }
++    look_at_media();
+     medium_news = true;
+     medium[i].busy = false;
+     wake_wimp();
+@@ -959,9 +1006,9 @@ struct menu {
+     int width, height, gap;
+     struct menu_item item[MI_MAX];
+ };
+-static struct menu m_main, m_bar, m_size, m_eject;
++static struct menu m_main, m_bar, m_size, m_medium[2];
+ static int win_info;
+-static char m_text[24][40];
++static char m_text[40][40];
+ static int m_ntext;
+ 
+ static void menu_init(struct menu *m, const char *t)
+@@ -997,7 +1044,7 @@ static void menu_add(struct menu *m, int i, const char *text, int flags,
+  * Two menus: the window's is about the emulated computer, the icon's about
+  * the program (RISC OS Style Guide, "Menus").
+  */
+-enum { MI_FULL, MI_SIZE, MI_EJECT, MI_CAD, MI_PAUSE, MI_POWER, MI_RESET,
++enum { MI_FULL, MI_SIZE, MI_CD, MI_FLOPPY, MI_CAD, MI_PAUSE, MI_POWER, MI_RESET,
+        MI_OFF };
+ enum { BI_INFO, BI_HELP, BI_GUIDE, BI_CHOICES, BI_QUIT, BI_COUNT };
+ static bool bar_menu_open;              /* which one was opened last */
+@@ -1005,8 +1052,11 @@ static const char *const window_help[] = {
+     [MI_FULL] = "\\Sshow the emulated computer on the full screen, or go back "
+                 "to a window. Shift-F11 does the same.",
+     [MI_SIZE] = "\\Rchoose how large the emulated computer's screen is shown.",
+-    [MI_EJECT] = "\\Rtake out the CD or the floppy. To put one in, drop its "
+-                 "image on the window.",
++    [MI_CD] = "\\Rtake out the CD, or put in one that was used before. To "
++              "put in another, drop its image on the window or the icon.",
++    [MI_FLOPPY] = "\\Rtake out the floppy, or put in one that was used before. "
++                  "To put in another, drop its image on the window or the "
++                  "icon.",
+     [MI_CAD] = "\\Spress Ctrl, Alt and Delete on the emulated computer.",
+     [MI_PAUSE] = "\\Sstop the emulated computer for a while, or let it go on.",
+     [MI_POWER] = "\\Spress the emulated computer's power button. Later "
+@@ -1025,9 +1075,61 @@ static const char *const bar_help[] = {
+ };
+ static const int scales[] = { 0, 100, 150, 200 };
+ 
+-static bool medium_there(int i)
++#define RECENT_FILE "<Choices$Write>.QEMU.Recent"
++
++/* What was used before: lines of C or F, and a name */
++static void recent_load(void)
++{
++    FILE *f = fopen(RECENT_FILE, "r");
++    char line[MACH_PATH + 4];
++    int n[2] = { 0, 0 };
++
++    while (f && fgets(line, sizeof(line), f)) {
++        int i = line[0] == 'F';
++
++        line[strcspn(line, "\r\n")] = 0;
++        if ((line[0] == 'C' || line[0] == 'F') && line[1] == ' ' && line[2] &&
++            n[i] < RECENT) {
++            pstrcpy(medium[i].recent[n[i]++], MACH_PATH, line + 2);
++        }
++    }
++    if (f) {
++        fclose(f);
++    }
++}
++
++/* NAME was put in, or (GONE) isn't there any more */
++static void recent_note(int i, const char *name, bool gone)
++{
++    char (*r)[MACH_PATH] = medium[i].recent;
++    FILE *f;
++    int k;
++
++    for (k = 0; k < RECENT - 1 && r[k][0] && strcasecmp(r[k], name); k++) {
++    }
++    if (gone) {
++        memmove(r[k], r[k + 1], (RECENT - 1 - k) * MACH_PATH);
++        r[RECENT - 1][0] = 0;
++    } else {
++        memmove(r[1], r[0], k * MACH_PATH);
++        pstrcpy(r[0], MACH_PATH, name);
++    }
++    f = fopen(RECENT_FILE, "w");
++    if (f) {
++        for (i = 0; i < 2; i++) {
++            for (k = 0; k < RECENT && medium[i].recent[k][0]; k++) {
++                fprintf(f, "%c %s\n", "CF"[i], medium[i].recent[k]);
++            }
++        }
++        fclose(f);
++    }
++}
++
++static void medium_in(int i, char *name)
+ {
+-    return medium[i].in[0] && !medium[i].busy;
++    pthread_mutex_lock(&medium_lock);
++    pstrcpy(name, MACH_PATH, medium[i].in);
++    pthread_mutex_unlock(&medium_lock);
+ }
+ 
+ /* I: 0 the CD, 1 the floppy. NAME: "" to take it out. */
+@@ -1057,8 +1159,11 @@ static void file_dropped(int *b)
+     if (type == 0xDF6 || (n > 4 && !strcasecmp(name + n - 4, "/iso"))) {
+         set_medium(0, name);
+     } else if (type < 0x1000 && size >= 163840 && size <= 2949120 &&
+-               size % 512 == 0) {
++                   size % 512 == 0 && medium[1].drive) {
+         set_medium(1, name);
++    } else if (is_mac && type < 0x1000 && size >= 163840 && size % 512 == 0) {
++        /* a Mac's disc of any kind: its CD drive reads them all */
++        set_medium(0, name);
+     } else {
+         _kernel_oserror e = { 0, "Drop a CD image (an ISO file) or a floppy "
+                                  "image here. Hard discs are set in Choices, "
+@@ -1072,11 +1177,15 @@ static void medium_changed(void)
+ {
+     medium_news = false;
+     for (int i = 0; i < 2; i++) {
++        if (medium[i].want[0] && !medium[i].error[0]) {
++            recent_note(i, medium[i].want, false);
++            medium[i].want[0] = 0;
++        }
+         if (medium[i].error[0]) {
+             _kernel_oserror e = { 0 };
+ 
+             snprintf(e.errmess, sizeof(e.errmess), "The %s couldn't be "
+-                     "changed: %s", i ? "floppy" : "CD", medium[i].error);
++                     "changed: %s.", medium_name[i], medium[i].error);
+             medium[i].error[0] = 0;
+             _swix(Wimp_ReportError, _INR(0, 2), &e, 1, APP);
+         }
+@@ -1098,14 +1207,29 @@ static void show_window_menu(int x, int y)
+         menu_add(&m_size, i, t, scales[i] == scale_pct ? MENU_TICK : 0, false,
+                  -1);
+     }
+-    menu_init(&m_eject, "Eject");
+     for (i = 0; i < 2; i++) {
+-        menu_add(&m_eject, i, i ? "Floppy" : "CD", 0, !medium_there(i), -1);
++        struct menu *m = &m_medium[i];
++        char in[MACH_PATH];
++        int k;
++
++        medium_in(i, in);
++        menu_init(m, i ? "Floppy" : "CD");
++        menu_add(m, 0, "Eject", medium[i].recent[0][0] ? MENU_DOTTED : 0,
++                 !in[0] || medium[i].busy, -1);
++        for (k = 0; k < RECENT && medium[i].recent[k][0]; k++) {
++            const char *name = medium[i].recent[k];
++            const char *leaf = strrchr(name, '.');
++
++            menu_add(m, k + 1, leaf ? leaf + 1 : name,
++                     strcasecmp(name, in) ? 0 : MENU_TICK, medium[i].busy, -1);
++        }
+     }
+     menu_init(&m_main, APP);
+     menu_add(&m_main, MI_FULL, full, fullscreen ? MENU_TICK : 0, false, -1);
+     menu_add(&m_main, MI_SIZE, "Size", MENU_DOTTED, false, (int)&m_size);
+-    menu_add(&m_main, MI_EJECT, "Eject", 0, false, (int)&m_eject);
++    menu_add(&m_main, MI_CD, "CD", 0, !medium[0].drive, (int)&m_medium[0]);
++    menu_add(&m_main, MI_FLOPPY, "Floppy", MENU_DOTTED, !medium[1].drive,
++             (int)&m_medium[1]);
+     menu_add(&m_main, MI_CAD, "Send Ctrl-Alt-Delete", MENU_DOTTED, paused, -1);
+     menu_add(&m_main, MI_PAUSE, "Pause", paused ? MENU_TICK : 0, false, -1);
+     menu_add(&m_main, MI_POWER, "Press power button", 0, paused, -1);
+@@ -1187,6 +1311,8 @@ static void bar_menu_select(int item)
+ 
+ static void window_menu_select(const int *sel)
+ {
++    int i;
++
+     switch (sel[0]) {
+     case MI_FULL:
+         show(!fullscreen);
+@@ -1219,9 +1345,25 @@ static void window_menu_select(const int *sel)
+     case MI_POWER:
+         post(EV_POWER, 0, 0, 0, 0);
+         break;
+-    case MI_EJECT:
+-        if (sel[1] == 0 || sel[1] == 1) {
+-            set_medium(sel[1], "");
++    case MI_CD:
++    case MI_FLOPPY:
++        i = sel[0] - MI_CD;
++        if (sel[1] == 0) {
++            set_medium(i, "");
++        } else if (sel[1] > 0 && sel[1] <= RECENT) {
++            const char *name = medium[i].recent[sel[1] - 1];
++            int type = 0;
++
++            _swix(OS_File, _INR(0, 1) | _OUT(0), 17, name, &type);
++            if (type) {
++                set_medium(i, name);
++            } else {
++                _kernel_oserror e = { 0, "That disc image isn't there any "
++                                         "more." };
++
++                recent_note(i, name, true);
++                _swix(Wimp_ReportError, _INR(0, 2), &e, 1, APP);
++            }
+         }
+         break;
+     case MI_OFF:
+@@ -1677,11 +1819,12 @@ static void riscos_init(DisplayState *ds, DisplayOptions *opts)
+         ib[8] = sizeof(under);
+     }
+     _swix(Wimp_CreateIcon, _INR(0, 1), 0, ib);
++    is_mac = !strncmp(target_name(), "ppc", 3);
++    recent_load();
++    look_at_media();
+     for (int i = 0; i < 2; i++) {
+-        BlockBackend *blk = blk_by_name(medium_drive[i]);
+-
+-        if (blk && blk_bs(blk)) {
+-            pstrcpy(medium[i].in, sizeof(medium[i].in), "started with it");
++        if (medium[i].in[0]) {
++            recent_note(i, medium[i].in, false);
+         }
+     }
+     egl_ok = rop_init(win_desk, win_full, true);

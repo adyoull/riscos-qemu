@@ -31,6 +31,12 @@ A graphics card of our own for Direct3D games, and two faults put right on RISC 
 | Populous on the 3dfx card | 19.8 | 20.5 | 3.1 | 3.35 |
 | Age of Empires II, town | 41-49 | 42-52 (no clear change) | 5.4 | 5.7 |
 
+### Changing discs, and the start-up floppy
+
+- **The window's menu has CD and Floppy** (55), in place of Eject. Each has Eject and the last eight images that were in the drive: choose one to put it in. As before, an image can be dropped on the window or the icon. The list is kept in `<Choices$Write>.QEMU.Recent`.
+- **`FreeDOS-floppy.zip` starts Setup for you:** type `WIN95` or `WIN98`. For Windows 98 that adds `/NM`, as Setup otherwise says the PC has less than 16 MB of memory, however much it has: its check doesn't work with the floppy's memory driver, JEMMEX. Reported by Doug Webb. Tried as far as Setup's Welcome screen.
+- It also has CuteMouse, for DOS programs that use a mouse: type `CTMOUSE`. Asked for by André Timmermans.
+
 ### New settings
 
 - `QEMU$StackPage 0` turns that off (46).
@@ -41,6 +47,7 @@ A graphics card of our own for Direct3D games, and two faults put right on RISC 
 - **QEMU's window came and went at once on RISC OS on Linux with MWC,** on a Windows Dev Kit 2023. UnixLib took the processor's word for which mode it was in, which isn't dependable there, so the program's own core could go on without UnixLib's lock, and two threads mixed up their return addresses. Put right in UnixLib 5.0.3.20, which this is built with. NativeSupport 0.57 should also cure it for beta 2. Found from Chris Gransden's log. Not yet run there. Until then, `Set QEMU$MWC 0`.
 - **A PC started from the command line without `-nic` stopped with "failed to find romfile"** (51). Its network card's boot ROM isn't supplied, and is only for starting from a network. Reported by the RISC OS on Linux project.
 - **A program could stop QEMU with an "Illegal instruction"** (53). Where the code made for an addition or subtraction knew the carry in advance, it set the flag with an instruction programs aren't allowed. This is QEMU's own fault, on every 32-bit ARM. Mac OS 9 showed it, on the PowerPC port that isn't in this release. We haven't seen it with a PC.
+- **Sound clicked in DOS programs that fill a small buffer as it plays,** such as Impulse Tracker (54). The Sound Blaster 16 read as much as there was room for, before the program had been told that it could fill the next part. It now waits for each interrupt to be seen. A four-channel tune had about ten clicks a second and now has none, on a PC build of QEMU; not yet run on RISC OS. This is QEMU's own fault. Reported by André Timmermans.
 - QEMU for computers other than ARM builds again: patch 46 left it unable to link (47).
 
 ### Known problems
