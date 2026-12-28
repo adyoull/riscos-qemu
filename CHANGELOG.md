@@ -42,6 +42,7 @@ All the changes made to QEMU 10.2.0 and its libraries for RISC OS. The numbers i
 - Age of Empires II Gold installs from its CD image and plays, on the PC test build.
 - Once in about 40 starts, Mac OS stopped early with "Apple Audio Extension: illegal instruction" (PC test build). Not explained.
 - **Shorter code for what programs do most** (62): shifts, compares and the branches after them, and asking for interrupts only where a loop comes through. Age of Empires II's own code takes 17% fewer ARM instructions for the same work (counted from two profiles, not timed). `QEMU$PPCShort 0` turns it off.
+- **Changes of task cost less** (66). Mac OS 9 clears and rewrites its table of large memory areas each time, and QEMU forgot 32 pages or more for each write: about 9% of the processor's time in Quake III. It now only forgets what has changed.
 - **Discs can be changed while a Mac is on** (61). A Mac says no when it's using the CD: drag its icon to the Trash inside the Mac, then choose the next from the menu, or drop it on the window. Tried on a Raspberry Pi 4. There's no floppy drive: a floppy's image goes in the CD drive.
 - **Games tried on a Raspberry Pi 4** (Mac OS 9.2.1, G3):
 
@@ -49,9 +50,11 @@ All the changes made to QEMU 10.2.0 and its libraries for RISC OS. The numbers i
 |---|---|
 | Quake III Arena demo, its own timed demo, 640x480, before (62), two runs | 15.6, 15.8 |
 | The same, with it, three runs | 15.5, 15.5, 16.8 |
+| The same, with (66) too, two runs | 17.1, 17.2 |
 | Age of Empires II Gold, 800x600, town, before (62) | about 12 |
 | The same, over unexplored land | 16-21 |
 
+- In that demo the Mac's processor never waits for the drawing, which takes about 14 ms a picture on other cores. So only a faster emulated processor would speed it up, not faster drawing.
 - Known: Age of Empires II's opening film is black, with its sound. Quake III takes nearly two minutes to load a level.
 - Not done: Glide programs on the Mac, and the parts of OpenGL listed in `macos/risc3d-gfx/README.md`. Restart has only run on the PC test build so far. Not tried yet on RISC OS: the network, a G4, the ARMX6.
 - The G4s from the 7450 on stick at the end of "Starting Up", and the 603e and 604e show nothing, so they aren't offered.

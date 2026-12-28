@@ -1,0 +1,256 @@
+From e2051b2e173599655d67bc029d5796ee8ccf7317 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 23:06:45 +0000
+Subject: [PATCH] target/ppc: flush only for BATs that have changed
+
+Mac OS 9's nanokernel clears and writes the BATs again for each change of
+task, and each write flushed 32 pages or more from every part of the TLB:
+about 9% of the processor's time in Quake III. It does so with translation
+off, when nothing in the TLB that came from a BAT can be used or made. So
+wait until translation is on again, and flush what's then different, only
+where translated addresses are.
+---
+ target/ppc/cpu.h         |   7 +++
+ target/ppc/cpu_init.c    |   3 +
+ target/ppc/helper_regs.c |   4 ++
+ target/ppc/helper_regs.h |   1 +
+ target/ppc/machine.c     |   4 ++
+ target/ppc/mmu_helper.c  | 117 ++++++++++++++++++++++++---------------
+ 6 files changed, 91 insertions(+), 45 deletions(-)
+
+diff --git a/target/ppc/cpu.h b/target/ppc/cpu.h
+index 8e47728..8ab84e9 100644
+--- a/target/ppc/cpu.h
++++ b/target/ppc/cpu.h
+@@ -1346,6 +1346,13 @@ struct CPUArchState {
+     uint32_t nb_BATs;      /* number of BATs */
+     target_ulong DBAT[2][8];
+     target_ulong IBAT[2][8];
++    /*
++     * What the BATs were when the TLB's entries were made, if bats_changed:
++     * changes made with translation off wait until it's turned on again.
++     */
++    target_ulong DBAT_tlb[2][8];
++    target_ulong IBAT_tlb[2][8];
++    bool bats_changed;
+     /* PowerPC TLB registers (for 4xx, e500 and 60x software driven TLBs) */
+     int32_t nb_tlb;  /* Total number of TLB */
+     int tlb_per_way; /* Speed-up helper: used to avoid divisions at run time */
+diff --git a/target/ppc/cpu_init.c b/target/ppc/cpu_init.c
+index 134feaf..f1f24d3 100644
+--- a/target/ppc/cpu_init.c
++++ b/target/ppc/cpu_init.c
+@@ -7292,6 +7292,9 @@ static void ppc_cpu_reset_hold(Object *obj, ResetType type)
+        the last system left in them would send it somewhere else */
+     memset(env->IBAT, 0, sizeof(env->IBAT));
+     memset(env->DBAT, 0, sizeof(env->DBAT));
++    memset(env->IBAT_tlb, 0, sizeof(env->IBAT_tlb));
++    memset(env->DBAT_tlb, 0, sizeof(env->DBAT_tlb));
++    env->bats_changed = false;
+ 
+     if (tcg_enabled()) {
+         cpu_breakpoint_remove_all(cs, BP_CPU);
+diff --git a/target/ppc/helper_regs.c b/target/ppc/helper_regs.c
+index ca79309..3de1ec9 100644
+--- a/target/ppc/helper_regs.c
++++ b/target/ppc/helper_regs.c
+@@ -352,6 +352,10 @@ int hreg_store_msr(CPUPPCState *env, target_ulong value, int alter_hv)
+     env->msr = value;
+     hreg_compute_hflags(env);
+ #if !defined(CONFIG_USER_ONLY)
++    if (unlikely(env->bats_changed) &&
++        (value & (R_MSR_IR_MASK | R_MSR_DR_MASK))) {
++        ppc_flush_changed_bats(env);
++    }
+     ppc_maybe_interrupt(env);
+ 
+     if (unlikely(FIELD_EX64(env->msr, MSR, POW))) {
+diff --git a/target/ppc/helper_regs.h b/target/ppc/helper_regs.h
+index b928c2c..01709ea 100644
+--- a/target/ppc/helper_regs.h
++++ b/target/ppc/helper_regs.h
+@@ -32,6 +32,7 @@ int hreg_store_msr(CPUPPCState *env, target_ulong value, int alter_hv);
+ static inline void check_tlb_flush(CPUPPCState *env, bool global) { }
+ #else
+ void check_tlb_flush(CPUPPCState *env, bool global);
++void ppc_flush_changed_bats(CPUPPCState *env);
+ #endif
+ 
+ #endif /* HELPER_REGS_H */
+diff --git a/target/ppc/machine.c b/target/ppc/machine.c
+index 55ac348..5094059 100644
+--- a/target/ppc/machine.c
++++ b/target/ppc/machine.c
+@@ -257,6 +257,10 @@ static int cpu_post_load(void *opaque, int version_id)
+         env->IBAT[0][i + 4] = env->spr[SPR_IBAT4U + 2 * i];
+         env->IBAT[1][i + 4] = env->spr[SPR_IBAT4U + 2 * i + 1];
+     }
++    /* the TLB is empty */
++    memcpy(env->IBAT_tlb, env->IBAT, sizeof(env->IBAT));
++    memcpy(env->DBAT_tlb, env->DBAT, sizeof(env->DBAT));
++    env->bats_changed = false;
+ 
+     if (!cpu->vhyp) {
+         ppc_store_sdr1(env, env->spr[SPR_SDR1]);
+diff --git a/target/ppc/mmu_helper.c b/target/ppc/mmu_helper.c
+index 33fc5e6..493f2fb 100644
+--- a/target/ppc/mmu_helper.c
++++ b/target/ppc/mmu_helper.c
+@@ -146,6 +146,13 @@ static void booke206_flush_tlb(CPUPPCState *env, int flags,
+ /*****************************************************************************/
+ /* BATs management */
+ #if !defined(FLUSH_ALL_TLBS)
++/* BATs are only used with translation on: see hreg_compute_hflags_value() */
++#if defined(TARGET_PPC64)
++#define BAT_MMUIDX 0x33
++#else
++#define BAT_MMUIDX 0x03
++#endif
++
+ static inline void do_invalidate_BAT(CPUPPCState *env, target_ulong BATu,
+                                      target_ulong mask)
+ {
+@@ -165,7 +172,7 @@ static inline void do_invalidate_BAT(CPUPPCState *env, target_ulong BATu,
+                   " to " TARGET_FMT_lx " (" TARGET_FMT_lx ")\n",
+                   base, end, mask);
+     for (page = base; page != end; page += TARGET_PAGE_SIZE) {
+-        tlb_flush_page(cs, page);
++        tlb_flush_page_by_mmuidx(cs, page, BAT_MMUIDX);
+     }
+     qemu_log_mask(CPU_LOG_MMU, "Flush done\n");
+ }
+@@ -179,70 +186,90 @@ static inline void dump_store_bat(CPUPPCState *env, char ID, int ul, int nr,
+                   value, env->nip);
+ }
+ 
+-void helper_store_ibatu(CPUPPCState *env, uint32_t nr, target_ulong value)
++/* The pages that a BAT covers, if it's valid in either mode */
++static void flush_bat(CPUPPCState *env, target_ulong batu)
+ {
+-    target_ulong mask;
+-
+-    dump_store_bat(env, 'I', 0, nr, value);
+-    if (env->IBAT[0][nr] != value) {
+-        mask = (value << 15) & 0x0FFE0000UL;
+-#if !defined(FLUSH_ALL_TLBS)
+-        do_invalidate_BAT(env, env->IBAT[0][nr], mask);
+-#endif
+-        /*
+-         * When storing valid upper BAT, mask BEPI and BRPN and
+-         * invalidate all TLBs covered by this BAT
+-         */
+-        mask = (value << 15) & 0x0FFE0000UL;
+-        env->IBAT[0][nr] = (value & 0x00001FFFUL) |
+-            (value & ~0x0001FFFFUL & ~mask);
+-        env->IBAT[1][nr] = (env->IBAT[1][nr] & 0x0000007B) |
+-            (env->IBAT[1][nr] & ~0x0001FFFF & ~mask);
+ #if !defined(FLUSH_ALL_TLBS)
+-        do_invalidate_BAT(env, env->IBAT[0][nr], mask);
++    if (batu & (BATU32_VS | BATU32_VP)) {
++        do_invalidate_BAT(env, batu, (batu << 15) & 0x0FFE0000UL);
++    }
+ #else
+-        tlb_flush(env_cpu(env));
++    tlb_flush(env_cpu(env));
+ #endif
++}
++
++static void flush_changed_bats(CPUPPCState *env, target_ulong bat[2][8],
++                               target_ulong tlb[2][8])
++{
++    int i;
++
++    for (i = 0; i < env->nb_BATs && i < 8; i++) {
++        if (bat[0][i] != tlb[0][i] || bat[1][i] != tlb[1][i]) {
++            flush_bat(env, tlb[0][i]);
++            if (bat[0][i] != tlb[0][i]) {
++                flush_bat(env, bat[0][i]);
++            }
++            tlb[0][i] = bat[0][i];
++            tlb[1][i] = bat[1][i];
++        }
++    }
++}
++
++/*
++ * Mac OS 9 clears and rewrites the BATs each time it changes tasks, mostly
++ * with the values they had, and does it with translation off. The TLB can't
++ * gain or use an entry made from a BAT until translation is on again, so only
++ * what's different by then needs flushing.
++ */
++void ppc_flush_changed_bats(CPUPPCState *env)
++{
++    env->bats_changed = false;
++    flush_changed_bats(env, env->IBAT, env->IBAT_tlb);
++    flush_changed_bats(env, env->DBAT, env->DBAT_tlb);
++}
++
++static void store_bat(CPUPPCState *env, target_ulong bat[2][8], int ul,
++                      uint32_t nr, target_ulong value, bool on)
++{
++    if (ul == 0 && bat[0][nr] != value) {
++        /* When storing valid upper BAT, mask BEPI and BRPN */
++        target_ulong mask = (value << 15) & 0x0FFE0000UL;
++
++        bat[0][nr] = (value & 0x00001FFFUL) |
++            (value & ~0x0001FFFFUL & ~mask);
++        bat[1][nr] = (bat[1][nr] & 0x0000007B) |
++            (bat[1][nr] & ~0x0001FFFF & ~mask);
++    } else if (ul == 1) {
++        bat[1][nr] = value;
++    }
++    env->bats_changed = true;
++    if (on) {
++        ppc_flush_changed_bats(env);
+     }
+ }
+ 
++void helper_store_ibatu(CPUPPCState *env, uint32_t nr, target_ulong value)
++{
++    dump_store_bat(env, 'I', 0, nr, value);
++    store_bat(env, env->IBAT, 0, nr, value, FIELD_EX64(env->msr, MSR, IR));
++}
++
+ void helper_store_ibatl(CPUPPCState *env, uint32_t nr, target_ulong value)
+ {
+     dump_store_bat(env, 'I', 1, nr, value);
+-    env->IBAT[1][nr] = value;
++    store_bat(env, env->IBAT, 1, nr, value, FIELD_EX64(env->msr, MSR, IR));
+ }
+ 
+ void helper_store_dbatu(CPUPPCState *env, uint32_t nr, target_ulong value)
+ {
+-    target_ulong mask;
+-
+     dump_store_bat(env, 'D', 0, nr, value);
+-    if (env->DBAT[0][nr] != value) {
+-        /*
+-         * When storing valid upper BAT, mask BEPI and BRPN and
+-         * invalidate all TLBs covered by this BAT
+-         */
+-        mask = (value << 15) & 0x0FFE0000UL;
+-#if !defined(FLUSH_ALL_TLBS)
+-        do_invalidate_BAT(env, env->DBAT[0][nr], mask);
+-#endif
+-        mask = (value << 15) & 0x0FFE0000UL;
+-        env->DBAT[0][nr] = (value & 0x00001FFFUL) |
+-            (value & ~0x0001FFFFUL & ~mask);
+-        env->DBAT[1][nr] = (env->DBAT[1][nr] & 0x0000007B) |
+-            (env->DBAT[1][nr] & ~0x0001FFFF & ~mask);
+-#if !defined(FLUSH_ALL_TLBS)
+-        do_invalidate_BAT(env, env->DBAT[0][nr], mask);
+-#else
+-        tlb_flush(env_cpu(env));
+-#endif
+-    }
++    store_bat(env, env->DBAT, 0, nr, value, FIELD_EX64(env->msr, MSR, DR));
+ }
+ 
+ void helper_store_dbatl(CPUPPCState *env, uint32_t nr, target_ulong value)
+ {
+     dump_store_bat(env, 'D', 1, nr, value);
+-    env->DBAT[1][nr] = value;
++    store_bat(env, env->DBAT, 1, nr, value, FIELD_EX64(env->msr, MSR, DR));
+ }
+ 
+ /*****************************************************************************/
