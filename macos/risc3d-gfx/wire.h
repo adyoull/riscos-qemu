@@ -26,7 +26,7 @@
 #define W_WAIT      0x18                /* a read waits until all is drawn */
 #define W_BUSY      0x1c                /* 1 if it isn't */
 #define W_MAGIC_IS  0x52334447
-#define W_VERSION_IS 1
+#define W_VERSION_IS 2
 
 /* Commands. A context's number is 0 to 15, a texture's 1 to 3000. */
 enum {
@@ -51,7 +51,60 @@ enum {
     W_TEXTURE_GONE,     /* texture */
     W_RECT,             /* a texture as it is: texture, left, top, width,
                            height, depth (a float), alpha (a float) */
+    W_GLSHOW,           /* address, bytes in a row and bits as W_SHOW; then
+                           OpenGL's context; and in its picture the left |
+                           top << 16, right and bottom of what's seen */
 };
 #define W_WORDS_MAX 0xffffff
+
+/* OpenGL's: a command with the top bit set has its number in the next 15 and
+ * its words in the last 16. The numbers after X_N are in gl-gen.h. An answer
+ * is in the memory from W_REPLY on, once W_WAIT has been read. */
+#define W_GL        0x80000000u
+#define W_GL_WORDS  0xffff
+#define W_REPLY     0x700000
+#define W_REPLY_SIZE 0xf0000
+#define W_GL_ERROR  0x7ff000            /* the first error since it was last 0 */
+#define GL_CONTEXTS 16                  /* 1 to 15 */
+enum {
+    X_NONE,
+    X_CONTEXT,          /* context, one to share with or 0 */
+    X_GONE,             /* context */
+    X_USE,              /* context, or 0 */
+    X_SIZE,             /* context, width, height, first: set the viewport */
+    X_DATA,             /* where, all the bytes, bytes in this one; then those.
+                           What the next command that needs data uses */
+    X_ARRAY,            /* which (A_...), size, type, first, count, bytes from
+                           one to the next, bytes before the first: with data */
+    X_ARRAY_OFF,        /* which */
+    X_DRAW_ARRAYS,      /* mode, first, count */
+    X_DRAW_ELEMENTS,    /* mode, count, type: with data */
+    X_TEX_IMAGE,        /* dimensions, target, level, format inside, width,
+                           height, depth, border, format, type, has data */
+    X_TEX_SUB,          /* dimensions, target, level, x, y, z, width, height,
+                           depth, format, type: with data */
+    X_TEX_PACKED,       /* target, level, format inside, width, height, border,
+                           bytes: with data */
+    X_TEX_PACKED_SUB,   /* target, level, x, y, width, height, format, bytes */
+    X_DRAW_PIXELS,      /* width, height, format, type: with data */
+    X_BITMAP,           /* width, height, 4 floats, has data */
+    X_STIPPLE,          /* 32 words */
+    X_PIXEL_MAP,        /* map, how many; floats */
+    X_BIND,             /* target, texture */
+    X_DELETE_TEXTURES,  /* how many; names */
+    X_DELETE_LISTS,     /* first, how many */
+    X_CALL_LISTS,       /* how many; names */
+    X_NEW_LIST,         /* list, mode */
+    X_DRAW_BUFFER,      /* buffer */
+    X_READ_BUFFER,      /* buffer */
+    /* with an answer: */
+    X_GET,              /* what: 16 words. 0 whole numbers, 1 floats */
+    X_GET_MORE,         /* G_..., then up to 3 words, and 0 or 1: 4 words */
+    X_READ_PIXELS,      /* x, y, width, height, format, type */
+    X_GET_IMAGE,        /* target, level, format, type, first row, rows */
+    X_STRING,           /* name: its text */
+    X_N
+};
+enum { A_VERTEX, A_NORMAL, A_COLOR, A_TEX, A_TEX_LAST = A_TEX + 7, A_N };
 
 #endif

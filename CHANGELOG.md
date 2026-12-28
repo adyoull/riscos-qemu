@@ -30,8 +30,18 @@ All the changes made to QEMU 10.2.0 and its libraries for RISC OS. The numbers i
 | 100 of 200 pixels | 5.7 | 154.3 |
 
 - The keyboard and pointer work, and the Windows key is Command. It needs patch 53: without that it stopped soon after its desktop appeared.
+- **OpenGL for the Mac** (60): our own OpenGLLibrary, "RISC3D OpenGL" on the same disc. It has every name that Apple's has, and Apple's GLU library works with it. The Mac's processor only copies each call; turning, lighting and drawing are done by RISC OS's OpenGL, on the GPU with RISC3D. Drag it to the System Folder with the other; Apple's can stay, as Mac OS takes the newer. GLTest is the program that shows and times it.
+
+| GLTest, pictures a second | Apple's OpenGL, PC test build | RISC3D OpenGL, PC test build | RISC3D OpenGL, Raspberry Pi 4 |
+|---|---|---|---|
+| A scene: textured floor in fog, a lit donut and a coloured one, see-through and flat things | 1.7 | 220 | 134 |
+| Four lit and textured donuts, 20,480 triangles | 0.7 | 127 | 106 |
+| 2,000 triangles, each corner a call | 21 | 435 | 106 |
+
 - Restart works on a Mac (59). It stopped with a black screen: what Mac OS had set in the processor's address registers was still there after the reset.
-- Not done: OpenGL and Glide programs on the Mac. Restart has only run on the PC test build so far. Not tried yet on RISC OS: the network, a G4, the ARMX6.
+- Age of Empires II Gold installs from its CD image and plays, on the PC test build.
+- Once in about 40 starts, Mac OS stopped early with "Apple Audio Extension: illegal instruction" (PC test build). Not explained.
+- Not done: Glide programs on the Mac, and the parts of OpenGL listed in `macos/risc3d-gfx/README.md`. Restart has only run on the PC test build so far. Not tried yet on RISC OS: the network, a G4, the ARMX6.
 - The G4s from the 7450 on stick at the end of "Starting Up", and the 603e and 604e show nothing, so they aren't offered.
 - For testing: `tests/ppcf` in the patched QEMU puts odd and ordinary numbers through 36 kinds of calculation with it off and on. 180 million on each were the same.
 

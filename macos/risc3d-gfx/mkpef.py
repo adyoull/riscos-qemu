@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Andrew Youll
-"""A PowerPC ELF shared object as a Mac OS file: mkpef.py IN.so OUT.bin NAME TYPE CREATOR FRAGMENT [KIND]
+"""A PowerPC ELF shared object as a Mac OS file: mkpef.py IN.so OUT.bin NAME TYPE CREATOR FRAGMENT [KIND [VERSION]]
 
 OUT.bin is MacBinary: the PEF container is the data fork, and 'cfrg' 0 is in
 the resource fork. KIND is app, or lib (the default). All of the object
 becomes one section, code and data, so its code can find its data by
 distance; the words that hold addresses are relocated by Mac OS. The names
-used: init_vector or main_vector (transition vectors in the object's data)
-and the import slots that glue.S makes.
+used: init_vector, term_vector or main_vector (transition vectors in the object's data),
+e_NAME (one to export as NAME), x_NAME (a variable to) and the import slots
+that glue.S makes.
 """
 import struct, sys, time
 
-LIBRARIES = {'I': b'InterfaceLib', 'N': b'NameRegistryLib', 'R': b'QuickDraw\xaa 3D Accelerator', 'M': b'MathLib'}
+LIBRARIES = {'I': b'InterfaceLib', 'N': b'NameRegistryLib', 'G': b'OpenGLLibrary', 'U': b'OpenGLUtility', 'R': b'QuickDraw\xaa 3D Accelerator', 'M': b'MathLib'}
 
 
 def elf(path):
@@ -45,7 +46,36 @@ def elf(path):
     return image, sorted(relocs), symbols
 
 
-def pef(image, relocs, symbols):
+def exported(symbols, strings):
+    """The names that start with e_, as PEF's hash table has them. x_ is a variable, not a function"""
+    out = []
+    for n, v in symbols.items():
+        if n[:2] not in ('e_', 'x_'):
+            continue
+        name, h = n[2:].encode(), 0
+        for c in name:                  # signed, 32 bits
+            s = h - (1 << 32) if h >> 31 else h
+            h = (((s << 1) - (s >> 16)) ^ c) & 0xffffffff
+        s = h - (1 << 32) if h >> 31 else h
+        out.append((len(name) << 16 | (s ^ s >> 16) & 0xffff, name, v, 1 if n[0] == 'x' else 2))
+    power = 0
+    while 1 << power < len(out) / 2 and out:
+        power += 1
+    slot = lambda k: (k ^ k >> power) & (1 << power) - 1
+    out.sort(key=lambda x: (slot(x[0]), x[1]))
+    table = b''
+    for i in range(1 << power):
+        k = [j for j, x in enumerate(out) if slot(x[0]) == i]
+        table += struct.pack('>I', len(k) << 18 | (k[0] if k else 0))
+    keys = b''.join(struct.pack('>I', x[0]) for x in out)
+    names = b''
+    for _, n, v, kind in out:
+        names += struct.pack('>IIh', kind << 24 | len(strings), v, 0)
+        strings.extend(n + b'\0')
+    return power, len(out), table + keys + names
+
+
+def pef(image, relocs, symbols, version=0):
     imports = sorted((v, n) for n, v in symbols.items() if n.startswith('imp$'))
     libs = []
     for _, n in imports:
@@ -91,18 +121,20 @@ def pef(image, relocs, symbols):
             words.append(0x6000 | i)    # RelocSmByImport
         at += 4
     assert len(order) < 512
+    power, count, export = exported(symbols, strings)
     strings += bytes(-len(strings) % 4)
     relo = 56 + len(table_l) + len(table_s) + 12
     stro = relo + 2 * len(words)
     stro += stro % 4
     main, init = symbols.get('main_vector'), symbols.get('init_vector')
+    term = symbols.get('term_vector')
     loader = struct.pack('>iIiIiIIIIIIIII', -1 if main is None else 0, main or 0, -1 if init is None else 0,
-                         init or 0, -1, 0, len(libs), len(order), 1, relo, stro, stro + len(strings), 0, 0)
+                         init or 0, -1 if term is None else 0, term or 0, len(libs), len(order), 1, relo, stro, stro + len(strings), power, count)
     loader += table_l + table_s + struct.pack('>HHII', 0, 0, len(words), 0)
     loader += struct.pack('>%dH' % len(words), *words)
-    loader += bytes(stro - len(loader)) + strings + bytes(4)
+    loader += bytes(stro - len(loader)) + strings + export
     head = struct.pack('>4s4s4sIIIIIHHI', b'Joy!', b'peff', b'pwpc', 1, int(time.time()) + 2082844800 & 0xffffffff,
-                       0, 0, 0, 2, 1, 0)
+                       0, 0, version, 2, 1, 0)
     a = 40 + 2 * 28
     a += -a % 16
     c = a + len(image)
@@ -114,9 +146,9 @@ def pef(image, relocs, symbols):
     return out + bytes(c - len(out)) + loader
 
 
-def cfrg(name, kind, length):
+def cfrg(name, kind, length, version=0):
     n = bytes([len(name)]) + name
-    m = struct.pack('>4sHBBIIIHBBIIIHHH', b'pwpc', 0, 0, 0, 0, 0, 0, 0, 1 if kind == 'app' else 0, 1, 0, 0, 0, 0, 0, 0)
+    m = struct.pack('>4sHBBIIIHBBIIIHHH', b'pwpc', 0, 0, 0, version, 0, 0, 0, 1 if kind == 'app' else 0, 1, 0, 0, 0, 0, 0, 0)
     size = len(m) + len(n)
     n += bytes(-size % 4)
     m = m[:-2] + struct.pack('>H', len(m) + len(n)) + n
@@ -169,8 +201,9 @@ def macbinary(name, ftype, creator, data, rsrc, flags=0):
 if __name__ == '__main__':
     so, out, name, ftype, creator, frag = sys.argv[1:7]
     kind = sys.argv[7] if len(sys.argv) > 7 else 'lib'
-    p = pef(*elf(so))
-    items = [(b'cfrg', 0, cfrg(frag.encode('mac-roman'), kind, len(p)))]
+    version = int(sys.argv[8]) if len(sys.argv) > 8 else 0
+    p = pef(*elf(so), version)
+    items = [(b'cfrg', 0, cfrg(frag.encode('mac-roman'), kind, len(p), version))]
     if kind == 'app':                   # 'SIZE': 32-bit clean, takes events in the background; 4 MB
         items.append((b'SIZE', -1, struct.pack('>HII', 0x58c0, 4 << 20, 2 << 20)))
     open(out, 'wb').write(macbinary(name.encode('mac-roman'), ftype.encode(), creator.encode(), p, resources(items)))

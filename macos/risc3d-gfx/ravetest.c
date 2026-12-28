@@ -21,7 +21,6 @@ HIDE u8 Button(void);
 HIDE u32 TickCount(void);
 HIDE void ExitToShell(void);
 HIDE void Microseconds(u32 *t);
-HIDE GDevice **GetMainDevice(void);
 HIDE u8 WaitNextEvent(u16 mask, Event *e, u32 sleep, void *region);
 
 HIDE void *QADeviceGetFirstEngine(const QDevice *d);

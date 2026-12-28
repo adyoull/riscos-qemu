@@ -14,6 +14,8 @@ common:
         mflr    0
         stw     0,4(1)
         stwu    1,-80(1)
+        lwz     0,88(1)                 /* the ninth argument, if there is one */
+        stw     0,56(1)                 /* to where a Mac has it */
         lwz     0,0(12)
         lwz     2,4(12)
         mtctr   0
@@ -70,4 +72,48 @@ imp$\library\()$\name:
         METHOD  q_sync 17
         METHOD  q_submit 19
         METHOD  q_mesh 21
+#endif
+
+#ifdef DISPATCH_COUNT
+/* Programs can call through a table in the context, which has a function for
+ * each of OpenGL's with one more argument in front. These drop that. */
+        .globl  dispatch_code
+        .hidden dispatch_code
+dispatch_code:
+        .set    i,0
+        .rept   DISPATCH_COUNT
+        li      11,4*i
+        b       drop_first
+        .set    i,i+1
+        .endr
+drop_first:
+        mflr    0
+        bcl     20,31,1f
+1:      mflr    12
+        mtlr    0
+        addis   12,12,(dispatch_to-1b)@ha
+        addi    12,12,(dispatch_to-1b)@l
+        lwzx    12,12,11
+        mr      3,4
+        mr      4,5
+        mr      5,6
+        mr      6,7
+        mr      7,8
+        mr      8,9
+        mr      9,10
+        lwz     10,56(1)                /* the ninth */
+        mtctr   12
+        stw     0,8(1)                  /* where a Mac's function keeps it */
+        stwu    1,-80(1)
+        lwz     0,140(1)                /* the tenth to the twelfth are the */
+        stw     0,56(1)                 /* ninth to the eleventh */
+        lwz     0,144(1)
+        stw     0,60(1)
+        lwz     0,148(1)
+        stw     0,64(1)
+        bctrl
+        addi    1,1,80
+        lwz     0,8(1)
+        mtlr    0
+        blr
 #endif

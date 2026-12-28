@@ -7,24 +7,9 @@
  * as it is into memory shared with QEMU's card, which has it drawn by the
  * computer that QEMU runs on: the Mac's processor only copies.
  */
-#include "mac.h"
-#include "wire.h"
+#include "queue.h"
 
-#define CONTEXTS 16
-#define TEXTURES 3000
 #define TAGS    160
-
-/* What programs that have us share: the commands not sent yet, and which
- * numbers are taken. In system memory, found
- * by a word in the shared memory's last page. */
-typedef struct {
-    u32 magic;
-    u32 used;                           /* bytes, of the buffer at QUEUE */
-    u8 *queue;
-    void *current;                      /* the context that's in use */
-    u8 context[CONTEXTS];
-    u8 texture[TEXTURES + 1];
-} Shared;
 
 typedef struct {
     u32 number;
@@ -46,64 +31,11 @@ typedef struct {
     u32 shown;                          /* when it last was */
 } Private;
 
-static volatile u32 *reg;
-static u8 *mem;
-static u32 mem_size, room;
-static Shared *shared;
-
-/* ---- the queue ---------------------------------------------------------- */
-
-static void run(void)
-{
-    if (shared->used) {
-        reg[W_RUN / 4] = shared->used;
-        shared->used = 0;
-        shared->queue = mem + reg[W_BUFFER / 4];
-    }
-}
-
-/* Room for a command of N words after the first */
-static u32 *put(u32 op, u32 n)
-{
-    Shared *s = shared;
-    u32 at = s->used, *p;
-
-    if (at + 4 * n + 4 > room) {
-        run();
-        at = 0;
-    }
-    p = (u32 *)(s->queue + at);
-    s->used = at + 4 * n + 4;
-    *p = op << 24 | (n + 1);
-    return p + 1;
-}
-
 static void use(Private *c)
 {
     if (shared->current != c) {
         shared->current = c;
         put(W_USE, 1)[0] = c->number;
-    }
-}
-
-/* Eight bytes at a time, as doubles: they're only moved */
-static void copy(u32 *d, const void *from, u32 words)
-{
-    const double *s = from;
-    double *t = (double *)d;
-
-    for (; words >= 8; words -= 8, s += 4, t += 4) {
-        double a = s[0], b = s[1], e = s[2], f = s[3];
-
-        t[0] = a;
-        t[1] = b;
-        t[2] = e;
-        t[3] = f;
-    }
-    d = (u32 *)t;
-    while (words--) {
-        *d++ = *(const u32 *)s;
-        s = (const double *)((const u32 *)s + 1);
     }
 }
 
@@ -298,37 +230,10 @@ static void start(const QContext *q, const QRect *dirty, const QContext *first)
 static i32 swap(const QContext *q, const QRect *changed)
 {
     Private *c = q->priv;
-    PixMap *pm = *(*c->gd)->pixmap;
-    i32 row = pm->row & 0x3fff, x = LM_MOUSE->h, y = LM_MOUSE->v;
-    int near = x > c->rect.left - 32 && x < c->rect.right + 32 && y > c->rect.top - 32 && y < c->rect.bottom + 32;
-    int shield = near && *LM_CURSOR_SEEN;
-    u32 now = *LM_TICKS, *p;
+    Rect r = { c->rect.top, c->rect.left, c->rect.bottom, c->rect.right };
 
-    /* Mac OS draws the pointer on the picture, and puts back what was under
-       it. So it has to be off while the picture changes. While a program has
-       it hidden, only a picture that nothing follows has to be waited for:
-       it may be shown again after that. */
-    if (shield) {
-        Rect r = { c->rect.top, c->rect.left, c->rect.bottom, c->rect.right };
-
-        ShieldCursor(&r, 0);
-    }
     use(c);
-    p = put(W_SHOW, 7);
-    p[0] = (u32)pm->base + c->rect.top * row + c->rect.left * (pm->size / 8);
-    p[1] = row;
-    p[2] = pm->size;
-    p[3] = p[4] = 0;
-    p[5] = c->rect.right - c->rect.left;
-    p[6] = c->rect.bottom - c->rect.top;
-    run();
-    if (shield || (near && now - c->shown > 10)) {
-        (void)reg[W_WAIT / 4];
-    }
-    if (shield) {
-        ShowCursor();
-    }
-    c->shown = now;
+    show(W_SHOW, 0, *(*c->gd)->pixmap, &r, &r, &c->shown);
     return Q_OK;
 }
 
@@ -698,68 +603,13 @@ VECTOR(get_method);
 
 /* ---- the start ---------------------------------------------------------- */
 
-static int find_card(void)
-{
-    void *cookie;
-    RegEntry e;
-    u8 done = 0;
-    u32 op = 5, id, size, address[6];
-
-    if (RegistryEntryIterateCreate(&cookie)) {
-        return 0;
-    }
-    while (!RegistryEntryIterate(&cookie, op, &e, &done) && !done) {
-        op = 1;
-        size = 4;
-        if (RegistryPropertyGet(&e, "device-id", &id, &size) || id != W_DEVICE) {
-            continue;
-        }
-        size = 4;
-        if (RegistryPropertyGet(&e, "vendor-id", &id, &size) || id != W_VENDOR) {
-            continue;
-        }
-        size = sizeof address;
-        if (!RegistryPropertyGet(&e, "AAPL,address", address, &size) && size >= 8) {
-            reg = (volatile u32 *)address[0];
-            mem = (u8 *)address[1];
-            break;
-        }
-    }
-    RegistryEntryIterateDispose(&cookie);
-    return reg && reg[W_MAGIC / 4] == W_MAGIC_IS && reg[W_VERSION / 4] == W_VERSION_IS;
-}
-
 /* Mac OS calls this in each program that RAVE loads it for. An error would
  * have RAVE say so; without the card there's just nothing to register. */
 static i16 init(void *block)
 {
-    u32 *last;
-
-    if (!find_card()) {
-        return 0;
+    if (attach()) {
+        QARegisterEngine(&v_get_method);
     }
-    mem_size = reg[W_SIZE / 4];
-    room = reg[W_ROOM / 4];
-    last = (u32 *)(mem + mem_size - 8);
-    if (last[0] == W_MAGIC_IS && last[1]) {
-        shared = (Shared *)last[1];
-    }
-    if (!shared || shared->magic != W_MAGIC_IS) {
-        u32 i;
-
-        shared = NewPtrSys(sizeof *shared);
-        if (!shared) {
-            return 0;
-        }
-        for (i = 0; i < sizeof *shared; i++) {
-            ((u8 *)shared)[i] = 0;
-        }
-        shared->magic = W_MAGIC_IS;
-        shared->queue = mem + reg[W_BUFFER / 4];
-        last[0] = W_MAGIC_IS;
-        last[1] = (u32)shared;
-    }
-    QARegisterEngine(&v_get_method);
     return 0;
 }
 HIDE const Vector init_vector = { (void *)init, 0 };

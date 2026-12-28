@@ -56,6 +56,17 @@ HIDE void ShowCursor(void);
 #define LM_CURSOR_SEEN  ((const volatile u8 *)0x8cc)
 #define LM_TICKS        ((const volatile u32 *)0x16a)
 
+HIDE GDevice **GetMainDevice(void);
+typedef struct {
+    i16 device;
+    PixMap **pixmap;
+    i16 version;                        /* the top two bits: it's in colour */
+    void *vars;
+    i16 extra, pen;
+    Rect rect;
+    i16 **seen;                         /* a region: its size, a Rect, more if it isn't a rectangle */
+} __attribute__((packed)) Port;
+
 /* The Name Registry */
 typedef struct { u32 opaque[4]; } RegEntry;
 HIDE i16 RegistryEntryIterateCreate(void **cookie);

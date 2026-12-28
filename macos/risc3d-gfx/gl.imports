@@ -1,0 +1,10 @@
+IMPORT I NewPtrClear
+IMPORT I NewPtrSys
+IMPORT I DisposePtr
+IMPORT I ShieldCursor
+IMPORT I ShowCursor
+IMPORT I GetMainDevice
+IMPORT N RegistryEntryIterateCreate
+IMPORT N RegistryEntryIterateDispose
+IMPORT N RegistryEntryIterate
+IMPORT N RegistryPropertyGet
