@@ -59,7 +59,7 @@ All the changes made to QEMU 10.2.0 and its libraries for RISC OS. The numbers i
 
 ## 10.2.0-riscos1-beta3 (28 December 2026)
 
-A graphics card of our own for Direct3D games, and two faults put right on RISC OS on Linux. Your PCs, their settings and their discs carry on as they are: replace `!QEMU` with the new one.
+A graphics card of our own for Direct3D games, and two faults put right on RISC OS on Linux, sound in DOS programs, and an easier way to change discs. Your PCs, their settings and their discs carry on as they are: replace `!QEMU` with the new one.
 
 ### New: a graphics card of our own, RISC3D GFX
 
@@ -99,10 +99,11 @@ A graphics card of our own for Direct3D games, and two faults put right on RISC 
 ### Fixed
 
 - **Red and blue were swapped on RISC OS on Linux with a GPU,** in 16 million colours (50). Patch 39 only put it right without one. Until then, use a screen of 32 thousand colours. Reported by Chris Gransden, on a Windows Dev Kit 2023. Not yet run there.
-- **QEMU's window came and went at once on RISC OS on Linux with MWC,** on a Windows Dev Kit 2023. UnixLib took the processor's word for which mode it was in, which isn't dependable there, so the program's own core could go on without UnixLib's lock, and two threads mixed up their return addresses. Put right in UnixLib 5.0.3.20, which this is built with. NativeSupport 0.57 should also cure it for beta 2. Found from Chris Gransden's log. Not yet run there. Until then, `Set QEMU$MWC 0`.
+- **QEMU's window came and went at once on RISC OS on Linux with MWC,** on a Windows Dev Kit 2023. UnixLib took the processor's word for which mode it was in, which isn't dependable there, so the program's own core could go on without UnixLib's lock, and two threads mixed up their return addresses. Put right in UnixLib 5.0.3.20; this is built with 5.0.3.21. NativeSupport 0.57 should also cure it for beta 2. Found from Chris Gransden's log. Not yet run there. Until then, `Set QEMU$MWC 0`.
 - **A PC started from the command line without `-nic` stopped with "failed to find romfile"** (51). Its network card's boot ROM isn't supplied, and is only for starting from a network. Reported by the RISC OS on Linux project.
 - **A program could stop QEMU with an "Illegal instruction"** (53). Where the code made for an addition or subtraction knew the carry in advance, it set the flag with an instruction programs aren't allowed. This is QEMU's own fault, on every 32-bit ARM. Mac OS 9 showed it, on the PowerPC port that isn't in this release. We haven't seen it with a PC.
-- **Sound clicked in DOS programs that fill a small buffer as it plays,** such as Impulse Tracker (63). The Sound Blaster 16 read as much as there was room for, before the program had been told that it could fill the next part. It now waits for each interrupt to be seen. A four-channel tune had about ten clicks a second and now has none, on a PC build of QEMU; not yet run on RISC OS. This is QEMU's own fault. Reported by André Timmermans.
+- **The desktop's clock stood still, and menus didn't open, while a PC ran DOS** on the ARMX6 (65). QEMU asks to be served first when its other cores need something, and this PC kept it asking. It now lets the rest of the desktop have a turn every fiftieth of a second. Windows 95 didn't show it. The pointer is also given back if another program takes the input focus.
+- **Sound clicked in DOS programs that fill a small buffer as it plays,** such as Impulse Tracker (63). The Sound Blaster 16 read as much as there was room for, before the program had been told that it could fill the next part. It now waits for each interrupt to be seen. A four-channel tune had about ten clicks a second and now has none, on a PC build of QEMU. On a Pi 4 it plays in time, with 4 short gaps in over two minutes. On an ARMX6 it also plays in time, but there is still a short gap about once a second. This is QEMU's own fault. Reported by André Timmermans.
 - QEMU for computers other than ARM builds again: patch 46 left it unable to link (47).
 
 ### Known problems
