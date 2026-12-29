@@ -1,0 +1,27 @@
+From bde303b1c775d2c1a420e34a45a0a9100eae4313 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 19:23:02 +0000
+Subject: ui/riscos: icons for ARM and 68000 computers, when there are some
+
+---
+ ui/riscos.c | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/ui/riscos.c b/ui/riscos.c
+index db3c9d0..4eb9295 100644
+--- a/ui/riscos.c
++++ b/ui/riscos.c
+@@ -1873,8 +1873,11 @@ static void riscos_init(DisplayState *ds, DisplayOptions *opts)
+     win_desk = create_window(false);
+     win_full = create_window(true);
+     win_info = about_window();
+-    is_mac = !strncmp(target_name(), "ppc", 3);
+-    s = is_mac ? "S!qemuppc" : "S!qemux86";     /* the chip on it says which */
++    s = target_name();
++    is_mac = !strncmp(s, "ppc", 3);
++    s = is_mac ? "S!qemuppc" :          /* the chip on it says which */
++        !strcmp(s, "arm") || !strcmp(s, "aarch64") ? "S!qemuarm" :
++        !strcmp(s, "m68k") ? "S!qemum68k" : "S!qemux86";
+     sprite_size(s + 1, &ib[3], &ib[4]);
+     strncpy((char *)&ib[6], s + 1, 12);
+     if (qemu_name) {            /* under the icon, as a disc's name is */

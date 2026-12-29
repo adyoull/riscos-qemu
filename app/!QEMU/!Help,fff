@@ -39,8 +39,8 @@ Starting
 
   The plain QEMU icon is Choices. Its menu starts any of your PCs. It goes
   away while a PC is on, and comes back when the last one is off. Each PC
-  that's on has an icon of its own, with its name, marked x86 or PPC for its
-  processor; Choices... is on its menu too.
+  that's on has an icon of its own, with its name and a badge, x86 or PPC, for
+  its processor. Choices... is on its menu too.
   "!QEMU @Name" in an Obey file starts the PC whose settings are in
   <Choices$Write>.QEMU.Machines.Name.
 

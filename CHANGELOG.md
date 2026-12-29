@@ -85,9 +85,11 @@ Power Macs as well as PCs, a graphics card of our own for 3D games on both, two 
 - **On the ARMX6** a G3, and a G4 set up and started from Choices, both reach the desktop. It takes six to ten minutes (two runs).
 - For testing: `tests/ppcf` in the patched QEMU puts odd and ordinary numbers through 36 kinds of calculation with it off and on. 180 million on each were the same. `tests/ppci` does so for shifts, compares and branches, with each part of (62).
 
-### New: icons that say x86 or PPC
+### New: icons
 
-- **A computer that's on has an icon of its own on the icon bar** (82): a chip marked x86 for a PC or PPC for a Mac. The pictures are Andrew Youll's; `art/mksprites.py` makes the sprites. Choices keeps the QEMU icon, which goes away while a computer is on and comes back after the last one (83). A computer's icon has Choices... on its own menu.
+- **A new icon,** a monitor with a gold Q. The pictures are Andrew Youll's; `art/mksprites.py` makes the sprites.
+- **A computer that's on has a badge in its icon's corner** (82): x86 for a PC, or PPC for a Mac. Badges for ARM and 68000 computers are ready for when there are some (84).
+- Choices has the icon without a badge, which goes away while a computer is on and comes back after the last one (83). A computer's icon has Choices... on its own menu.
 - The Info box and interactive help now mention Power Macs (81).
 
 ### New: a question before the window closes
