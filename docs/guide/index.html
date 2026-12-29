@@ -70,7 +70,7 @@ a { color:#1f5fa8; }
 <li><a href="#part4">Part IV: Looking After Things</a>
 <ul><li><a href="#ch14">14. Keeping your discs safe</a></li><li><a href="#ch15">15. The clock</a></li><li><a href="#ch16">16. How fast is it?</a></li></ul></li>
 <li><a href="#part5">Part V: The Part of Tens</a>
-<ul><li><a href="#ch17">17. Ten problems and what to do about them</a></li><li><a href="#ch18">18. Ten things for experienced users</a></li></ul></li>
+<ul><li><a href="#ch17">17. Problems and what to do about them</a></li><li><a href="#ch18">18. Ten things for experienced users</a></li></ul></li>
 <li><a href="#appA">Appendix: keys, mouse and menus</a></li>
 </ul>
 </nav>
@@ -80,21 +80,21 @@ a { color:#1f5fa8; }
 <p>QEMU lets your RISC OS computer be a PC or a Power Mac as well. Windows 95, Mac OS 9 and the games and programs of their time run in a window on your desktop, beside everything else.</p>
 <p>You don't need to know how they work inside. If you can drag a file and follow a set-up program, you can use it.</p><h4>About this guide</h4><p>The guide comes with QEMU: choose <b>User guide</b> from the menu on its icon bar icon, and it opens in your web browser. The file is <code>!QEMU.Guide.index/html</code>, if you'd rather open it yourself.</p>
 <p>You don't need to read it in order. If you already have a disc image with Windows on it, read <a href="#ch3">Chapter 3</a> and then go to <a href="#ch5">Chapter 5</a>.</p>
-<p>The pictures are of QEMU on a Raspberry Pi 4 and an ARMX6.</p><h4>This is a beta</h4><p>This is the third public version, beta 3. It has mostly been used with Windows 95, and with Mac OS 9.2.1, on those two machines. Where something hasn't been tried, this guide says so.</p><h4>What we assume you know</h4><p>The three mouse buttons (<b>Select</b> on the left, <b>Menu</b> in the middle, <b>Adjust</b> on the right), how to drag files, and that you have your own copy of the system you want to run.</p><h4>The boxes in this guide</h4><div class="box tip"><b class="label">TIP</b>A quicker or easier way to do something.</div><div class="box rem"><b class="label">REMEMBER</b>Worth keeping in mind.</div><div class="box warn"><b class="label">WARNING</b>Get this wrong and you could lose work.</div><div class="box tech"><b class="label">TECHNICAL STUFF</b>How it works underneath. You can skip these.</div><div class="box try"><b class="label">TRY IT</b>A short exercise to do as you read.</div>
+<p>Most of the pictures are of QEMU on a Raspberry Pi 4 and an ARMX6.</p><h4>This is a beta</h4><p>This is the third public version, beta 3. It has mostly been used with Windows 95, and with Mac OS 9.2.1, on those two machines. Where something hasn't been tried, this guide says so.</p><h4>What we assume you know</h4><p>The three mouse buttons (<b>Select</b> on the left, <b>Menu</b> in the middle, <b>Adjust</b> on the right), how to drag files, and that you have your own copy of the system you want to run.</p><h4>The boxes in this guide</h4><div class="box tip"><b class="label">TIP</b>A quicker or easier way to do something.</div><div class="box rem"><b class="label">REMEMBER</b>Worth keeping in mind.</div><div class="box warn"><b class="label">WARNING</b>Get this wrong and you could lose work.</div><div class="box tech"><b class="label">TECHNICAL STUFF</b>How it works underneath. You can skip these.</div><div class="box try"><b class="label">TRY IT</b>A short exercise to do as you read.</div>
 
 <h2 class="part" id="part1">Part I: Getting Started<small>What QEMU does, installing it, and its Choices window</small></h2>
 
 <h3 class="chapter" id="ch1"><span>1</span> What QEMU does</h3>
 
 <p>QEMU is a computer made of software: a PC, or a Power Mac. It has a processor, memory, discs, a graphics card, a sound card and a network card, all pretend, and it shows its screen in a window on the RISC OS desktop. You put a disc image in it, switch it on, and whatever is on the disc starts up as it would on a real one of the 1990s.</p>
-<p>This guide calls that pretend PC <b>a computer</b>, as QEMU's own windows do. You can set up as many as you like, each with its own settings and discs.</p>
+<p>This guide calls that pretend PC or Mac <b>a computer</b>, as QEMU's own windows do. You can set up as many as you like, each with its own settings and discs.</p>
 
 <h4>What you can do with it</h4>
 
 <ul>
 <li><b>Run Windows 95</b> and its programs in a window or on the full screen.</li>
 <li><b>Run Mac OS 9</b> on a Power Mac with a G3 or G4 processor (<a href="#ch12">Chapter 12</a>).</li>
-<li><b>Play games</b> of that time, including Direct3D and OpenGL games.</li>
+<li><b>Play games</b> of that time, including Direct3D games on a PC and OpenGL games on a Mac.</li>
 <li><b>Hear them:</b> both kinds of computer have a sound card.</li>
 <li><b>Go online:</b> the computer shares your machine's network connection.</li>
 <li><b>Keep working:</b> with MWC, the computer runs on your machine's other processor cores and leaves the desktop's core free.</li>
@@ -122,7 +122,7 @@ a { color:#1f5fa8; }
 
 <ol class="steps">
 <li>Unzip <code>QEMU-10.2.0-riscos1-beta3.zip</code> with SparkFS or another program that keeps RISC OS file types.</li>
-<li>Drag <b>!QEMU</b> to wherever you keep your applications.</li>
+<li>Drag <b>!QEMU</b> to wherever you keep your applications. If you have an older one, quit it first and replace it: your computers, their settings and their discs are kept.</li>
 <li>Install !SharedLibs and !MesaLibs with PackMan, if you haven't got them. Install !RISC3D and MWC too if you can: each has its own instructions.</li>
 </ol>
 
@@ -145,8 +145,10 @@ a { color:#1f5fa8; }
 <tr><td>User guide</td><td>Opens this guide in your web browser. If no browser has been seen yet, QEMU says so.</td></tr>
 <tr><td>Start</td><td>Lists your computers. Choose one to switch it on.</td></tr>
 <tr><td>Choices...</td><td>Opens the Choices window.</td></tr>
-<tr><td>Quit</td><td>Closes Choices and removes the icon. Computers that are on stay on.</td></tr>
+<tr><td>Quit</td><td>Closes Choices and removes the icon.</td></tr>
 </table>
+
+<div class="box rem"><b class="label">REMEMBER</b>This icon goes away while a computer is on, and comes back when the last one is off. Each computer that's on has an icon of its own, and <b>Choices...</b> on its menu opens the same window.</div>
 
 <figure><img src="images/info-box.png" alt="The About this program box"><figcaption>Info: check the version here before reporting a problem.</figcaption></figure>
 
@@ -175,7 +177,7 @@ a { color:#1f5fa8; }
 <tr><td>Processor</td><td>What the computer believes it has: a 486, Pentium, Pentium II or Pentium III for a PC, or a PowerPC G3 or G4 for a Mac (<a href="#ch12">Chapter 12</a>). It hardly changes the speed. Pentium suits Windows 95.</td></tr>
 <tr><td>Memory</td><td>64 MB is plenty for Windows 95. It comes out of your machine's free memory while the computer is on.</td></tr>
 <tr><td>Start from</td><td>Hard disc, CD or floppy: which one is tried first.</td></tr>
-<tr><td>Card</td><td>Cirrus Logic 5446, which Windows 95 has a driver for, a plain VGA card, or RISC3D GFX, for 3D games on a PC (<a href="#ch11">Chapter 11</a>) or a Mac (<a href="#ch12">Chapter 12</a>).</td></tr>
+<tr><td>Card</td><td>Cirrus Logic 5446 (PCs only), which Windows 95 has a driver for; Standard VGA; or RISC3D GFX, for 3D games on a PC (<a href="#ch11">Chapter 11</a>) or a Mac (<a href="#ch12">Chapter 12</a>).</td></tr>
 <tr><td>Size, Full screen</td><td>How large the screen is shown (<a href="#ch7">Chapter 7</a>).</td></tr>
 <tr><td>3dfx Voodoo card</td><td>PCs only. A second graphics card, for 3D games only (<a href="#ch11">Chapter 11</a>). Not needed with RISC3D GFX.</td></tr>
 <tr><td>Draw 3D with the GPU</td><td>Lets your machine's graphics processor draw for the 3dfx card. Leave it on.</td></tr>
@@ -184,7 +186,7 @@ a { color:#1f5fa8; }
 <tr><td>Hard disc, Second, CD, Floppy</td><td>The disc images in its drives. Drag files to these boxes. A Mac has no floppy drive.</td></tr>
 <tr><td>Use the other processor cores</td><td>Uses MWC. Untick it to run everything on one core.</td></tr>
 <tr><td>Fast floating point</td><td>PCs only. Uses your machine's own floating point for the computer's. Untick it only if a program's sums come out wrong.</td></tr>
-<tr><td>Options</td><td>QEMU's own command line options, for experts (<a href="#ch18">Chapter 18</a>).</td></tr>
+<tr><td>Options</td><td>QEMU's own command line options, for experts (<a href="#ch18">Chapter 18</a>). File names in it are in Unix form.</td></tr>
 </table>
 
 <div class="box rem"><b class="label">REMEMBER</b>Changes to a computer that is on take effect the next time you start it.</div>
@@ -211,7 +213,7 @@ a { color:#1f5fa8; }
 <li>In Choices, click <b>New</b> and type a name for the computer.</li>
 <li>Click <b>New disc...</b></li>
 <li>Type a size. 500 MB suits Windows 95, and 2000 MB Mac OS 9.</li>
-<li>Drag the file icon to a directory display. The disc is made there, and goes into the computer's <b>Hard disc</b> box.</li>
+<li>Drag the file icon to a directory display. The disc is made there, and goes into the computer's <b>Hard disc</b> box, or <b>Second</b> if that's in use.</li>
 </ol>
 
 <figure><img src="images/new-disc.png" alt="The New disc window"><figcaption>Making a 500 MB disc.</figcaption></figure>
@@ -220,7 +222,7 @@ a { color:#1f5fa8; }
 
 <h3 class="chapter" id="ch5"><span>5</span> Installing a system</h3>
 
-<p>Installing works as on a real PC: put the set-up discs in, start from one, and answer its questions. This chapter goes through Windows 95, step by step; <a href="#ch12">Chapter 12</a> does the same for Mac OS 9. The pictures are of a real installation on a Raspberry Pi 4, which took about 45 minutes, and ten more for step 5.</p>
+<p>Installing works as on a real PC: put the set-up discs in, start from one, and answer its questions. This chapter goes through Windows 95, step by step; <a href="#ch12">Chapter 12</a> does the same for Mac OS 9. Most of the pictures are of a real installation on a Raspberry Pi 4, which took about 45 minutes, and ten more for step 5.</p>
 
 <h4>What you need</h4>
 
@@ -255,7 +257,7 @@ a { color:#1f5fa8; }
 
 <h4>3. Run Setup</h4>
 
-<p>Type <code>WIN95</code> and press Return (an older floppy has you type <code>D:\WIN95\SETUP /IS</code>). Then follow the instructions. Most questions only need <b>Next</b>, but:</p>
+<p>Type <code>WIN95</code> and press Return (for Windows 98, <code>WIN98</code>). Then follow the instructions. Most questions only need <b>Next</b>, but:</p>
 
 <ul>
 <li><b>Analyzing Your Computer:</b> tick the CD-ROM drive, network adapter and sound card. The bar can stop for half a minute at a time.</li>
@@ -268,13 +270,13 @@ a { color:#1f5fa8; }
 
 <p>When it says <b>Finishing Setup</b>, press Menu and choose <b>Floppy</b>, then <b>Eject</b>. Then click <b>Finish</b>. If Setup says there's still a floppy in the drive, just click <b>OK</b>.</p>
 
-<figure><img src="images/install-eject.png" alt="Ejecting the floppy"><figcaption>Take the floppy out before the computer restarts.</figcaption></figure>
+<figure><img src="images/install-eject.png" alt="The Floppy menu, with Eject"><figcaption>Floppy, then Eject: take it out before the computer restarts.</figcaption></figure>
 
 <h4>4. Windows starts</h4>
 
 <p>Windows sets itself up, asks for your time zone and offers to add a printer (choose <b>Cancel</b>). It restarts by itself once or twice. Some versions then install Internet Explorer.</p>
 
-<figure><img src="images/install-desktop.png" alt="The new Windows 95 desktop"><figcaption>The first desktop.</figcaption></figure>
+<figure><img src="images/install-desktop.png" alt="The new Windows 95 desktop"><figcaption>The first desktop, with Setup still to finish.</figcaption></figure>
 
 <p>Shut Windows down, and set <b>Start from</b> to Hard disc in Choices. You can clear the Floppy box, but leave the CD in: Windows will want it for the next step.</p>
 
@@ -305,15 +307,16 @@ a { color:#1f5fa8; }
 
 <div class="box tip"><b class="label">TIP</b>When it all works, shut Windows down and copy the hard disc image. If anything goes wrong later, you won't have to do this again.</div>
 
-<div class="box warn"><b class="label">WARNING</b>Windows 95 has been installed this way once, with OSR 2.5 and FreeDOS. Other versions of Windows 95, and Windows 98, haven't been tried by us. If you try, please say how it went.</div>
+<div class="box warn"><b class="label">WARNING</b>Windows 95 has been installed this way once, with OSR 2.5 and FreeDOS. Other versions of Windows 95 haven't been tried. We've taken Windows 98's Setup only as far as its Welcome screen, and one user has started Windows 98 from a disc made with DOSBox. If you try one, please say how it went.</div>
 
 <h4>Other systems</h4>
 
 <p>Set <b>Start from</b> to CD if the CD can start a PC, or Floppy if it needs a floppy. When it has finished, set it back to Hard disc.</p>
+<p>The FreeDOS floppy is useful by itself too. For DOS programs that use a mouse, type <code>CTMOUSE</code> first.</p>
 
 <h4>Already have a disc image?</h4>
 
-<p>If you have a hard disc image from another emulator, drag it to the <b>Hard disc</b> box and click Start. Use a copy: Windows will find new hardware the first time, and changes its settings to suit.</p>
+<p>If you have a hard disc image from another emulator, drag it to the <b>Hard disc</b> box and click Start. It has to be a raw or qcow2 image: convert others first, for example with <code>qemu-img</code> on another computer. Use a copy: Windows will find new hardware the first time, and changes its settings to suit.</p>
 
 <h4>Windows 95 on a fast processor</h4>
 
@@ -321,13 +324,16 @@ a { color:#1f5fa8; }
 
 <h3 class="chapter" id="ch6"><span>6</span> Using the computer</h3>
 
-<p>Click <b>Start</b> and the computer's window opens. Each computer that is on has an icon of its own on the icon bar, with its name under it.</p>
+<p>Click <b>Start</b> and the computer's window opens. Each computer that is on has an icon of its own on the icon bar, with its name under it: a chip marked x86 for a PC, or PPC for a Mac.</p>
+
+<figure><img src="images/icons.png" alt="Two icons on the icon bar"><figcaption>A PC and a Mac on the icon bar.</figcaption></figure>
 
 <figure><img src="images/windows95.png" alt="Windows 95 in a window"><figcaption>Windows 95. The title bar says how to get the pointer back.</figcaption></figure>
 
 <h4>The pointer</h4>
 
 <p>Click <b>Select</b> in the window to give the computer the pointer. RISC OS's pointer disappears and the computer's own moves instead. Press <b>Menu</b> to get it back.</p>
+<p>While the computer has the pointer, <b>Select</b> is its left mouse button and <b>Adjust</b> its right one.</p>
 
 <h4>The keyboard</h4>
 
@@ -342,9 +348,9 @@ a { color:#1f5fa8; }
 <tr><td>Full screen</td><td>Fills the screen, or goes back to a window.</td></tr>
 <tr><td>Size</td><td>How large the screen is shown in the window.</td></tr>
 <tr><td>CD, Floppy</td><td><b>Eject</b> takes it out. Below that are the last eight images that were in the drive: click one to put it in.</td></tr>
-<tr><td>Send Ctrl-Alt-Delete</td><td>Presses those keys on the computer.</td></tr>
+<tr><td>Send Ctrl-Alt-Delete</td><td>Presses those keys on the computer. For PCs.</td></tr>
 <tr><td>Pause</td><td>Stops the computer until you choose it again. Its clock stops too.</td></tr>
-<tr><td>Press power button</td><td>Presses its power button. Later systems shut themselves down; Windows 95 takes no notice. PCs only have been tried.</td></tr>
+<tr><td>Press power button</td><td>Presses its power button. Later systems shut themselves down; Windows 95 takes no notice, and nor does a Mac.</td></tr>
 <tr><td>Reset...</td><td>Restarts it, like the reset button on the front of a PC.</td></tr>
 <tr><td>Switch off...</td><td>Switches it off, as if at the wall.</td></tr>
 </table>
@@ -378,7 +384,7 @@ a { color:#1f5fa8; }
 
 <h3 class="chapter" id="ch7"><span>7</span> Size and full screen</h3>
 
-<p><b>To fit</b> makes the picture as large as it can be on your screen, up to twice its real size. 100%, 150% and 200% are fixed sizes. Change it from the menu at any time, or set it in Choices.</p>
+<p><b>To fit</b> chooses the largest of 100%, 150% and 200% that fits on your screen. You can also choose one of them yourself. Change it from the menu at any time, or set it in Choices.</p>
 
 <figure><img src="images/size-menu.png" alt="The Size menu"><figcaption>Choosing a size.</figcaption></figure>
 
@@ -392,10 +398,13 @@ a { color:#1f5fa8; }
 
 <h3 class="chapter" id="ch8"><span>8</span> CDs and floppies</h3>
 
-<p>While a computer is on, drop an ISO or a floppy image on its window or its icon to put it in the drive. After that it's in the menu too, under <b>CD</b> or <b>Floppy</b>, with <b>Eject</b> to take it out. The computer notices as if you'd changed a real disc.</p>
+<p>While a computer is on, drop an ISO or a floppy image on its window or its icon to put it in the drive. After that it's in the menu too, under <b>CD</b> or <b>Floppy</b>, with <b>Eject</b> to take it out. A PC notices as if you'd changed a real disc.</p>
+<p>A CD image needs a name that ends in <code>/iso</code>, or the file type &amp;DF6. If QEMU asks for a CD or floppy image when you drop one, rename it.</p>
 <p>You can also set them in Choices, so that they're in the drives when it starts.</p>
 
 <div class="box rem"><b class="label">REMEMBER</b>Hard discs can't be changed while the computer is on. Set them in Choices.</div>
+
+<p>A Mac is different. Drag the disc's icon to the Trash inside the Mac before you change it. It has no floppy drive, so a floppy's image goes in its CD drive (<a href="#ch12">Chapter 12</a>).</p>
 
 <h4>Getting files into the computer</h4>
 
@@ -418,7 +427,7 @@ a { color:#1f5fa8; }
 
 <h3 class="chapter" id="ch10"><span>10</span> The network</h3>
 
-<p>A PC has an AMD PCnet network card, which Windows 95 has a driver for. It shares your machine's connection: the computer can reach the internet and your own network, but nothing can reach it from outside.</p>
+<p>A PC has an AMD PCnet network card, which Windows 95 has a driver for. It shares your machine's connection: the computer can reach the internet and your own network, but nothing can reach it from outside. A Mac has a network card too, but it hasn't been tried.</p>
 
 <figure><img src="images/internet.png" alt="Internet Explorer 4 in Windows 95"><figcaption>Internet Explorer 4 showing a web page.</figcaption></figure>
 
@@ -426,7 +435,7 @@ a { color:#1f5fa8; }
 
 <ol class="steps">
 <li>Open <b>Control Panel</b>, then <b>Network</b>.</li>
-<li>If there's no AMD PCNET card in the list, see the last part of <a href="#ch5">Chapter 5</a> first.</li>
+<li>If there's no AMD PCNET card in the list, see step 5 in <a href="#ch5">Chapter 5</a> first.</li>
 <li>Click <b>Add</b>, <b>Protocol</b>, <b>Microsoft</b>, then <b>TCP/IP</b>. It gets its address by itself.</li>
 <li>Set <b>Primary Network Logon</b> to <b>Windows Logon</b>, so that Windows asks for a name once and not every time.</li>
 <li>Click OK, and restart Windows when it asks.</li>
@@ -441,6 +450,7 @@ a { color:#1f5fa8; }
 
 <h3 class="chapter" id="ch11"><span>11</span> Games and 3D cards</h3>
 
+<p>This chapter is about PCs; for a Mac, see <a href="#ch12">Chapter 12</a>.</p>
 <p>Most games of the time draw everything with the processor, and need nothing special. Age of Empires and Age of Empires II are like that.</p>
 
 <figure><img src="images/age.png" alt="Age of Empires in a window"><figcaption>Age of Empires: up to about 65 frames a second on a Raspberry Pi 4.</figcaption></figure>
@@ -451,7 +461,7 @@ a { color:#1f5fa8; }
 
 <table>
 <tr><th></th><th>RISC3D GFX</th><th>3dfx Voodoo</th></tr>
-<tr><td>For</td><td>Direct3D games, up to DirectX 7</td><td>Direct3D games, and those made for 3dfx (Glide)</td></tr>
+<tr><td>For</td><td>Direct3D games, up to DirectX 7</td><td>Direct3D games. It should do for those made for 3dfx (Glide) too, but none has been tried</td></tr>
 <tr><td>Its driver</td><td>Supplied, for Windows 95</td><td>3dfx's own, which isn't supplied</td></tr>
 <tr><td>The desktop</td><td>It draws that too, in up to 16 million colours</td><td>The ordinary card still draws it</td></tr>
 <tr><td>Speed</td><td>The faster one</td><td>Slower: the computer's processor does more of the work</td></tr>
@@ -459,17 +469,19 @@ a { color:#1f5fa8; }
 
 <h4>RISC3D GFX</h4>
 
+<figure><img src="images/choices-card.png" alt="The Card menu in Choices"><figcaption>Choosing the card.</figcaption></figure>
+
 <p>This card isn't a copy of a real one. Its driver hands a game's triangles straight to QEMU, which draws them with your machine's graphics processor.</p>
 
 <ol class="steps">
 <li>Shut the computer down. In Choices, set <b>Card</b> to <b>RISC3D GFX</b> and start it again.</li>
-<li>Windows finds a <b>Standard PCI Graphics Adapter</b>. Press <b>Next</b>: the driver's disc is already in the floppy drive, unless you've put another there.</li>
+<li>Windows finds a <b>Standard PCI Graphics Adapter</b>. Press <b>Next</b>: the driver's disc is already in the floppy drive, unless you've put another there or Start from is set to Floppy.</li>
 <li>When it has found <b>RISC3D GFX</b>, press <b>Finish</b>. If it asks for the disc, press <b>OK</b>, type <code>a:\</code> and press <b>OK</b> again.</li>
 <li>Say <b>Yes</b> to restarting.</li>
 <li>Install DirectX 7 or the version that came with the game. Then choose Direct3D in the game's own settings.</li>
 </ol>
 
-<figure><img src="images/choices-card.png" alt="The Card menu in Choices"><figcaption>Choosing the card.</figcaption></figure>
+<div class="box tip"><b class="label">TIP</b>If Windows finds nothing, do step 5 in <a href="#ch5">Chapter 5</a> first.</div>
 
 <figure><img src="images/gfx-found.png" alt="Windows has found the RISC3D GFX driver"><figcaption>Windows has found the driver.</figcaption></figure>
 
@@ -502,7 +514,7 @@ a { color:#1f5fa8; }
 
 <p>Choose a PowerPC processor and the computer is a Power Mac, for Mac OS 9. It's new in this beta, and has been used with Mac OS 9.2.1. Mac OS isn't supplied: you need its CD, or an ISO of it.</p>
 
-<div class="box rem"><b class="label">REMEMBER</b>A Mac is hard work for the machine. On a Raspberry Pi 4 it takes about two minutes to start. On the ARMX6 it takes about ten, and is too slow to be of much use.</div>
+<div class="box rem"><b class="label">REMEMBER</b>A Mac is hard work for the machine. On a Raspberry Pi 4 it takes about two minutes to start. On the ARMX6 it takes six to ten, and is too slow to be of much use.</div>
 
 <h4>1. Set up the Mac</h4>
 
@@ -513,6 +525,8 @@ a { color:#1f5fa8; }
 <li>Drag the Mac OS CD image to the <b>CD</b> box.</li>
 <li>Set <b>Start from</b> to <b>CD</b>, and click <b>Start</b>.</li>
 </ol>
+
+<figure><img src="images/mac-processor.png" alt="The Processor menu"><figcaption>Choosing a processor. The PowerPCs make it a Mac.</figcaption></figure>
 
 <figure><img src="images/mac-choices.png" alt="The Choices window set up for a Power Mac"><figcaption>A Power Mac in Choices. What a Mac doesn't have is greyed out.</figcaption></figure>
 
@@ -536,13 +550,17 @@ a { color:#1f5fa8; }
 <li>In Choices, set <b>Start from</b> to <b>Hard disc</b>, and start the Mac again. Mac OS asks a few questions the first time.</li>
 </ol>
 
+<figure><img src="images/mac-installer.png" alt="The Mac OS installer"><figcaption>The installer goes through four steps.</figcaption></figure>
+
+<figure><img src="images/mac-desktop.png" alt="The Mac OS 9 desktop"><figcaption>Mac OS 9.2.1 on a Raspberry Pi 4.</figcaption></figure>
+
 <h4>Using it</h4>
 
 <table>
 <tr><th>On a Mac</th><th>Here</th></tr>
 <tr><td>The Command key</td><td>The Windows key</td></tr>
 <tr><td>Option</td><td>Alt</td></tr>
-<tr><td>The mouse button</td><td>Select</td></tr>
+<tr><td>The mouse button</td><td>Select. Adjust does nothing useful in most programs: hold <b>Ctrl</b> and click Select for a Mac's own menus</td></tr>
 <tr><td>Eject a CD</td><td>Drag its icon to the Trash inside the Mac, then choose another from the window's menu or drop it on the window. While the Mac is using a disc, QEMU won't change it.</td></tr>
 <tr><td>A floppy</td><td>There's no floppy drive. Put a floppy's image in the CD drive.</td></tr>
 <tr><td>Switch off</td><td><b>Special</b>, then <b>Shut Down</b>. QEMU closes by itself.</td></tr>
@@ -577,6 +595,7 @@ a { color:#1f5fa8; }
 <li>Only the G3s and G4s in Choices are offered. Others have been tried, and don't start Mac OS.</li>
 <li>Mac OS X hasn't been tried. Nor has the Mac's network card.</li>
 <li>Glide games, and a few parts of OpenGL.</li>
+<li><b>Restart</b> has only been tried on a PC build of QEMU. If it doesn't work, use Shut Down and start the Mac again.</li>
 <li>Age of Empires II's opening film is black, with its sound.</li>
 <li>Quake III takes nearly two minutes to load a level.</li>
 <li>Once in 27 starts the Mac stopped at the yellow screen it shows first. Choose <b>Switch off...</b> and start it again.</li>
@@ -584,8 +603,8 @@ a { color:#1f5fa8; }
 
 <h3 class="chapter" id="ch13"><span>13</span> Several computers</h3>
 
-<p>You can have more than one computer on at a time, if you have the memory. Each is a program of its own, with its own window and icon.</p>
-<p>Two computers can't have the same hard disc at once. To have two alike, make a copy of the disc image and use <b>Copy</b> in Choices.</p>
+<p>You can have more than one computer on at a time, if you have the memory. Each is a program of its own, with its own window and icon. To start another, click Menu on the first one's icon, choose <b>Choices...</b>, pick the other and click <b>Start</b>.</p>
+<p>Two computers can't have the same hard disc at once. To have two alike, make a copy of the disc image, use <b>Copy</b> in Choices, and drag the copied image to the new computer's <b>Hard disc</b> box.</p>
 
 <h4>Starting one without Choices</h4>
 
@@ -624,7 +643,7 @@ a { color:#1f5fa8; }
 <tr><td>Populous, village, 640x480</td><td>27</td><td>4-5</td></tr>
 <tr><td>The same, with RISC3D GFX</td><td>27-28</td><td>4</td></tr>
 <tr><td>The same, with the 3dfx card</td><td>20</td><td>3</td></tr>
-<tr><td>Mac OS 9.2.1 ready to use</td><td>about 2 minutes</td><td>about 10 minutes</td></tr>
+<tr><td>Mac OS 9.2.1 ready to use</td><td>about 2 minutes</td><td>6 to 10 minutes</td></tr>
 <tr><td>Quake III Arena demo in Mac OS 9, 640x480</td><td>about 20</td><td>not tried</td></tr>
 </table>
 
@@ -636,20 +655,21 @@ a { color:#1f5fa8; }
 <li>Use <b>MWC</b> and <b>RISC3D</b>. MWC doesn't make the computer itself much faster, but it keeps it from holding up your desktop, and the other way round.</li>
 <li>For a PC, leave <b>Fast floating point</b> ticked.</li>
 <li>Choose a smaller screen or fewer details in the game.</li>
-<li>Turn off the game's music: working it out can take a quarter of the processor's time.</li>
+<li>Turn off the game's music, as working it out takes some of the processor's time.</li>
 </ul>
 
 <h2 class="part" id="part5">Part V: The Part of Tens<small>Quick answers</small></h2>
 
-<h3 class="chapter" id="ch17"><span>17</span> Ten problems and what to do about them</h3>
+<h3 class="chapter" id="ch17"><span>17</span> Problems and what to do about them</h3>
 
 <table>
 <tr><th>Problem</th><th>What to do</th></tr>
-<tr><td>"The computer couldn't be started"</td><td>The box gives QEMU's reason. "No such file or directory" means a disc image has been moved or renamed: drag it to its box again.</td></tr>
+<tr><td>"The hard disc of ... isn't there"</td><td>The disc image has been moved or renamed. Drag it to its box in Choices again.</td></tr>
+<tr><td>"The computer couldn't be started"</td><td>The box gives QEMU's reason. If it says that a disc is in use, the computer is probably on already.</td></tr>
 <tr><td>"QEMU needs !SharedLibs and !MesaLibs"</td><td>Install them with PackMan, then open <code>!Boot.Resources</code> once or restart.</td></tr>
 <tr><td>The pointer has disappeared</td><td>The computer has it. Press <b>Menu</b>.</td></tr>
 <tr><td>The keyboard does nothing</td><td>Click in the computer's window.</td></tr>
-<tr><td>"No bootable device"</td><td>The disc in <b>Start from</b> is empty or can't start a PC. Check the boxes and Start from.</td></tr>
+<tr><td>"No bootable device"</td><td>The disc in <b>Start from</b> is empty or can't start a PC. Check the boxes and Start from. A Mac says "No valid state has been set" instead.</td></tr>
 <tr><td>Windows runs ScanDisk, or offers Safe mode</td><td>It wasn't shut down last time. Let ScanDisk finish and choose Normal.</td></tr>
 <tr><td>No sound</td><td>Check that <b>Sound card</b> is ticked, that the sound modules are in !System, and the volume in the computer and in RISC OS.</td></tr>
 <tr><td>The desktop is slow while it runs</td><td>Install MWC and tick <b>Use the other processor cores</b>.</td></tr>
@@ -657,7 +677,7 @@ a { color:#1f5fa8; }
 <tr><td>It doesn't answer when you choose Switch off...</td><td>Wait five seconds and choose it again. QEMU then offers to end it.</td></tr>
 </table>
 
-<figure><img src="images/cant-start.png" alt="A box saying why a computer couldn't start"><figcaption>This disc image isn't where it was.</figcaption></figure>
+<figure><img src="images/cant-start.png" alt="A box saying that a hard disc isn't there"><figcaption>This disc image isn't where it was.</figcaption></figure>
 
 <div class="box tip"><b class="label">TIP</b>If you report a problem, send the log with it: <code>&lt;Wimp$ScrapDir&gt;.qemulog</code>. A second computer writes <code>qemulog2</code>, and so on. Each start replaces the last one's log, so copy it first.</div>
 
@@ -687,7 +707,7 @@ a { color:#1f5fa8; }
 <tr><td>Close</td><td>Asks whether to hide the window or switch the computer off</td></tr>
 </table><h4>On the icon bar</h4><table>
 <tr><th>Do this</th><th>And</th></tr>
-<tr><td>Select on the plain QEMU icon</td><td>Opens Choices</td></tr>
+<tr><td>Select on the plain QEMU icon (there when no computer is on)</td><td>Opens Choices</td></tr>
 <tr><td>Select on a computer's icon</td><td>Shows its window</td></tr>
 <tr><td>Menu on either</td><td>Opens its menu</td></tr>
 </table><h4>Menus</h4><table>

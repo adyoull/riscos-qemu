@@ -37,8 +37,10 @@ Starting
   from an earlier test, dropped on the window, becomes a PC in the list:
   choose Save to keep it.
 
-  The plain QEMU icon is Choices. Its menu starts any of your PCs. Each PC
-  that's on has an icon of its own, with its name.
+  The plain QEMU icon is Choices. Its menu starts any of your PCs. It goes
+  away while a PC is on, and comes back when the last one is off. Each PC
+  that's on has an icon of its own, with its name, marked x86 or PPC for its
+  processor; Choices... is on its menu too.
   "!QEMU @Name" in an Obey file starts the PC whose settings are in
   <Choices$Write>.QEMU.Machines.Name.
 
@@ -101,7 +103,7 @@ Speed, with MWC 1.24 and RISC3D. Games in frames a second.
   Populous: The Beginning, village            27               4-5
   The same, Direct3D on RISC3D GFX            27-28            4
   The same, Direct3D on the 3dfx card         20               3
-  Mac OS 9.2.1 ready                          2 minutes        10 minutes
+  Mac OS 9.2.1 ready                          2 minutes        6-10 minutes
   Quake III Arena demo, Mac OS 9, 640x480     20               not tried
 
 Known problems
@@ -109,7 +111,7 @@ Known problems
   - 3D games can be slower on the 3dfx card than drawn by the PC's processor.
   - Windows has once stopped at "Please wait while your computer shuts down".
   - On one core (no MWC, or QEMU$MWC 0) sound breaks up.
-  - 3D games have hardly been tried beyond Populous.
+  - 3D games have hardly been tried beyond Populous and Quake III.
   - The ARMX6 has crashed a few times in long 3D games. The machine may be why.
   - A Mac has once stopped at its yellow starting screen. Switch it off and
     start it again. The network hasn't been tried on a Mac.

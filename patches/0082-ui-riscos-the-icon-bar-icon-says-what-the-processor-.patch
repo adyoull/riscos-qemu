@@ -1,0 +1,39 @@
+From 417b11f71c7256be02f9d31d0991d2ffebeba2b0 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 19:00:57 +0000
+Subject: ui/riscos: the icon bar icon says what the processor is
+
+---
+ ui/riscos.c | 9 +++++----
+ 1 file changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/ui/riscos.c b/ui/riscos.c
+index fdf6b0f..db3c9d0 100644
+--- a/ui/riscos.c
++++ b/ui/riscos.c
+@@ -1873,8 +1873,10 @@ static void riscos_init(DisplayState *ds, DisplayOptions *opts)
+     win_desk = create_window(false);
+     win_full = create_window(true);
+     win_info = about_window();
+-    sprite_size("!qemu", &ib[3], &ib[4]);
+-    memcpy(&ib[6], "!qemu\0\0\0\0\0\0", 12);
++    is_mac = !strncmp(target_name(), "ppc", 3);
++    s = is_mac ? "S!qemuppc" : "S!qemux86";     /* the chip on it says which */
++    sprite_size(s + 1, &ib[3], &ib[4]);
++    strncpy((char *)&ib[6], s + 1, 12);
+     if (qemu_name) {            /* under the icon, as a disc's name is */
+         static char under[14];
+ 
+@@ -1884,11 +1886,10 @@ static void riscos_init(DisplayState *ds, DisplayOptions *opts)
+         ib[4] += 16;
+         ib[5] = 0x1700310B;
+         ib[6] = (int)under;
+-        ib[7] = (int)"S!qemu";
++        ib[7] = (int)s;
+         ib[8] = sizeof(under);
+     }
+     _swix(Wimp_CreateIcon, _INR(0, 1), 0, ib);
+-    is_mac = !strncmp(target_name(), "ppc", 3);
+     recent_load();
+     look_at_media();
+     for (int i = 0; i < 2; i++) {

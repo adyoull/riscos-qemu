@@ -1,0 +1,46 @@
+From 5ab868c8bddac8d523bb4d3350dab76615df6596 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:02:29 +0000
+Subject: RISC OS: beta 3's date, and the Info box and help name Power Macs
+
+---
+ ui/riscos-front/about.h | 4 ++--
+ ui/riscos-front/front.c | 3 ++-
+ 2 files changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/ui/riscos-front/about.h b/ui/riscos-front/about.h
+index e87684f..817d343 100644
+--- a/ui/riscos-front/about.h
++++ b/ui/riscos-front/about.h
+@@ -14,7 +14,7 @@
+ #include <swis.h>
+ 
+ #ifndef RISCOS_VERSION
+-#define RISCOS_VERSION "10.2.0 beta 3 (28-Dec-2026)"
++#define RISCOS_VERSION "10.2.0 beta 3 (29-Dec-2026)"
+ #endif
+ 
+ #define MENU_TICK   0x1
+@@ -48,7 +48,7 @@ static inline int about_window(void)
+     static const char title[] = "About this program";
+     static const char *const text[5][2] = {
+         { "Name:", "QEMU" },
+-        { "Purpose:", "Emulates a PC" },
++        { "Purpose:", "Emulates PCs and Power Macs" },
+         { "Author:", "Andrew Youll and the QEMU developers" },
+         { "Licence:", "GNU General Public Licence, version 2" },
+         { "Version:", RISCOS_VERSION },
+diff --git a/ui/riscos-front/front.c b/ui/riscos-front/front.c
+index 7c2c154..44e836c 100644
+--- a/ui/riscos-front/front.c
++++ b/ui/riscos-front/front.c
+@@ -1243,7 +1243,8 @@ static void help_reply(int *b)
+                            : "This window makes a new, empty hard disc. "
+                              "Windows or DOS has to format it.";
+     } else if (b[8] == -2) {
+-        t = "This is QEMU, a PC emulator.|MClick SELECT to choose, set up and "
++        t = "This is QEMU, which emulates PCs and Power Macs."
++            "|MClick SELECT to choose, set up and "
+             "start a computer.";
+     } else if (b[8] != win && menu_item_at(b, sel)) {
+         t = menu_for == -1 ? sel[0] < B_COUNT ? bar_help[sel[0]] : NULL

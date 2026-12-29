@@ -13,7 +13,7 @@
 - **Windows 95 unchanged:** no "Windows protection error" on a fast processor, and no patch needed.
 - **Uses the other cores:** with [MWC](https://github.com/adyoull/riscos-mwc) the emulated computer runs beside the desktop. It works on one core too.
 - **Graphics** through [RISC3D](https://github.com/adyoull/riscos-risc3d), and a graphics card of our own for 3D games, RISC3D GFX. Its drivers are supplied: Direct3D for Windows 95, and OpenGL and QuickDraw 3D for Mac OS 9. There's an emulated 3dfx Voodoo card too.
-- **Sound** **, networking,** and CDs and floppies dropped on the window.
+- **Sound, networking,** and CDs and floppies dropped on the window.
 
 No operating system is supplied: you need your own.
 
@@ -34,7 +34,7 @@ Mac OS 9.2.1 on a G3 with 256 MB:
 
 | | Raspberry Pi 4 | ARMX6 |
 |---|---|---|
-| Finished desktop | about 2 minutes | about 10 minutes |
+| Finished desktop | about 2 minutes | 6 to 10 minutes |
 | Quake III Arena demo, its timed demo, 640x480 | 20 | not tried |
 | Age of Empires II Gold, 800x600 | 12-21 | not tried |
 
@@ -69,7 +69,7 @@ They're in `!QEMU` already, and go in the drive by themselves when you choose th
 
 | | |
 |---|---|
-| `patches/` | the port: 81 patches on QEMU v10.2.0 |
+| `patches/` | the port: 83 patches on QEMU v10.2.0 |
 | `app/!QEMU` | the application, without its three programs and the guide |
 | `docs/guide/` | the user guide; `art/guide.py` makes it |
 | `windows/risc3d-gfx/` | the RISC3D GFX card's Windows driver |

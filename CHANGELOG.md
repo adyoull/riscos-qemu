@@ -82,8 +82,13 @@ Power Macs as well as PCs, a graphics card of our own for 3D games on both, two 
 | The same, over unexplored land | 16-21 |
 
 - In that demo the Mac's processor never waits for the drawing, which takes about 14 ms a picture on other cores. So only a faster emulated processor would speed it up, not faster drawing.
-- **On the ARMX6** a G3, and a G4 set up and started from Choices, both reach the desktop. It takes about ten minutes.
+- **On the ARMX6** a G3, and a G4 set up and started from Choices, both reach the desktop. It takes six to ten minutes (two runs).
 - For testing: `tests/ppcf` in the patched QEMU puts odd and ordinary numbers through 36 kinds of calculation with it off and on. 180 million on each were the same. `tests/ppci` does so for shifts, compares and branches, with each part of (62).
+
+### New: icons that say x86 or PPC
+
+- **A computer that's on has an icon of its own on the icon bar** (82): a chip marked x86 for a PC or PPC for a Mac. The pictures are Andrew Youll's; `art/mksprites.py` makes the sprites. Choices keeps the QEMU icon, which goes away while a computer is on and comes back after the last one (83). A computer's icon has Choices... on its own menu.
+- The Info box and interactive help now mention Power Macs (81).
 
 ### New: a question before the window closes
 
@@ -141,7 +146,7 @@ Beta 1's and beta 2's lists below still stand, with these changes:
 - Age of Empires II's opening film is black, with its sound. Quake III takes nearly two minutes to load a level.
 - Not done: Glide programs on the Mac, and the parts of OpenGL listed in `macos/risc3d-gfx/README.md`. Restart has only run on the PC test build so far, and the network on a Mac hasn't been tried.
 - The G4s from the 7450 on stick at the end of "Starting Up", and the 603e and 604e show nothing, so they aren't offered.
-- **Windows 98 has been started,** by Chris Gransden, from a disc image made with DOSBox. We haven't tried it.
+- **Windows 98 has been started,** by Chris Gransden, from a disc image made with DOSBox. We've only tried its Setup, as far as the Welcome screen.
 - **On the ARMX6, QEMU stopped in 3 of 5 runs** of Populous with the new card, after 45 to 85 seconds, and then in none of the next two. The registers pointed to the machine rather than QEMU, but that isn't proved. The Raspberry Pi 4 had no crash.
 
 ### For testing

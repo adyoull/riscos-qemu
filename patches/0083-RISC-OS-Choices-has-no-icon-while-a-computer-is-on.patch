@@ -1,0 +1,121 @@
+From 73a8b84dae0d14b389943cee94a4d5df1949e578 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 19:07:23 +0000
+Subject: RISC OS: Choices has no icon while a computer is on
+
+---
+ ui/riscos-front/front.c | 66 ++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 59 insertions(+), 7 deletions(-)
+
+diff --git a/ui/riscos-front/front.c b/ui/riscos-front/front.c
+index 44e836c..85931fa 100644
+--- a/ui/riscos-front/front.c
++++ b/ui/riscos-front/front.c
+@@ -33,7 +33,8 @@ int __riscosify_control = __RISCOSIFY_NO_PROCESS; /* RISC OS names, as they are
+ #define XTaskManager_EnumerateTasks 0x62681
+ 
+ enum { M_QUIT, M_DATASAVE, M_DATASAVEACK, M_DATALOAD, M_DATALOADACK,
+-       M_PREQUIT = 8, M_HELP = 0x502, M_HELPREPLY = 0x503 };
++       M_PREQUIT = 8, M_TASKINIT = 0x400C2, M_TASKCLOSE = 0x400C3,
++        M_HELP = 0x502, M_HELPREPLY = 0x503 };
+ 
+ #define IF_TEXT   0x1
+ #define IF_SPRITE 0x2
+@@ -837,7 +838,7 @@ static const char *const bar_help[B_COUNT] = {
+     [B_START] = "\\Rstart one of your computers.",
+     [B_CHOICES] = "\\Sset up your computers, or make a new one.",
+     [B_QUIT] = "\\Sclose the Choices window and take this icon off the icon "
+-               "bar. Computers that are on stay on.",
++               "bar.",
+ };
+ 
+ static void bar_menu(int x)
+@@ -1259,6 +1260,50 @@ static void help_reply(int *b)
+     }
+ }
+ 
++static int is_computer(const char *task_name)
++{
++    return !strncmp(task_name, "QEMU", 4) && (unsigned char)task_name[4] < 32;
++}
++
++/* Is a computer on, but for the task gone? */
++static int computer_on(int gone)
++{
++    int b[256], next = 0, *end;
++
++    do {
++        if (_swix(XTaskManager_EnumerateTasks, _INR(0, 2) | _OUTR(0, 1), next,
++                  b, sizeof(b), &next, &end)) {
++            return 0;
++        }
++        for (int *p = b; p < end; p += 4) {
++            if (p[0] != gone && is_computer((const char *)p[1])) {
++                return 1;
++            }
++        }
++    } while (next >= 0);
++    return 0;
++}
++
++/* Choices has an icon only while no computer is on: theirs have it on their
++   menus, and one that was opened from there finds us */
++static void bar_icon(int wanted)
++{
++    static int shown, handle;
++
++    if (wanted && !shown) {
++        int ib[9] = { -1, 0, 0, 68, 68, 0x301A };
++
++        sprite_size("!qemu", &ib[3], &ib[4]);
++        memcpy(&ib[6], "!qemu\0\0\0\0\0\0", 12);
++        _swix(Wimp_CreateIcon, _INR(0, 1) | _OUT(0), 0, ib, &handle);
++    } else if (!wanted && shown) {
++        int ib[2] = { -2, handle };
++
++        _swix(Wimp_DeleteIcon, _IN(1), ib);
++    }
++    shown = wanted;
++}
++
+ static void message(int *b)
+ {
+     char *name = (char *)&b[11];
+@@ -1304,6 +1349,14 @@ static void message(int *b)
+             load_file(file, size, type, w, icon);
+         }
+         break;
++    case M_TASKINIT:
++        if (is_computer((const char *)&b[7])) {
++            bar_icon(0);
++        }
++        break;
++    case M_TASKCLOSE:
++        bar_icon(!computer_on(b[1]));
++        break;
+     case M_HELP:
+         help_reply(b);
+         break;
+@@ -1373,8 +1426,9 @@ static int choose_program(int argc, char **argv)
+ int main(int argc, char **argv)
+ {
+     static const int messages[] = { M_PREQUIT, M_DATASAVE, M_DATASAVEACK,
+-                                    M_DATALOAD, M_DATALOADACK, M_HELP, 0 };
+-    int ib[9] = { -1, 0, 0, 68, 68, 0x301A }, b[64];
++                                    M_DATALOAD, M_DATALOADACK, M_HELP,
++                                    M_TASKINIT, M_TASKCLOSE, 0 };
++    int b[64];
+     const char *file = argc > 1 ? argv[1] : "";
+     _kernel_oserror *e;
+ 
+@@ -1396,9 +1450,7 @@ int main(int argc, char **argv)
+         report("The Choices window couldn't be made.");
+         return 1;
+     }
+-    sprite_size("!qemu", &ib[3], &ib[4]);
+-    memcpy(&ib[6], "!qemu\0\0\0\0\0\0", 12);
+-    _swix(Wimp_CreateIcon, _INR(0, 1), 0, ib);
++    bar_icon(!computer_on(0));
+     make_dirs();
+     scan();
+     if (*file) {
