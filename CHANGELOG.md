@@ -2,7 +2,27 @@
 
 All the changes made to QEMU 10.2.0 and its libraries for RISC OS. The numbers in brackets are the files in `patches/`: (21) is `0021-...patch`.
 
-## Not released yet: Power Macs
+## 10.2.0-riscos1-beta3 (29 December 2026)
+
+Power Macs as well as PCs, a graphics card of our own for 3D games on both, two faults put right on RISC OS on Linux, much better sound in DOS programs, and an easier way to change discs. Your PCs, their settings and their discs carry on as they are: replace `!QEMU` with the new one.
+
+### New: a graphics card of our own, RISC3D GFX
+
+- **RISC3D GFX** (49), a graphics card with Direct3D up to DirectX 7, for Windows 95. A game's triangles go to QEMU in whole buffers, with one instruction each, and are drawn with OpenGL on another core.
+
+| Populous, village, frames a second | Raspberry Pi 4 | ARMX6 |
+|---|---|---|
+| RISC3D GFX | 27-28 | 4 |
+| The 3dfx card | 20 | 3 |
+| No 3D card | 27 | 4-5 |
+
+- Its Windows driver is supplied: `!QEMU.Drivers.RISC3DGFX` is a floppy disc, which is in the PC's drive by itself when that card is chosen. The source is in `windows/risc3d-gfx`. All of its DirectDraw and Direct3D part is new; the rest is VMDISP9x's. The driver has the MIT licence.
+- Choose it in Choices, as the card. A game that writes on the picture only moves the part it touches.
+- The program needs 22300K for this, not 21700K.
+- The drivers for Windows 9x and Mac OS 9 are downloads of their own too, `RISC3D-GFX-Windows9x.zip` and `RISC3D-GFX-MacOS9.zip`. They're the discs that are in `!QEMU`, and only work with this card.
+- Not done: transforming and lighting (Direct3D does them), stencils, bump maps, compressed textures. It hasn't been tried in Windows 98.
+
+### New: Power Macs, for Mac OS 9
 
 - **A PowerPC processor makes the computer a Power Mac** (54). Choices offers the PowerPC 750 and 750CX (G3) and the 7400 and 7410 (G4) in the same menu as the PC's. The cards, discs and network card offered follow the processor, and `!QEMU` starts `qemu-ppc`, not `qemu-i386`.
 - **Sound** (55), through the Mac's own Screamer chip and Mac OS 9's own driver. The registers follow Mark Cave-Ayland's `screamer.c`, and OpenBIOS has his patch to announce the chip (`openbios/`). Nothing is recorded. In Choices, "Sound Blaster 16" is now "Sound card".
@@ -41,9 +61,6 @@ All the changes made to QEMU 10.2.0 and its libraries for RISC OS. The numbers i
 - Restart works on a Mac (59). It stopped with a black screen: what Mac OS had set in the processor's address registers was still there after the reset.
 - Age of Empires II Gold installs from its CD image and plays, on the PC test build.
 - **The crash early in a Mac's start is fixed** (79). It was about one start in ten or twenty on a Raspberry Pi 4. Mac OS 9's USB driver can't safely set up two devices at a time, and it found the keyboard and the mouse together. If an interrupt for one came in the middle of the driver's search for the other, it followed an empty pointer. A real Mac is fast enough for that hardly ever to happen. Now the mouse appears once the keyboard has been there for a second. With that search made slow on purpose 15 starts in 28 crashed before; none in 41 since, nor in 10 more that went on to the desktop. 12 ordinary starts on the Pi were fine too.
-- **Closing the window asks first** (80). The close icon only hides the window, and the computer stays on; that's easy to take for switching it off. It now says so, and offers Hide window, Switch off or Cancel. QEMU closes by itself when the system is shut down from inside: checked with Windows 95 and Mac OS 9.2.1. This is for PCs too.
-- **Known: another crash early in a start**, seen once in some hundreds on the PC test build, with USB turned off. Its cause isn't known.
-- **Known: once in 27 starts with (75) to (78) on a Raspberry Pi 4 the Mac stopped at OpenBIOS's yellow screen**, its processor busy and the rest of QEMU idle. It hasn't happened again, and the cause isn't known.
 - **Forgetting less, finding blocks sooner** (72). Mac OS 9 invalidates a page at a time, up to 10,000 times a second while it starts, and QEMU forgot every address each time. It now forgets the pages a real processor would: 84,000 addresses to find again each second, not 715,000 (counted at the busiest part of a start, PC test build). Two blocks with the same place in the table of jumps no longer push each other out. On a Raspberry Pi 4 a G3's desktop was complete 2 min 8 s after switching on, where the build with (66) had just drawn its menu bar (one run each). Quake III is no faster for it. A billion jumps were checked, none wrong.
 - The sound chip no longer writes to a command that has finished when the Mac stops it (73).
 - **New disc... suggests 2000 MB for a Mac** (74), not 500.
@@ -51,7 +68,6 @@ All the changes made to QEMU 10.2.0 and its libraries for RISC OS. The numbers i
   - Changing the processor's state and taking exceptions no longer need that lock (75): 73,000 times a second before, 1,500 now (counted on the PC test build). With (76), 17.9 and 18.3 frames a second.
   - The screen is converted, and copied for the desktop, without it (76). That goes for a PC with the "std" card too; Cirrus is as it was.
   - Two instructions that Mac OS mixes sound with were worked out in software whenever their result was zero, 310,000 times a second (77). With it, 20.0 and 19.7. 600,000 random sums give the same as the exact way, with a Cortex-A15's instructions and a Cortex-A9's.
-- **"No valid state has been set": no disc found when switched on** (78). QEMU resets the disc's controller when its main loop gets round to it. If that was late, the reset wiped out what the Mac did next. It's done at once now. With the main loop made late on purpose 6 starts in 31 failed that way, and none in 25 after. QEMU 10.2.0 itself has the fault, so a PC has it too, though I haven't seen one fail.
 - **Shorter code for what programs do most** (62): shifts, compares and the branches after them, and asking for interrupts only where a loop comes through. Age of Empires II's own code takes 17% fewer ARM instructions for the same work (counted from two profiles, not timed). `QEMU$PPCShort 0` turns it off.
 - **Changes of task cost less** (66). Mac OS 9 clears and rewrites its table of large memory areas each time, and QEMU forgot 32 pages or more for each write: about 9% of the processor's time in Quake III. It now only forgets what has changed.
 - **Discs can be changed while a Mac is on** (61). A Mac says no when it's using the CD: drag its icon to the Trash inside the Mac, then choose the next from the menu, or drop it on the window. Tried on a Raspberry Pi 4. There's no floppy drive: a floppy's image goes in the CD drive.
@@ -66,30 +82,12 @@ All the changes made to QEMU 10.2.0 and its libraries for RISC OS. The numbers i
 | The same, over unexplored land | 16-21 |
 
 - In that demo the Mac's processor never waits for the drawing, which takes about 14 ms a picture on other cores. So only a faster emulated processor would speed it up, not faster drawing.
-- Known: Age of Empires II's opening film is black, with its sound. Quake III takes nearly two minutes to load a level.
-- Not done: Glide programs on the Mac, and the parts of OpenGL listed in `macos/risc3d-gfx/README.md`. Restart has only run on the PC test build so far, and the network on a Mac hasn't been tried.
 - **On the ARMX6** a G3, and a G4 set up and started from Choices, both reach the desktop. It takes about ten minutes.
-- The G4s from the 7450 on stick at the end of "Starting Up", and the 603e and 604e show nothing, so they aren't offered.
 - For testing: `tests/ppcf` in the patched QEMU puts odd and ordinary numbers through 36 kinds of calculation with it off and on. 180 million on each were the same. `tests/ppci` does so for shifts, compares and branches, with each part of (62).
 
-## 10.2.0-riscos1-beta3 (29 December 2026)
+### New: a question before the window closes
 
-A graphics card of our own for Direct3D games, two faults put right on RISC OS on Linux, much better sound in DOS programs, and an easier way to change discs. Your PCs, their settings and their discs carry on as they are: replace `!QEMU` with the new one.
-
-### New: a graphics card of our own, RISC3D GFX
-
-- **RISC3D GFX** (49), a graphics card with Direct3D up to DirectX 7, for Windows 95. A game's triangles go to QEMU in whole buffers, with one instruction each, and are drawn with OpenGL on another core.
-
-| Populous, village, frames a second | Raspberry Pi 4 | ARMX6 |
-|---|---|---|
-| RISC3D GFX | 27-28 | 4 |
-| The 3dfx card | 20 | 3 |
-| No 3D card | 27 | 4-5 |
-
-- Its Windows driver is supplied: `!QEMU.Drivers.RISC3DGFX` is a floppy disc, which is in the PC's drive by itself when that card is chosen. The source is in `windows/risc3d-gfx`. All of its DirectDraw and Direct3D part is new; the rest is VMDISP9x's. The driver has the MIT licence.
-- Choose it in Choices, as the card. A game that writes on the picture only moves the part it touches.
-- The program needs 22300K for this, not 21700K.
-- Not done: transforming and lighting (Direct3D does them), stencils, bump maps, compressed textures. It hasn't been tried in Windows 98.
+- **Closing the window asks first** (80). The close icon only hides the window, and the computer stays on; that's easy to take for switching it off. It now says so, and offers Hide window, Switch off or Cancel. QEMU closes by itself when the system is shut down from inside: checked with Windows 95 and Mac OS 9.2.1.
 
 ### Faster
 
@@ -128,15 +126,21 @@ A graphics card of our own for Direct3D games, two faults put right on RISC OS o
 - **Red and blue were swapped on RISC OS on Linux with a GPU,** in 16 million colours (50). Patch 39 only put it right without one. Until then, use a screen of 32 thousand colours. Reported by Chris Gransden, on a Windows Dev Kit 2023. Not yet run there.
 - **QEMU's window came and went at once on RISC OS on Linux with MWC,** on a Windows Dev Kit 2023. UnixLib took the processor's word for which mode it was in, which isn't dependable there, so the program's own core could go on without UnixLib's lock, and two threads mixed up their return addresses. Put right in UnixLib 5.0.3.20; this is built with 5.0.3.21. NativeSupport 0.57 should also cure it for beta 2. Found from Chris Gransden's log. Not yet run there. Until then, `Set QEMU$MWC 0`.
 - **A PC started from the command line without `-nic` stopped with "failed to find romfile"** (51). Its network card's boot ROM isn't supplied, and is only for starting from a network. Reported by the RISC OS on Linux project.
-- **A program could stop QEMU with an "Illegal instruction"** (53). Where the code made for an addition or subtraction knew the carry in advance, it set the flag with an instruction programs aren't allowed. This is QEMU's own fault, on every 32-bit ARM. Mac OS 9 showed it, on the PowerPC port that isn't in this release. We haven't seen it with a PC.
+- **A program could stop QEMU with an "Illegal instruction"** (53). Where the code made for an addition or subtraction knew the carry in advance, it set the flag with an instruction programs aren't allowed. This is QEMU's own fault, on every 32-bit ARM. Mac OS 9 showed it. We haven't seen it with a PC.
 - **The desktop's clock stood still, and menus didn't open, while a PC ran DOS** on the ARMX6 (65). QEMU asks to be served first when its other cores need something, and this PC kept it asking. It now lets the rest of the desktop have a turn every fiftieth of a second. Windows 95 didn't show it. The pointer is also given back if another program takes the input focus.
 - **Sound clicked in DOS programs that fill a small buffer as it plays,** such as Impulse Tracker (63). The Sound Blaster 16 read as much as there was room for, before the program had been told that it could fill the next part. It now waits for each interrupt to be seen. A four-channel tune had about ten clicks a second and now has none, on a PC build of QEMU. This is QEMU's own fault. Reported by André Timmermans.
+- **"No valid state has been set": no disc found when switched on** (78). QEMU resets the disc's controller when its main loop gets round to it. If that was late, the reset wiped out what the Mac did next. It's done at once now. With the main loop made late on purpose 6 starts in 31 failed that way, and none in 25 after. QEMU 10.2.0 itself has the fault, so a PC has it too, though I haven't seen one fail.
 - QEMU for computers other than ARM builds again: patch 46 left it unable to link (47).
 
 ### Known problems
 
 Beta 1's and beta 2's lists below still stand, with these changes:
 
+- **Another crash early in a Mac's start**, seen once in some hundreds on the PC test build, with USB turned off. Its cause isn't known.
+- **Once in 27 starts on a Raspberry Pi 4 the Mac stopped at OpenBIOS's yellow screen**, its processor busy and the rest of QEMU idle. It hasn't happened again, and the cause isn't known.
+- Age of Empires II's opening film is black, with its sound. Quake III takes nearly two minutes to load a level.
+- Not done: Glide programs on the Mac, and the parts of OpenGL listed in `macos/risc3d-gfx/README.md`. Restart has only run on the PC test build so far, and the network on a Mac hasn't been tried.
+- The G4s from the 7450 on stick at the end of "Starting Up", and the 603e and 604e show nothing, so they aren't offered.
 - **Windows 98 has been started,** by Chris Gransden, from a disc image made with DOSBox. We haven't tried it.
 - **On the ARMX6, QEMU stopped in 3 of 5 runs** of Populous with the new card, after 45 to 85 seconds, and then in none of the next two. The registers pointed to the machine rather than QEMU, but that isn't proved. The Raspberry Pi 4 had no crash.
 

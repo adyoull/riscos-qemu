@@ -1,7 +1,8 @@
 QEMU 10.2.0 for RISC OS: beta 3 (29 December 2026)
 ==================================================
-Runs emulated PCs, from a 486 to a Pentium III, in desktop windows. You need
-your own copy of whatever system the PC is to run: none is supplied.
+Runs emulated PCs, from a 486 to a Pentium III, and Power Macs, with a G3 or
+G4, in desktop windows. You need your own copy of whatever system they're to
+run: none is supplied. Here "PC" means a Mac too, unless it says otherwise.
 
 The user guide, with pictures, is on the icon bar menu.
 
@@ -12,7 +13,7 @@ What you need
   Pi 4 and an ARMX6.
   !SharedLibs and !MesaLibs (20.3.5-36 or later) in !Boot.Resources, from
   PackMan.
-  About 100 MB of free memory for a PC with 64 MB.
+  About 100 MB of free memory for a PC with 64 MB, and 350 MB for a Mac.
 What helps
   !RISC3D draws the picture, and 3D games, with the graphics processor.
   MWC (1.18 or later) runs the PC on other processor cores, which leaves the
@@ -49,11 +50,11 @@ While a PC is on
   CD, floppy  drop an ISO or a floppy image on the window or the icon. The
               menu has the last eight of each, and Eject. Hard discs are only
               changed in Choices.
-  Close       hides the window, and the PC keeps running. Click its icon to
-              see it again.
+  Close       asks whether to hide the window, which leaves the PC running, or
+              to switch it off. Click its icon to see a hidden one again.
   Switch off  on the menu, or Quit on the icon's: as if at the wall. Shut it
-              down from inside first. If QEMU doesn't answer, choose it again
-              after five seconds.
+              down from inside first: QEMU then closes by itself. If QEMU
+              doesn't answer, choose Switch off again after five seconds.
   The clock is set from this computer's when the PC starts.
   Shut your PCs down before switching this computer off. Up to a second of
   what a PC writes to its discs waits in memory.
@@ -79,6 +80,19 @@ Windows 95 and 98
                a PC that has no start-up floppy.
   Windows 95 is what's been tested. Windows 98 has been started, by a user.
 
+Mac OS 9
+  Choose a PowerPC processor in Choices. The user guide goes through
+  installing it (Chapter 12): start from the CD, prepare the hard disc with
+  Drive Setup in Utilities, then run Mac OS Install. Mac OS 9.2.1 is what's
+  been tested.
+  Keyboard     the Windows key is Command.
+  CDs          drag the CD's icon to the Trash before you put in another. A
+               Mac has no floppy drive: a floppy's image goes in the CD drive.
+  3D games     choose the RISC3D GFX card, then drag "RISC3D GFX" and
+               "RISC3D OpenGL" from its disc on the desktop to the System
+               Folder.
+  Off          Special, then Shut Down.
+
 Speed, with MWC 1.24 and RISC3D. Games in frames a second.
                                               Raspberry Pi 4   ARMX6
   Windows 95 ready                            26 seconds       about a minute
@@ -87,6 +101,8 @@ Speed, with MWC 1.24 and RISC3D. Games in frames a second.
   Populous: The Beginning, village            27               4-5
   The same, Direct3D on RISC3D GFX            27-28            4
   The same, Direct3D on the 3dfx card         20               3
+  Mac OS 9.2.1 ready                          2 minutes        10 minutes
+  Quake III Arena demo, Mac OS 9, 640x480     20               not tried
 
 Known problems
   - The ARMX6 is too slow for these games.
@@ -95,6 +111,8 @@ Known problems
   - On one core (no MWC, or QEMU$MWC 0) sound breaks up.
   - 3D games have hardly been tried beyond Populous.
   - The ARMX6 has crashed a few times in long 3D games. The machine may be why.
+  - A Mac has once stopped at its yellow starting screen. Switch it off and
+    start it again. The network hasn't been tried on a Mac.
   - 64-bit systems can't run. A 32-bit Linux (Debian 12's installer) starts,
     but takes three minutes.
 
@@ -107,7 +125,8 @@ For experts
   file takes nothing but those: www.qemu.org/docs. File names are in Unix
   form: /SDFS::Name.$/PC/disc.qcow2.
   System variables: QEMU$Scale 100/150/200 (percent; 0 to fit), QEMU$MWC 0
-  (one core), QEMU$X87 0 (the PC's floating point without the ARM's),
+  (one core), QEMU$X87 0 and QEMU$PPCFloat 0 (a PC's and a Mac's floating
+  point without the ARM's),
   QEMU$NEON 0, QEMU$KeepLookups 0 (forget every address when Windows reloads
   its page table, as beta 1 did), QEMU$LoopTime (billionths of a second for
   each turn of a "loop $": 20 if not set, 0 for no delay), QEMU$DiscDelay (how

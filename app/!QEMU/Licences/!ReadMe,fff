@@ -1,7 +1,7 @@
 What's in !QEMU, and its licences
 =================================
-The program (qemu-i386) as a whole is under the GNU General Public License,
-version 2: the file COPYING beside !Run. In it:
+The programs (qemu-i386, the PC, and qemu-ppc, the Mac) as a whole are under the GNU General Public License,
+version 2: the file COPYING beside !Run. In them:
 
 QEMU 10.2.0           GPL 2 and later, with parts under LGPL 2.1, BSD and MIT
                       licences: each source file says. Fabrice Bellard and
@@ -11,6 +11,7 @@ The 3D card           GPL 2 or later, (C) 2026 Andrew Youll; its registers
                       and software drawing are Aaron Giles's, BSD 3-clause:
                       Voodoo
 The RISC3D GFX card   GPL 2 or later, (C) 2026 Andrew Youll
+The Mac's sound chip  MIT, (C) 2026 Andrew Youll, after Mark Cave-Ayland's
 GLib 2.80, libintl    LGPL 2.1 or later: LGPL2-1
 libslirp 4.7.0        BSD 3-clause: libslirp
 pixman 0.42.2         MIT: pixman
@@ -29,7 +30,7 @@ bios-256k             SeaBIOS 1.17.0 with one correction, LGPL 3: LGPL3 and
 vgabios-...           SeaVGABIOS, from SeaBIOS: the same
 kvmvapic, linuxboot   parts of QEMU, GPL 2
 openbios-ppc          OpenBIOS with one addition, GPL 2: ../COPYING
-qemu_vga.ndrv         QemuMacDrivers, as it comes with QEMU
+qemu_vga.ndrv         QemuMacDrivers, as it comes with QEMU, GPL 2
 
 Drivers.RISC3DGFX is a floppy disc with the RISC3D GFX card's driver for
 Windows 95 and 98: MIT, (C) 2026 Andrew Youll, with VMDISP9x in it (also MIT;
@@ -38,7 +39,7 @@ Drivers.RISC3DGFXMac is a disc with its drivers for Mac OS 9: MIT, (C) 2026
 Andrew Youll. The licence is in its Read Me.
 
 The source of all this, with the changes made for RISC OS, is given out
-wherever this program is: qemu-src-... beside QEMU-....zip.
+wherever this program is: qemu-...-source beside QEMU-....zip.
 
 RISC OS's OpenGL (!MesaLibs), !SharedLibs, the sound modules and MWC are not
 in here, and have their own licences.
