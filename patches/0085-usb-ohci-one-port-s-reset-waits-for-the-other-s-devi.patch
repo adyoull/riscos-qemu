@@ -1,0 +1,171 @@
+From e948b5ffd0fad734659827de08579173f4b1ad28 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 20:59:18 +0000
+Subject: usb-ohci: one port's reset waits for the other's device to be set up
+
+Mac OS 9 sets up the keyboard and the mouse again once its USB extensions
+are loaded, and resets both ports for it.  That's the same race in its
+driver as ohci_show_next() keeps away from at the first set-up, and it
+could still stop a Mac at its first extension.  With one-by-one, a port
+stays in reset until nobody has spoken to the other's device for three
+seconds.
+---
+ hw/usb/hcd-ohci.c | 81 ++++++++++++++++++++++++++++++++++++++++++++---
+ hw/usb/hcd-ohci.h |  6 +++-
+ 2 files changed, 81 insertions(+), 6 deletions(-)
+
+diff --git a/hw/usb/hcd-ohci.c b/hw/usb/hcd-ohci.c
+index 5684561..aa911d8 100644
+--- a/hw/usb/hcd-ohci.c
++++ b/hw/usb/hcd-ohci.c
+@@ -353,6 +353,64 @@ static void ohci_show_next(OHCIState *ohci)
+     }
+ }
+ 
++/*
++ * The same goes for when it sets them up again, as it does once its USB
++ * extensions are loaded: it resets both ports.  Each reset waits until nobody
++ * has spoken to another port's device for a while; the driver sees that the
++ * port is still being reset.
++ */
++#define OHCI_QUIET 3000                 /* frames */
++#define OHCI_GIVE_UP 8000               /* the other one never got an address */
++
++static void ohci_busy(OHCIState *ohci, uint32_t port)
++{
++    ohci->busy_port = port;
++    ohci->quiet = 0;
++}
++
++static bool ohci_reset_must_wait(OHCIState *ohci, uint32_t portnum)
++{
++    USBDevice *dev;
++
++    /* No frames, no waiting */
++    if (!ohci->one_by_one || ohci->busy_port == portnum ||
++        ohci->busy_port >= ohci->num_ports ||
++        (ohci->ctl & OHCI_CTL_HCFS) != OHCI_USB_OPERATIONAL) {
++        return false;
++    }
++    dev = ohci->rhport[ohci->busy_port].port.dev;
++    if (!dev || !dev->attached) {
++        return false;
++    }
++    return ohci->quiet < (dev->addr ? OHCI_QUIET : OHCI_GIVE_UP);
++}
++
++static void ohci_port_reset_done(OHCIState *ohci, uint32_t portnum)
++{
++    OHCIPort *port = &ohci->rhport[portnum];
++
++    ohci->resetting &= ~(1u << portnum);
++    ohci_busy(ohci, portnum);
++    usb_device_reset(port->port.dev);
++    port->ctrl &= ~OHCI_PORT_PRS;
++    /* ??? Should this also set OHCI_PORT_PESC. */
++    port->ctrl |= OHCI_PORT_PES | OHCI_PORT_PRSC;
++}
++
++static void ohci_reset_next(OHCIState *ohci)
++{
++    uint32_t portnum = ctz32(ohci->resetting);
++    USBDevice *dev = ohci->rhport[portnum].port.dev;
++
++    if (!dev || !dev->attached) {
++        ohci->resetting &= ohci->resetting - 1;
++        ohci->rhport[portnum].ctrl &= ~OHCI_PORT_PRS;
++    } else if (!ohci_reset_must_wait(ohci, portnum)) {
++        ohci_port_reset_done(ohci, portnum);
++        ohci_set_interrupt(ohci, OHCI_INTR_RHSC);
++    }
++}
++
+ static void ohci_roothub_reset(OHCIState *ohci)
+ {
+     OHCIPort *port;
+@@ -361,6 +419,8 @@ static void ohci_roothub_reset(OHCIState *ohci)
+     ohci_bus_stop(ohci);
+     ohci->hidden = 0;
+     ohci->settled = 0;
++    ohci->resetting = 0;
++    ohci->busy_port = UINT32_MAX;
+     ohci->rhdesc_a = OHCI_RHA_NPS | ohci->num_ports;
+     ohci->rhdesc_b = 0x0; /* Impl. specific */
+     ohci->rhstatus = 0;
+@@ -1027,6 +1087,9 @@ static int ohci_service_td(OHCIState *ohci, struct ohci_ed *ed)
+             return 1;
+         }
+         ep = usb_ep_get(dev, pid, OHCI_BM(ed->flags, ED_EN));
++        if (!ep->nr) {
++            ohci_busy(ohci, dev->port->index);
++        }
+         if (ohci->async_td) {
+             /*
+              * ??? The hardware should allow one active packet per
+@@ -1259,6 +1322,10 @@ static void ohci_frame_boundary(void *opaque)
+     if (unlikely(ohci->hidden)) {
+         ohci_show_next(ohci);
+     }
++    ohci->quiet++;
++    if (unlikely(ohci->resetting)) {
++        ohci_reset_next(ohci);
++    }
+ 
+     if (ohci_read_hcca(ohci, ohci->hcca, &hcca)) {
+         trace_usb_ohci_hcca_read_error(ohci->hcca);
+@@ -1534,10 +1601,11 @@ static void ohci_port_set_status(OHCIState *ohci, int portnum, uint32_t val)
+ 
+     if (ohci_port_set_if_connected(ohci, portnum, val & OHCI_PORT_PRS)) {
+         trace_usb_ohci_port_reset(portnum);
+-        usb_device_reset(port->port.dev);
+-        port->ctrl &= ~OHCI_PORT_PRS;
+-        /* ??? Should this also set OHCI_PORT_PESC. */
+-        port->ctrl |= OHCI_PORT_PES | OHCI_PORT_PRSC;
++        if (ohci_reset_must_wait(ohci, portnum)) {
++            ohci->resetting |= 1u << portnum;
++        } else {
++            ohci_port_reset_done(ohci, portnum);
++        }
+     }
+ 
+     /* Invert order here to ensure in ambiguous case, device is powered up. */
+@@ -2040,7 +2108,7 @@ static bool ohci_hidden_needed(void *opaque)
+ {
+     OHCIState *ohci = opaque;
+ 
+-    return ohci->hidden;
++    return ohci->hidden || ohci->resetting;
+ }
+ 
+ static const VMStateDescription vmstate_ohci_hidden = {
+@@ -2051,6 +2119,9 @@ static const VMStateDescription vmstate_ohci_hidden = {
+     .fields = (const VMStateField[]) {
+         VMSTATE_UINT32(hidden, OHCIState),
+         VMSTATE_UINT32(settled, OHCIState),
++        VMSTATE_UINT32(resetting, OHCIState),
++        VMSTATE_UINT32(busy_port, OHCIState),
++        VMSTATE_UINT32(quiet, OHCIState),
+         VMSTATE_END_OF_LIST()
+     },
+ };
+diff --git a/hw/usb/hcd-ohci.h b/hw/usb/hcd-ohci.h
+index 07bb5f2..fb3c662 100644
+--- a/hw/usb/hcd-ohci.h
++++ b/hw/usb/hcd-ohci.h
+@@ -94,11 +94,15 @@ struct OHCIState {
+ 
+     /*
+      * With one_by_one, devices that are there at a reset show themselves one
+-     * after another: see ohci_show_next().
++     * after another, see ohci_show_next(), and the reset of a port waits until
++     * the device on another has been set up, see ohci_reset_next().
+      */
+     bool one_by_one;
+     uint32_t hidden;                    /* a bit for each port */
+     uint32_t settled;                   /* frames since the last one was */
++    uint32_t resetting;                 /* ports whose reset waits */
++    uint32_t busy_port;                 /* the one last reset or spoken to */
++    uint32_t quiet;                     /* frames since then */
+ 
+     void (*ohci_die)(OHCIState *ohci);
+ };

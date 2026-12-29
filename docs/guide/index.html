@@ -427,9 +427,11 @@ a { color:#1f5fa8; }
 
 <h3 class="chapter" id="ch10"><span>10</span> The network</h3>
 
-<p>A PC has an AMD PCnet network card, which Windows 95 has a driver for. It shares your machine's connection: the computer can reach the internet and your own network, but nothing can reach it from outside. A Mac has a network card too, but it hasn't been tried.</p>
+<p>A PC has an AMD PCnet network card, which Windows 95 has a driver for. It shares your machine's connection: the computer can reach the internet and your own network, but nothing can reach it from outside. A Mac has a network card too, and Mac OS 9 needs no setting up for it.</p>
 
 <figure><img src="images/internet.png" alt="Internet Explorer 4 in Windows 95"><figcaption>Internet Explorer 4 showing a web page.</figcaption></figure>
+
+<figure><img src="images/mac-internet.png" alt="Internet Explorer 5 in Mac OS 9"><figcaption>The same on a Mac: Internet Explorer 5 in Mac OS 9.</figcaption></figure>
 
 <h4>Setting up Windows 95</h4>
 
@@ -563,7 +565,7 @@ a { color:#1f5fa8; }
 <tr><td>The mouse button</td><td>Select. Adjust does nothing useful in most programs: hold <b>Ctrl</b> and click Select for a Mac's own menus</td></tr>
 <tr><td>Eject a CD</td><td>Drag its icon to the Trash inside the Mac, then choose another from the window's menu or drop it on the window. While the Mac is using a disc, QEMU won't change it.</td></tr>
 <tr><td>A floppy</td><td>There's no floppy drive. Put a floppy's image in the CD drive.</td></tr>
-<tr><td>Switch off</td><td><b>Special</b>, then <b>Shut Down</b>. QEMU closes by itself.</td></tr>
+<tr><td>Switch off</td><td><b>Special</b>, then <b>Shut Down</b>. QEMU closes by itself. <b>Restart</b> works too.</td></tr>
 </table>
 
 <div class="box warn"><b class="label">WARNING</b>Always use Shut Down. If you don't, Mac OS checks the whole disc the next time it starts.</div>
@@ -593,9 +595,8 @@ a { color:#1f5fa8; }
 
 <ul>
 <li>Only the G3s and G4s in Choices are offered. Others have been tried, and don't start Mac OS.</li>
-<li>Mac OS X hasn't been tried. Nor has the Mac's network card.</li>
+<li>Mac OS X hasn't been tried.</li>
 <li>Glide games, and a few parts of OpenGL.</li>
-<li><b>Restart</b> has only been tried on a PC build of QEMU. If it doesn't work, use Shut Down and start the Mac again.</li>
 <li>Age of Empires II's opening film is black, with its sound.</li>
 <li>Quake III takes nearly two minutes to load a level.</li>
 <li>Once in 27 starts the Mac stopped at the yellow screen it shows first. Choose <b>Switch off...</b> and start it again.</li>

@@ -114,7 +114,7 @@ Known problems
   - 3D games have hardly been tried beyond Populous and Quake III.
   - The ARMX6 has crashed a few times in long 3D games. The machine may be why.
   - A Mac has once stopped at its yellow starting screen. Switch it off and
-    start it again. The network hasn't been tried on a Mac.
+    start it again.
   - 64-bit systems can't run. A 32-bit Linux (Debian 12's installer) starts,
     but takes three minutes.
 
