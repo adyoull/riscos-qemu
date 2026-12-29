@@ -2,9 +2,9 @@
 
 All the changes made to QEMU 10.2.0 and its libraries for RISC OS. The numbers in brackets are the files in `patches/`: (21) is `0021-...patch`.
 
-## 10.2.0-riscos1-beta3 (28 December 2026)
+## 10.2.0-riscos1-beta3 (29 December 2026)
 
-A graphics card of our own for Direct3D games, and two faults put right on RISC OS on Linux, sound in DOS programs, and an easier way to change discs. Your PCs, their settings and their discs carry on as they are: replace `!QEMU` with the new one.
+A graphics card of our own for Direct3D games, two faults put right on RISC OS on Linux, much better sound in DOS programs, and an easier way to change discs. Your PCs, their settings and their discs carry on as they are: replace `!QEMU` with the new one.
 
 ### New: a graphics card of our own, RISC3D GFX
 
@@ -41,6 +41,18 @@ A graphics card of our own for Direct3D games, and two faults put right on RISC 
 
 - `QEMU$StackPage 0` turns that off (46).
 
+### Faster, on slow computers most of all
+
+| Impulse Tracker with a four-channel tune, ARMX6: times the sound ran dry | Before | After |
+|---|---|---|
+| In the window | 64 in 100 seconds | 1 in 120 seconds |
+| Mostly full screen, before with (57) and (58) | 142 in 165 seconds | 4 in 135 seconds |
+
+- **Programs that change their own code** (57). Impulse Tracker writes each channel's volume into the instructions that mix its sound, and FreeDOS's memory driver writes an interrupt's number before each call. QEMU translated the code again each time, 700 times a second, and every 10 to 25 seconds threw away all it had translated. Now a write of what's there already changes nothing, and a number that keeps changing is read from memory when the code runs. Impulse Tracker's code is no longer translated again at all.
+- **Sound has a thread of its own** (59), so the PC doesn't wait while RISC OS is busy with a picture. After a hold-up the queue is filled before the sound goes on (58): on the ARMX6 one hold-up had started a run of gaps.
+- **QEMU's main loop is woken without calls to RISC OS** (60). They could wait for a whole picture, 57 ms in full screen on the ARMX6.
+- **The PC's picture is made only as often as it can be shown** (61), not always 60 times a second, and slow graphics processors leave the desktop some time. The ARMX6 shows 33 pictures a second in the window, not 29.
+
 ### Fixed
 
 - **Red and blue were swapped on RISC OS on Linux with a GPU,** in 16 million colours (50). Patch 39 only put it right without one. Until then, use a screen of 32 thousand colours. Reported by Chris Gransden, on a Windows Dev Kit 2023. Not yet run there.
@@ -48,7 +60,7 @@ A graphics card of our own for Direct3D games, and two faults put right on RISC 
 - **A PC started from the command line without `-nic` stopped with "failed to find romfile"** (51). Its network card's boot ROM isn't supplied, and is only for starting from a network. Reported by the RISC OS on Linux project.
 - **A program could stop QEMU with an "Illegal instruction"** (53). Where the code made for an addition or subtraction knew the carry in advance, it set the flag with an instruction programs aren't allowed. This is QEMU's own fault, on every 32-bit ARM. Mac OS 9 showed it, on the PowerPC port that isn't in this release. We haven't seen it with a PC.
 - **The desktop's clock stood still, and menus didn't open, while a PC ran DOS** on the ARMX6 (56). QEMU asks to be served first when its other cores need something, and this PC kept it asking. It now lets the rest of the desktop have a turn every fiftieth of a second. Windows 95 didn't show it. The pointer is also given back if another program takes the input focus.
-- **Sound clicked in DOS programs that fill a small buffer as it plays,** such as Impulse Tracker (54). The Sound Blaster 16 read as much as there was room for, before the program had been told that it could fill the next part. It now waits for each interrupt to be seen. A four-channel tune had about ten clicks a second and now has none, on a PC build of QEMU. On a Pi 4 it plays in time, with 4 short gaps in over two minutes. On an ARMX6 it also plays in time, but there is still a short gap about once a second. This is QEMU's own fault. Reported by André Timmermans.
+- **Sound clicked in DOS programs that fill a small buffer as it plays,** such as Impulse Tracker (54). The Sound Blaster 16 read as much as there was room for, before the program had been told that it could fill the next part. It now waits for each interrupt to be seen. A four-channel tune had about ten clicks a second and now has none, on a PC build of QEMU. This is QEMU's own fault. Reported by André Timmermans.
 - QEMU for computers other than ARM builds again: patch 46 left it unable to link (47).
 
 ### Known problems
@@ -62,6 +74,7 @@ Beta 1's and beta 2's lists below still stand, with these changes:
 
 - `tests/paging` also changes the page the stack is on (46), and `stk.c` there tries interrupts, far calls and segment loads with the stack over a page's edge (48).
 - `windows/risc3d-gfx/tests`: programs for Windows that draw one of everything (49).
+- `tests/smc`: a program that keeps changing the code it runs, against its own idea of what the code does (57). 12 million runs on a PC build and 240,000 on ARM builds were right.
 
 ## 10.2.0-riscos1-beta2 (26 December 2026)
 

@@ -1,0 +1,557 @@
+From 913b687fe3800ce871329dc96fe89f0a32cf59b3 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 00:21:14 +0000
+Subject: [PATCH] accel/tcg, i386: don't translate again for operands that keep
+ changing
+
+A DOS music program (Impulse Tracker 2.14) writes each channel's volume and
+its table's address into its mixing loop, and a memory driver writes an
+interrupt's number before each INT.  That was 700 blocks thrown away and
+4.5 MB of new code a second, with the whole buffer thrown away every 10 to
+25 seconds.
+
+- A write of what a page of code has already changes nothing: leave the code.
+- An operand's byte that has been rewritten three times is read from memory
+  when the code runs, if each block there can.  Writes to it then leave the
+  code alone.  For immediates of MOV and the simple arithmetic, and for
+  displacements.
+---
+ accel/tcg/cputlb.c               |  34 +++++++++
+ accel/tcg/tb-internal.h          |   1 +
+ accel/tcg/tb-maint.c             | 124 +++++++++++++++++++++++++++++++
+ accel/tcg/translator.c           |  24 ++++++
+ include/exec/translator.h        |  13 ++++
+ include/tcg/tcg.h                |   8 ++
+ target/i386/tcg/decode-new.c.inc |  12 ++-
+ target/i386/tcg/decode-new.h     |   3 +
+ target/i386/tcg/emit.c.inc       |   4 +
+ target/i386/tcg/translate.c      |  59 +++++++++++++--
+ 10 files changed, 275 insertions(+), 7 deletions(-)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 41b417e..dc60025 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -3183,12 +3183,36 @@ static void do_st_8(CPUState *cpu, MMULookupPageData *p, uint64_t val,
+     }
+ }
+ 
++/*
++ * Is this a write to a page with code, of what is there already?  Some
++ * programs patch their own code each time they run it, mostly with the value
++ * that it has, and the code needn't be translated again for that.
++ */
++static bool same_as_code(CPUState *cpu, vaddr addr, const void *val, int size, MemOpIdx oi)
++{
++    int mmu_idx = get_mmuidx(oi);
++    uintptr_t index = tlb_index(cpu, mmu_idx, addr);
++    CPUTLBEntry *entry = tlb_entry(cpu, mmu_idx, addr);
++    uint64_t cmp = tlb_addr_write(entry);
++
++    if ((cmp & ~TARGET_PAGE_MASK) != TLB_NOTDIRTY || !tlb_hit_page(cmp, addr & TARGET_PAGE_MASK) ||
++        (addr & ~TARGET_PAGE_MASK) + size > TARGET_PAGE_SIZE ||
++        memcmp((void *)((uintptr_t)addr + entry->addend), val, size)) {
++        return false;
++    }
++    return !physical_memory_get_dirty_flag(addr + cpu->neg.tlb.d[mmu_idx].fulltlb[index].xlat_section,
++                                           DIRTY_MEMORY_CODE);
++}
++
+ static void do_st1_mmu(CPUState *cpu, vaddr addr, uint8_t val,
+                        MemOpIdx oi, uintptr_t ra)
+ {
+     MMULookupLocals l;
+     bool crosspage;
+ 
++    if (same_as_code(cpu, addr, &val, 1, oi)) {
++        return;
++    }
+     cpu_req_mo(cpu, TCG_MO_LD_ST | TCG_MO_ST_ST);
+     crosspage = mmu_lookup(cpu, addr, oi, ra, MMU_DATA_STORE, &l);
+     tcg_debug_assert(!crosspage);
+@@ -3200,6 +3224,7 @@ static void do_st2_mmu(CPUState *cpu, vaddr addr, uint16_t val,
+                        MemOpIdx oi, uintptr_t ra)
+ {
+     void *ram = mmu_lookup_ram(cpu, addr, oi, 2, MMU_DATA_STORE);
++    uint16_t host_val;
+     MMULookupLocals l;
+     bool crosspage;
+     uint8_t a, b;
+@@ -3208,6 +3233,10 @@ static void do_st2_mmu(CPUState *cpu, vaddr addr, uint16_t val,
+         stw_he_p(ram, val);
+         return;
+     }
++    host_val = get_memop(oi) & MO_BSWAP ? bswap16(val) : val;
++    if (same_as_code(cpu, addr, &host_val, 2, oi)) {
++        return;
++    }
+     cpu_req_mo(cpu, TCG_MO_LD_ST | TCG_MO_ST_ST);
+     crosspage = mmu_lookup(cpu, addr, oi, ra, MMU_DATA_STORE, &l);
+     if (likely(!crosspage)) {
+@@ -3243,6 +3272,7 @@ static void do_st4_mmu(CPUState *cpu, vaddr addr, uint32_t val,
+                        MemOpIdx oi, uintptr_t ra)
+ {
+     void *ram = mmu_lookup_ram(cpu, addr, oi, 4, MMU_DATA_STORE);
++    uint32_t host_val;
+     MMULookupLocals l;
+     bool crosspage;
+ 
+@@ -3253,6 +3283,10 @@ static void do_st4_mmu(CPUState *cpu, vaddr addr, uint32_t val,
+     if (direct_st4(cpu, addr, val, oi)) {
+         return;
+     }
++    host_val = get_memop(oi) & MO_BSWAP ? bswap32(val) : val;
++    if (same_as_code(cpu, addr, &host_val, 4, oi)) {
++        return;
++    }
+     cpu_req_mo(cpu, TCG_MO_LD_ST | TCG_MO_ST_ST);
+     crosspage = mmu_lookup(cpu, addr, oi, ra, MMU_DATA_STORE, &l);
+     if (likely(!crosspage)) {
+diff --git a/accel/tcg/tb-internal.h b/accel/tcg/tb-internal.h
+index 19f84c5..1348e68 100644
+--- a/accel/tcg/tb-internal.h
++++ b/accel/tcg/tb-internal.h
+@@ -46,6 +46,7 @@ void tb_unlock_pages(TranslationBlock *);
+ 
+ #ifdef CONFIG_SOFTMMU
+ bool tb_page_data_only(ram_addr_t start, unsigned len);
++bool tb_code_rewritten(tb_page_addr_t start, unsigned len);
+ void tb_invalidate_phys_range_fast(CPUState *cpu, ram_addr_t ram_addr,
+                                    unsigned size, uintptr_t retaddr);
+ #endif /* CONFIG_SOFTMMU */
+diff --git a/accel/tcg/tb-maint.c b/accel/tcg/tb-maint.c
+index 90dac21..72f78cb 100644
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -1165,6 +1165,12 @@ void tb_phys_invalidate(TranslationBlock *tb, tb_page_addr_t page_addr)
+  * for the same block of guest code that @tb corresponds to. In that case,
+  * the caller should discard the original @tb, and use instead the returned TB.
+  */
++#ifndef CONFIG_USER_ONLY
++static void settle_rewritten(TranslationBlock *tb);
++#else
++static void settle_rewritten(TranslationBlock *tb) { }
++#endif
++
+ TranslationBlock *tb_link_page(TranslationBlock *tb)
+ {
+     void *existing_tb = NULL;
+@@ -1174,6 +1180,7 @@ TranslationBlock *tb_link_page(TranslationBlock *tb)
+     tcg_debug_assert(!(tb->cflags & CF_INVALID));
+ 
+     tb_record(tb);
++    settle_rewritten(tb);
+ 
+     /* add in the hash table */
+     h = tb_hash_func(tb_page_addr0(tb), (tb->cflags & CF_PCREL ? 0 : tb->pc),
+@@ -1371,6 +1378,120 @@ void tb_invalidate_phys_range(CPUState *cpu, tb_page_addr_t start,
+     page_collection_unlock(pages);
+ }
+ 
++/*
++ * Bytes of code that the program keeps rewriting, such as a volume in an
++ * unrolled mixing loop.  After a few times, a translation that uses the byte
++ * only as an instruction's operand reads it from memory when it runs (see
++ * tb_code_rewritten()), and then a write to it needn't remove that code.
++ *
++ * Each entry is the byte's address << 3 | its state.  An entry that another
++ * address takes is only a chance lost: without one, a write removes code.
++ */
++enum {
++    REWRITTEN_HOT = 3,          /* and 1 and 2: how many times so far */
++    REWRITTEN_READ,             /* all the code there is reads it */
++    REWRITTEN_NEVER,            /* some code can't */
++};
++#define REWRITTEN_BITS 11
++static uint32_t rewritten[1 << REWRITTEN_BITS];
++static bool any_rewritten;
++
++static uint32_t *rewritten_entry(tb_page_addr_t a)
++{
++    return &rewritten[((uint32_t)a * 2654435761u) >> (32 - REWRITTEN_BITS)];
++}
++
++static unsigned rewritten_state(tb_page_addr_t a)
++{
++    uint32_t e = qatomic_read(rewritten_entry(a));
++
++    return e >> 3 == a ? e & 7 : 0;
++}
++
++/* A write to [start, last] is about to remove code */
++static void note_rewritten(tb_page_addr_t start, tb_page_addr_t last)
++{
++    if (last - start >= 4 || last >> 29) {
++        return;
++    }
++    for (; start <= last; start++) {
++        unsigned state = rewritten_state(start);
++
++        if (state < REWRITTEN_HOT) {
++            qatomic_set(rewritten_entry(start), start << 3 | (state + 1));
++            any_rewritten = true;
++        }
++    }
++}
++
++static bool only_read(tb_page_addr_t start, tb_page_addr_t last)
++{
++    for (; start <= last; start++) {
++        if (rewritten_state(start) != REWRITTEN_READ) {
++            return false;
++        }
++    }
++    return true;
++}
++
++/*
++ * For a translator: should an operand here be read when the code runs?  Yes
++ * if any of its bytes keeps being written, and none has to be known.
++ */
++bool tb_code_rewritten(tb_page_addr_t start, unsigned len)
++{
++    bool ret = false;
++
++    if (!any_rewritten) {
++        return false;
++    }
++    for (; len--; start++) {
++        unsigned state = rewritten_state(start);
++
++        if (state == REWRITTEN_NEVER) {
++            return false;
++        }
++        ret |= state >= REWRITTEN_HOT;
++    }
++    return ret;
++}
++
++/* A new block, with its pages locked: which such bytes does it only read? */
++static void settle_rewritten(TranslationBlock *tb)
++{
++    tb_page_addr_t page0 = tb_page_addr0(tb), page1 = tb_page_addr1(tb);
++    unsigned i, j;
++
++    if (!any_rewritten) {
++        return;
++    }
++    for (i = 0; i < tb->size; i++) {
++        tb_page_addr_t a = page0 + i;
++        unsigned state;
++
++        if ((a ^ page0) & TARGET_PAGE_MASK) {
++            if (page1 == -1) {
++                break;
++            }
++            a = (page1 & TARGET_PAGE_MASK) | (a & ~TARGET_PAGE_MASK);
++        }
++        state = rewritten_state(a);
++        if (state < REWRITTEN_HOT) {
++            continue;
++        }
++        for (j = 0; j < tcg_ctx->n_read_code; j++) {
++            if (a - tcg_ctx->read_code[j].start < tcg_ctx->read_code[j].len) {
++                break;
++            }
++        }
++        if (j == tcg_ctx->n_read_code) {
++            qatomic_set(rewritten_entry(a), a << 3 | REWRITTEN_NEVER);
++        } else if (state == REWRITTEN_HOT) {
++            qatomic_set(rewritten_entry(a), a << 3 | REWRITTEN_READ);
++        }
++    }
++}
++
+ /*
+  * Does a TB in this page overlap [start, last]?  Also true if there are no
+  * TBs at all, for the caller to unprotect the page.
+@@ -1398,6 +1519,8 @@ static bool page_has_code_at(PageDesc *p, tb_page_addr_t start,
+                 PAGE_FOR_EACH_TB(start, last, p, tb, n) {
+                     page_code_set(p, tb, n);
+                 }
++            } else if (any_rewritten && only_read(start, last)) {
++                ret = false;
+             }
+         }
+     }
+@@ -1434,6 +1557,7 @@ void tb_invalidate_phys_range_fast(CPUState *cpu, ram_addr_t start,
+         if (!page_has_code_at(p, start, last)) {
+             return;
+         }
++        note_rewritten(start, last);
+         pages = page_collection_lock(start, last);
+ 
+         tb_invalidate_phys_page_range__locked(cpu, pages, p,
+diff --git a/accel/tcg/translator.c b/accel/tcg/translator.c
+index 61e6f83..c9111b2 100644
+--- a/accel/tcg/translator.c
++++ b/accel/tcg/translator.c
+@@ -142,6 +142,29 @@ bool translator_use_goto_tb(DisasContextBase *db, vaddr dest)
+     return translator_is_same_page(db, dest);
+ }
+ 
++const void *translator_operand(DisasContextBase *db, vaddr pc, unsigned len)
++{
++#ifndef CONFIG_USER_ONLY
++    unsigned n = tcg_ctx->n_read_code;
++    tb_page_addr_t at = tb_page_addr0(db->tb);
++
++    if (at == -1 || !db->host_addr[0] || n == TCG_MAX_READ_CODE || db->plugin_enabled ||
++        !translator_is_same_page(db, pc) || !translator_is_same_page(db, pc + len - 1)) {
++        return NULL;
++    }
++    at = (at & TARGET_PAGE_MASK) | (pc & ~TARGET_PAGE_MASK);
++    if (!tb_code_rewritten(at, len)) {
++        return NULL;
++    }
++    tcg_ctx->read_code[n].start = at;
++    tcg_ctx->read_code[n].len = len;
++    tcg_ctx->n_read_code = n + 1;
++    return (const char *)db->host_addr[0] + (intptr_t)(pc - db->pc_first);
++#else
++    return NULL;
++#endif
++}
++
+ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
+                      vaddr pc, void *host_pc, const TranslatorOps *ops,
+                      DisasContextBase *db)
+@@ -167,6 +190,7 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
+     db->record_start = 0;
+     db->record_len = 0;
+     db->code_mmuidx = cpu_mmu_index(cpu, true);
++    tcg_ctx->n_read_code = 0;
+ 
+     ops->init_disas_context(db, cpu);
+     tcg_debug_assert(db->is_jmp == DISAS_NEXT);  /* no early exit */
+diff --git a/include/exec/translator.h b/include/exec/translator.h
+index e588975..e62759a 100644
+--- a/include/exec/translator.h
++++ b/include/exec/translator.h
+@@ -146,6 +146,19 @@ typedef struct TranslatorOps {
+  * - When single-stepping is enabled (system-wide or on the current vCPU).
+  * - When too many instructions have been translated.
+  */
++/**
++ * translator_operand: should an operand be read when the code runs?
++ * @db: disassembly context
++ * @pc: its address
++ * @len: 1, 2 or 4 bytes
++ *
++ * Some programs keep writing an instruction's operand and then run it.  If
++ * this one has been, returns where it is in the host's memory.  The caller
++ * must then have the code read it there each time, and must not use the
++ * value that it has now.  Otherwise returns NULL.
++ */
++const void *translator_operand(DisasContextBase *db, vaddr pc, unsigned len);
++
+ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
+                      vaddr pc, void *host_pc, const TranslatorOps *ops,
+                      DisasContextBase *db);
+diff --git a/include/tcg/tcg.h b/include/tcg/tcg.h
+index e6c4e80..c6effc4 100644
+--- a/include/tcg/tcg.h
++++ b/include/tcg/tcg.h
+@@ -382,6 +382,14 @@ struct TCGContext {
+     TCGTemp *frame_temp;
+ 
+     TranslationBlock *gen_tb;     /* tb for which code is being generated */
++
++    /* Operands that it reads when it runs: see translator_operand(). */
++#define TCG_MAX_READ_CODE 64
++    unsigned n_read_code;
++    struct {
++        uint64_t start;
++        unsigned len;
++    } read_code[TCG_MAX_READ_CODE];
+     tcg_insn_unit *code_buf;      /* pointer for start of tb */
+     tcg_insn_unit *code_ptr;      /* pointer for running end of tb */
+ 
+diff --git a/target/i386/tcg/decode-new.c.inc b/target/i386/tcg/decode-new.c.inc
+index ac34f6e..037ba24 100644
+--- a/target/i386/tcg/decode-new.c.inc
++++ b/target/i386/tcg/decode-new.c.inc
+@@ -2150,8 +2150,11 @@ static bool decode_op(DisasContext *s, CPUX86State *env, X86DecodedInsn *decode,
+             .def_seg = R_DS,
+             .base = -1,
+             .index = -1,
+-            .disp = insn_get_addr(env, s, s->aflag)
++            .disp_at = s->aflag <= MO_32 ?
++                translator_operand(&s->base, s->pc, 1 << s->aflag) : NULL,
++            .disp_ot = s->aflag,
+         };
++        decode->mem.disp = insn_get_addr(env, s, s->aflag);
+         break;
+ 
+     case X86_TYPE_H:  /* For AVX, VEX.vvvv selects an XMM/YMM register */
+@@ -2170,6 +2173,13 @@ static bool decode_op(DisasContext *s, CPUX86State *env, X86DecodedInsn *decode,
+     case X86_TYPE_I:  /* Immediate */
+     case X86_TYPE_J:  /* Relative offset for a jump */
+         op->unit = X86_OP_IMM;
++        if (decode->e.gen == gen_MOV || decode->e.gen == gen_ADD ||
++            decode->e.gen == gen_SUB || decode->e.gen == gen_AND ||
++            decode->e.gen == gen_OR || decode->e.gen == gen_XOR) {
++            /* These use it only as gen_load() gives it to them. */
++            op->imm_at = op->ot <= MO_32 ?
++                translator_operand(&s->base, s->pc, 1 << op->ot) : NULL;
++        }
+         decode->immediate = op->imm = insn_get_signed(env, s, op->ot);
+         break;
+ 
+diff --git a/target/i386/tcg/decode-new.h b/target/i386/tcg/decode-new.h
+index 7f23d37..cc49be7 100644
+--- a/target/i386/tcg/decode-new.h
++++ b/target/i386/tcg/decode-new.h
+@@ -308,6 +308,7 @@ typedef struct X86DecodedOp {
+     X86OpUnit unit;
+     bool has_ea;
+     int offset;   /* For MMX and SSE */
++    const uint8_t *imm_at;  /* read the immediate here when it runs */
+ 
+     union {
+ 	target_ulong imm;
+@@ -325,6 +326,8 @@ typedef struct AddressParts {
+     int index;
+     int scale;
+     target_long disp;
++    const uint8_t *disp_at;     /* if not NULL, read it here when it runs */
++    MemOp disp_ot;
+ } AddressParts;
+ 
+ struct X86DecodedInsn {
+diff --git a/target/i386/tcg/emit.c.inc b/target/i386/tcg/emit.c.inc
+index ae5174b..a297d2d 100644
+--- a/target/i386/tcg/emit.c.inc
++++ b/target/i386/tcg/emit.c.inc
+@@ -295,6 +295,10 @@ static void gen_load(DisasContext *s, X86DecodedInsn *decode, int opn, TCGv v)
+         }
+         break;
+     case X86_OP_IMM:
++        if (op->imm_at) {
++            gen_ld_operand(v, op->imm_at, op->ot);
++            break;
++        }
+         tcg_gen_movi_tl(v, op->imm);
+         break;
+ 
+diff --git a/target/i386/tcg/translate.c b/target/i386/tcg/translate.c
+index 878b84e..e0c9600 100644
+--- a/target/i386/tcg/translate.c
++++ b/target/i386/tcg/translate.c
+@@ -1884,6 +1884,43 @@ static inline uint64_t x86_ldq_code(CPUX86State *env, DisasContext *s)
+ }
+ #endif
+ 
++/*
++ * An operand that the program keeps changing: V is what's at AT when it runs,
++ * with its sign.  It needn't be aligned.
++ */
++static void gen_ld_operand(TCGv v, const uint8_t *at, MemOp ot)
++{
++    TCGv_ptr p = tcg_constant_ptr(at);
++    int i, n = 1 << ot;
++    TCGv t = n > 1 ? tcg_temp_new() : NULL;
++
++    tcg_gen_ld8s_tl(v, p, n - 1);
++    for (i = n - 2; i >= 0; i--) {
++        tcg_gen_ld8u_tl(t, p, i);
++        tcg_gen_shli_tl(v, v, 8);
++        tcg_gen_or_tl(v, v, t);
++    }
++}
++
++/* D = BASE + the displacement; without BASE only that */
++static void gen_add_disp(TCGv d, TCGv base, const AddressParts *a)
++{
++    if (a->disp_at) {
++        TCGv t = tcg_temp_new();
++
++        gen_ld_operand(t, a->disp_at, a->disp_ot);
++        if (base) {
++            tcg_gen_add_tl(d, base, t);
++        } else {
++            tcg_gen_mov_tl(d, t);
++        }
++    } else if (base) {
++        tcg_gen_addi_tl(d, base, a->disp);
++    } else {
++        tcg_gen_movi_tl(d, a->disp);
++    }
++}
++
+ /* Decompose an address.  */
+ 
+ static AddressParts gen_lea_modrm_0(CPUX86State *env, DisasContext *s,
+@@ -1892,6 +1929,8 @@ static AddressParts gen_lea_modrm_0(CPUX86State *env, DisasContext *s,
+     int def_seg, base, index, scale, mod, rm;
+     target_long disp;
+     bool havesib;
++    const uint8_t *disp_at = NULL;
++    MemOp disp_ot = MO_8;
+ 
+     def_seg = R_DS;
+     index = -1;
+@@ -1923,6 +1962,10 @@ static AddressParts gen_lea_modrm_0(CPUX86State *env, DisasContext *s,
+             havesib = 1;
+         }
+ 
++        disp_ot = mod == 1 ? MO_8 : MO_32;
++        if ((mod || (base & 7) == 5) && !CODE64(s) && !s->popl_esp_hack) {
++            disp_at = translator_operand(&s->base, s->pc, 1 << disp_ot);
++        }
+         switch (mod) {
+         case 0:
+             if ((base & 7) == 5) {
+@@ -1953,6 +1996,10 @@ static AddressParts gen_lea_modrm_0(CPUX86State *env, DisasContext *s,
+         break;
+ 
+     case MO_16:
++        disp_ot = mod == 1 ? MO_8 : MO_16;
++        if (mod || rm == 6) {
++            disp_at = translator_operand(&s->base, s->pc, 1 << disp_ot);
++        }
+         if (mod == 0) {
+             if (rm == 6) {
+                 base = -1;
+@@ -2006,7 +2053,7 @@ static AddressParts gen_lea_modrm_0(CPUX86State *env, DisasContext *s,
+     }
+ 
+  done:
+-    return (AddressParts){ def_seg, base, index, scale, disp };
++    return (AddressParts){ def_seg, base, index, scale, disp, disp_at, disp_ot };
+ }
+ 
+ /* Compute the address, with a minimum number of TCG ops.  */
+@@ -2033,11 +2080,11 @@ static TCGv gen_lea_modrm_1(DisasContext *s, AddressParts a, bool is_vsib)
+             /* With cpu_eip ~= pc_save, the expression is pc-relative. */
+             tcg_gen_addi_tl(s->A0, cpu_eip, a.disp - s->pc_save);
+         } else {
+-            tcg_gen_movi_tl(s->A0, a.disp);
++            gen_add_disp(s->A0, NULL, &a);
+         }
+         ea = s->A0;
+-    } else if (a.disp != 0) {
+-        tcg_gen_addi_tl(s->A0, ea, a.disp);
++    } else if (a.disp != 0 || a.disp_at) {
++        gen_add_disp(s->A0, ea, &a);
+         ea = s->A0;
+     }
+ 
+@@ -3901,7 +3948,7 @@ static void gen_multi0F(DisasContext *s, X86DecodedInsn *decode)
+                     goto illegal_op;
+                 }
+                 if (a.base >= 0) {
+-                    tcg_gen_addi_tl(s->A0, cpu_regs[a.base], a.disp);
++                    gen_add_disp(s->A0, cpu_regs[a.base], &a);
+                 } else {
+                     tcg_gen_movi_tl(s->A0, 0);
+                 }
+@@ -4001,7 +4048,7 @@ static void gen_multi0F(DisasContext *s, X86DecodedInsn *decode)
+                     goto illegal_op;
+                 }
+                 if (a.base >= 0) {
+-                    tcg_gen_addi_tl(s->A0, cpu_regs[a.base], a.disp);
++                    gen_add_disp(s->A0, cpu_regs[a.base], &a);
+                 } else {
+                     tcg_gen_movi_tl(s->A0, 0);
+                 }

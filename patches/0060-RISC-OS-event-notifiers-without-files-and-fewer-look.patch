@@ -1,0 +1,323 @@
+From 9895fb70c844503d46cb2c4a50fae893dd0f146b Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 01:05:55 +0000
+Subject: [PATCH] RISC OS: event notifiers without files, and fewer looks at
+ files
+
+Each wake-up of the main loop cost a write to a pipe, a poll and a read.
+Those are SWIs, which can wait for core 0: with a full screen on an ARMX6 the
+main loop stood still for most of the time, and the guest's sound broke up.
+Keep notifiers in memory, and look at real files less often if looking takes
+long.
+---
+ include/qemu/timer.h        |   7 ++
+ iothread.c                  |   5 ++
+ util/event_notifier-posix.c |  27 +++++++
+ util/qemu-timer.c           | 153 ++++++++++++++++++++++++++++--------
+ 4 files changed, 159 insertions(+), 33 deletions(-)
+
+diff --git a/include/qemu/timer.h b/include/qemu/timer.h
+index aa4d962..c0c1446 100644
+--- a/include/qemu/timer.h
++++ b/include/qemu/timer.h
+@@ -770,6 +770,13 @@ int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout);
+ /* Wake a thread that sleeps in qemu_poll_ns to look again. */
+ void qemu_poll_kick(void);
+ void qemu_poll_let_go(void);
++/* As g_poll(), for a GMainContext with event notifiers in it. */
++int qemu_poll_ms(GPollFD *fds, guint nfds, int timeout);
++/* Event notifiers without files. All but the first say if FD is one of them. */
++int qemu_notifier_new(void);
++bool qemu_notifier_free(int fd);
++bool qemu_notifier_set(int fd);
++bool qemu_notifier_test_and_clear(int fd, int *was);
+ /*
+  * Network sockets are being polled, and data went through them just now if
+  * @active: for a while, look for more every millisecond.
+diff --git a/iothread.c b/iothread.c
+index 8810376..678b273 100644
+--- a/iothread.c
++++ b/iothread.c
+@@ -15,6 +15,7 @@
+ #include "qom/object.h"
+ #include "qom/object_interfaces.h"
+ #include "qemu/module.h"
++#include "qemu/timer.h"
+ #include "block/aio.h"
+ #include "block/block.h"
+ #include "system/event-loop-base.h"
+@@ -144,6 +145,10 @@ static void iothread_init_gcontext(IOThread *iothread, const char *thread_name)
+     g_autofree char *name = g_strdup_printf("%s aio-context", thread_name);
+ 
+     iothread->worker_context = g_main_context_new();
++#if defined(__riscos__) || defined(TEST_RISCOS_IO)
++    /* only this knows our event notifiers */
++    g_main_context_set_poll_func(iothread->worker_context, qemu_poll_ms);
++#endif
+     source = aio_get_g_source(iothread_get_aio_context(iothread));
+     g_source_set_name(source, name);
+     g_source_attach(source, iothread->worker_context);
+diff --git a/util/event_notifier-posix.c b/util/event_notifier-posix.c
+index 57a7f58..867679a 100644
+--- a/util/event_notifier-posix.c
++++ b/util/event_notifier-posix.c
+@@ -40,6 +40,16 @@ int event_notifier_init(EventNotifier *e, int active)
+     int ret;
+     Error *local_err = NULL;
+ 
++#if defined(__riscos__) || defined(TEST_RISCOS_IO)
++    e->rfd = e->wfd = qemu_notifier_new();
++    if (e->rfd >= 0) {
++        e->initialized = true;
++        if (active) {
++            event_notifier_set(e);
++        }
++        return 0;
++    }
++#endif
+ #ifdef CONFIG_EVENTFD
+     ret = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+ #else
+@@ -85,6 +95,13 @@ void event_notifier_cleanup(EventNotifier *e)
+         return;
+     }
+ 
++#if defined(__riscos__) || defined(TEST_RISCOS_IO)
++    if (qemu_notifier_free(e->rfd)) {
++        e->rfd = e->wfd = -1;
++        e->initialized = false;
++        return;
++    }
++#endif
+     if (e->rfd != e->wfd) {
+         close(e->rfd);
+     }
+@@ -113,6 +130,11 @@ int event_notifier_set(EventNotifier *e)
+     if (!e->initialized) {
+         return -1;
+     }
++#if defined(__riscos__) || defined(TEST_RISCOS_IO)
++    if (qemu_notifier_set(e->wfd)) {
++        return 0;
++    }
++#endif
+ 
+     do {
+         ret = write(e->wfd, &value, sizeof(value));
+@@ -137,6 +159,11 @@ int event_notifier_test_and_clear(EventNotifier *e)
+     if (!e->initialized) {
+         return 0;
+     }
++#if defined(__riscos__) || defined(TEST_RISCOS_IO)
++    if (qemu_notifier_test_and_clear(e->rfd, &value)) {
++        return value;
++    }
++#endif
+ 
+     /* Drain the notify pipe.  For eventfd, only 8 bytes will be read.  */
+     value = 0;
+diff --git a/util/qemu-timer.c b/util/qemu-timer.c
+index 00e0333..a01f35e 100644
+--- a/util/qemu-timer.c
++++ b/util/qemu-timer.c
+@@ -328,8 +328,7 @@ int qemu_timeout_ns_to_ms(int64_t ns)
+  * UnixLib's poll waits by giving up the task's turn again and again, which
+  * is coarse (a guest's clock ticks come late) and costs SWIs.  So look, then
+  * sleep on a condition until the next timer; event notifiers signal it.
+- * Anything else that becomes ready is seen within 10 ms, or 1 ms while
+- * there's traffic on the network's sockets.
++ * Anything else that becomes ready is seen a little later: see look().
+  */
+ static pthread_mutex_t kick_lock = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_cond_t kick_cond;
+@@ -375,35 +374,116 @@ void qemu_poll_let_go(void)
+ }
+ 
+ /*
+- * Looking costs SWIs for each file, and a guest's timers can bring the main
+- * loop here a thousand times a second. Nothing can be new if no notifier has
+- * been signalled since the last look found nothing, except what would be
+- * looked for only every 10 ms anyway (1 ms with traffic on the sockets).
++ * Event notifiers are in memory: a pipe would cost several SWIs each time,
++ * and on an MWC worker core each can wait while core 0 draws a picture.  They
++ * have numbers that no file has, and only qemu_poll_ns() knows them.
+  */
+-static int look(GPollFD *fds, guint nfds, unsigned seen, int64_t now)
++#define NOTIFIERS      256
++#define NOTIFIER_FIRST 0x40000000
++static struct {
++    bool used, set;
++} notifiers[NOTIFIERS];
++
++int qemu_notifier_new(void)
++{
++    int i;
++
++    for (i = 0; i < NOTIFIERS; i++) {
++        if (!qatomic_xchg(&notifiers[i].used, true)) {
++            qatomic_set(&notifiers[i].set, false);
++            return NOTIFIER_FIRST + i;
++        }
++    }
++    return -1;
++}
++
++static bool is_notifier(int fd)
++{
++    return fd >= NOTIFIER_FIRST && fd < NOTIFIER_FIRST + NOTIFIERS;
++}
++
++bool qemu_notifier_free(int fd)
+ {
+-    static __thread unsigned last_seen, last_which;
+-    static __thread int64_t last_look;
+-    static __thread bool nothing;
+-    unsigned which = nfds;
+-    int i, r;
++    if (!is_notifier(fd)) {
++        return false;
++    }
++    qatomic_set(&notifiers[fd - NOTIFIER_FIRST].used, false);
++    return true;
++}
++
++bool qemu_notifier_set(int fd)
++{
++    if (!is_notifier(fd)) {
++        return false;
++    }
++    qatomic_xchg(&notifiers[fd - NOTIFIER_FIRST].set, true);
++    qemu_poll_kick();
++    return true;
++}
++
++bool qemu_notifier_test_and_clear(int fd, int *was)
++{
++    if (!is_notifier(fd)) {
++        return false;
++    }
++    *was = qatomic_xchg(&notifiers[fd - NOTIFIER_FIRST].set, false);
++    return true;
++}
++
++/*
++ * Looking at files costs SWIs, and a guest's timers can bring the main loop
++ * here a thousand times a second.  So do that every 10 ms (1 ms with traffic
++ * on the sockets), or less often if it takes long: no more than a tenth of
++ * the time.  *NEXT is when, or INT64_MAX if there are only notifiers.
++ */
++static int look(GPollFD *fds, guint nfds, int64_t *next)
++{
++    static __thread unsigned last_which;
++    static __thread int64_t next_look;
++    unsigned which = 0;
++    int i, n = 0, ready = 0;
+ 
+     for (i = 0; i < nfds; i++) {
+-        which = which * 31 + fds[i].fd * 64 + fds[i].events;
++        fds[i].revents = 0;
++        if (!is_notifier(fds[i].fd)) {
++            which = which * 31 + fds[i].fd * 64 + fds[i].events + 1;
++            n++;
++        } else if ((fds[i].events & G_IO_IN) &&
++                   qatomic_read(&notifiers[fds[i].fd - NOTIFIER_FIRST].set)) {
++            fds[i].revents = G_IO_IN;
++            ready++;
++        }
+     }
+-    if (nothing && seen == last_seen && which == last_which &&
+-        now - last_look < (now < sockets_until ? SCALE_MS : 10 * SCALE_MS)) {
+-        for (i = 0; i < nfds; i++) {
+-            fds[i].revents = 0;
++    *next = INT64_MAX;
++    if (n) {
++        int64_t now = get_clock();
++
++        if (now >= next_look || which != last_which) {
++            g_autofree GPollFD *files = g_new(GPollFD, n);
++            int64_t took;
++            int r;
++
++            for (i = n = 0; i < nfds; i++) {
++                if (!is_notifier(fds[i].fd)) {
++                    files[n++] = fds[i];
++                }
++            }
++            r = g_poll(files, n, 0);
++            for (i = n = 0; i < nfds; i++) {
++                if (!is_notifier(fds[i].fd)) {
++                    fds[i].revents = files[n++].revents;
++                }
++            }
++            took = get_clock() - now;
++            now += took;
++            next_look = r ? 0 : now + MAX(took * 9, now < sockets_until ?
++                                          SCALE_MS : 10 * SCALE_MS);
++            last_which = which;
++            ready += MAX(r, 0);
+         }
+-        return 0;
++        *next = next_look;
+     }
+-    r = g_poll(fds, nfds, 0);
+-    nothing = r == 0;
+-    last_seen = seen;
+-    last_which = which;
+-    last_look = now;
+-    return r;
++    return ready;
+ }
+ 
+ static int riscos_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
+@@ -414,35 +494,42 @@ static int riscos_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
+     pthread_once(&kick_once, kick_init);
+     for (;;) {
+         unsigned seen;
++        int64_t next;
+         int r;
+ 
+         pthread_mutex_lock(&kick_lock);
+         seen = kick_count;
+         pthread_mutex_unlock(&kick_lock);
+-        r = look(fds, nfds, seen, get_clock());
+-        now = get_clock();
+-        if (r != 0 || now >= end) {
++        r = look(fds, nfds, &next);
++        if (r != 0 || get_clock() >= end) {
+             return r;
+         }
+-        now = MIN(end, now + (now < sockets_until ?
+-                              SCALE_MS : 10 * SCALE_MS));
++        now = MIN(end, next);
+         pthread_mutex_lock(&kick_lock);
+         while (kick_count == seen && get_clock() < now) {
+             struct timespec ts = { now / NANOSECONDS_PER_SECOND,
+                                    now % NANOSECONDS_PER_SECOND };
+-            pthread_cond_timedwait(&kick_cond, &kick_lock, &ts);
++
++            if (now == INT64_MAX) {
++                pthread_cond_wait(&kick_cond, &kick_lock);
++            } else {
++                pthread_cond_timedwait(&kick_cond, &kick_lock, &ts);
++            }
+         }
+         pthread_mutex_unlock(&kick_lock);
+     }
+ }
++
++int qemu_poll_ms(GPollFD *fds, guint nfds, int timeout)
++{
++    return riscos_poll_ns(fds, nfds, timeout < 0 ? -1 : timeout * (int64_t)SCALE_MS);
++}
+ #endif
+ 
+ int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
+ {
+ #if defined(__riscos__) || defined(TEST_RISCOS_IO)
+-    if (timeout != 0) {
+-        return riscos_poll_ns(fds, nfds, timeout);
+-    }
++    return riscos_poll_ns(fds, nfds, timeout);
+ #endif
+ #ifdef CONFIG_PPOLL
+     if (timeout < 0) {

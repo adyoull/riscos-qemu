@@ -1,0 +1,307 @@
+From fb020f071e507b3f41ce4948644a60bdfc0d4eba Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 01:05:55 +0000
+Subject: [PATCH] audio/riscos: do the SWIs in a thread of its own
+
+They were done with the big lock held.  From a worker core each can wait
+while core 0 draws a picture, 57 ms for a full screen on an ARMX6, and the
+guest waited too.
+---
+ audio/riscosaudio.c | 195 +++++++++++++++++++++++++++++++-------------
+ 1 file changed, 140 insertions(+), 55 deletions(-)
+
+diff --git a/audio/riscosaudio.c b/audio/riscosaudio.c
+index eeeb3b9..66aa17d 100644
+--- a/audio/riscosaudio.c
++++ b/audio/riscosaudio.c
+@@ -2,8 +2,11 @@
+  * RISC OS audio: SharedSoundBuffer and StreamManager (John Duffell's
+  * modules), mixed with other programs' sound by SharedSound.
+  *
+- * Everything here runs with the big QEMU lock held, in the main loop or an
+- * emulated CPU's thread; on an MWC worker core the SWIs are forwarded.
++ * QEMU gives the sound with the big lock held, in the main loop or an
++ * emulated CPU's thread.  It's put in a ring, and a thread of our own does the
++ * SWIs: from an MWC worker core they are forwarded, and one can wait as long
++ * as core 0 takes over a picture, 50 ms for a full screen on an ARMX6.  The
++ * guest would have waited too.
+  * Without the modules the guest's sound goes nowhere, at the right speed.
+  *
+  * The use of the SWIs is as in the same author's !GearDox: fixed blocks,
+@@ -17,6 +20,8 @@
+ #include "qemu/module.h"
+ #include "qemu/audio.h"
+ #include "qemu/error-report.h"
++#include "qemu/thread.h"
++#include "qemu/timer.h"
+ #include <kernel.h>
+ #include <swis.h>
+ 
+@@ -40,14 +45,24 @@ typedef struct {
+     HWVoiceOut hw;
+     RateCtl rate;                            /* without the modules */
+     int handle, stream;                      /* 0: no modules */
++    unsigned limit;                          /* most to have waiting, bytes */
++    int peak;                                /* loudest sample so far */
++    int len;                                 /* bytes in the block at put */
++
++    /* Between QEMU and the thread, with the lock */
++    QemuThread thread;
++    QemuMutex lock;
++    QemuCond cond;
++    uint8_t *ring;                           /* of blocks */
++    unsigned slots, put, take;
++    bool enabled, quit;
+     bool playing;
+-    unsigned added_bytes, added_blocks, refused;
+-    unsigned limit;                          /* most to have queued, bytes */
++    unsigned hw_queued;                      /* bytes in the stream... */
++    int64_t hw_at;                           /* ...at this time */
++
++    /* The thread's */
+     unsigned start;                          /* play once this much is, bytes */
+-    unsigned underruns;
+-    int peak;                                /* loudest sample so far */
+-    int len;                                 /* bytes in block[] */
+-    uint8_t block[BLOCK_BYTES] QEMU_ALIGNED(4);
++    unsigned added_bytes, added_blocks, refused, underruns;
+ } RiscosVoiceOut;
+ 
+ static bool swi_exists(const char *name)
+@@ -79,64 +94,122 @@ static void play(RiscosVoiceOut *v, bool on)
+     v->playing = on;
+ }
+ 
+-static bool add_block(RiscosVoiceOut *v)
++static bool add_block(RiscosVoiceOut *v, uint8_t *block)
+ {
+-    const int16_t *s = (const int16_t *)v->block;
+-    _kernel_oserror *e;
+-
+-    for (int i = 0; i < BLOCK_FRAMES * 2; i++) {
+-        v->peak = MAX(v->peak, abs(s[i]));
+-    }
+-    e = _swix(StreamManager_AddBlock, _INR(0, 2), v->stream, v->block,
+-              BLOCK_BYTES);
+-
+-    if (e) {
+-        if (!v->refused++) {
+-            warn_report("riscos audio: %s", e->errmess);
+-        }
++    if (_swix(StreamManager_AddBlock, _INR(0, 2), v->stream, block,
++              BLOCK_BYTES)) {
++        v->refused++;
+         return false;
+     }
+     v->added_bytes += BLOCK_BYTES;
+     v->added_blocks++;
+-    v->len = 0;
+     return true;
+ }
+ 
++static void *riscos_thread(void *opaque)
++{
++    RiscosVoiceOut *v = opaque;
++
++    qemu_mutex_lock(&v->lock);
++    while (!v->quit) {
++        unsigned q;
++        bool more, enabled;
++
++        while (v->take != v->put) {
++            uint8_t *block = v->ring + v->take % v->slots * BLOCK_BYTES;
++            bool ok;
++
++            qemu_mutex_unlock(&v->lock);
++            ok = add_block(v, block);
++            qemu_mutex_lock(&v->lock);
++            if (!ok) {
++                break;                       /* and try it again later */
++            }
++            v->take++;
++            v->hw_queued += BLOCK_BYTES;
++        }
++        enabled = v->enabled;
++        qemu_mutex_unlock(&v->lock);
++
++        q = queued(v);
++        if (v->playing && !q) {
++            play(v, false);
++            if (enabled) {
++                /*
++                 * Run dry.  Build up all there's room for before going on:
++                 * with a little, a slow computer would soon run dry again,
++                 * and again.
++                 */
++                v->start = v->limit / BLOCK_BYTES * BLOCK_BYTES;
++                v->underruns++;
++            } else {
++                v->start = 2 * BLOCK_BYTES;
++            }
++        } else if (!v->playing && q && (q >= v->start || !enabled)) {
++            play(v, true);
++            v->start = 2 * BLOCK_BYTES;
++        } else if (!enabled && !q) {
++            v->start = 2 * BLOCK_BYTES;
++        }
++
++        qemu_mutex_lock(&v->lock);
++        v->hw_queued = q;
++        v->hw_at = g_get_monotonic_time();
++        more = v->take != v->put || v->enabled != enabled;
++        if (v->quit || (more && !v->refused)) {
++            continue;
++        }
++        if (v->playing || more) {
++            qemu_cond_timedwait(&v->cond, &v->lock, 10);
++        } else {
++            qemu_cond_wait(&v->cond, &v->lock);
++        }
++    }
++    qemu_mutex_unlock(&v->lock);
++    return NULL;
++}
++
++/* Bytes that wait to be played, whole blocks in the ring too.  With the lock */
++static unsigned waiting(RiscosVoiceOut *v)
++{
++    int64_t left = v->hw_queued;
++
++    if (v->playing) {
++        left -= (g_get_monotonic_time() - v->hw_at) * v->hw.info.freq / 1000000 * 4;
++    }
++    return MAX(left, 0) + (v->put - v->take) * BLOCK_BYTES;
++}
++
+ static size_t riscos_write(HWVoiceOut *hw, void *buf, size_t size)
+ {
+     RiscosVoiceOut *v = (RiscosVoiceOut *)hw;
+-    size_t done = 0;
++    const int16_t *s = buf;
++    size_t done = 0, i;
+     unsigned q;
+ 
+     if (!v->handle) {
+         return audio_rate_get_bytes(&v->rate, &hw->info, size);
+     }
+-    q = queued(v);
+-    if (v->playing && q == 0) {
+-        /*
+-         * Run dry.  Build up all there's room for before going on: with a
+-         * little, a slow computer would soon run dry again, and again.
+-         */
+-        play(v, false);
+-        v->start = v->limit / BLOCK_BYTES * BLOCK_BYTES;
+-        v->underruns++;
+-    }
+-    while (done < size && q + BLOCK_BYTES <= v->limit) {
++    qemu_mutex_lock(&v->lock);
++    q = waiting(v);
++    while (done < size && q + BLOCK_BYTES <= v->limit &&
++           v->put - v->take < v->slots) {
+         size_t n = MIN(size - done, BLOCK_BYTES - v->len);
+ 
+-        memcpy(v->block + v->len, (uint8_t *)buf + done, n);
++        memcpy(v->ring + v->put % v->slots * BLOCK_BYTES + v->len,
++               (uint8_t *)buf + done, n);
+         v->len += n;
+         done += n;
+         if (v->len == BLOCK_BYTES) {
+-            if (!add_block(v)) {
+-                break;
+-            }
++            v->len = 0;
++            v->put++;
+             q += BLOCK_BYTES;
++            qemu_cond_signal(&v->cond);
+         }
+     }
+-    if (!v->playing && q >= v->start) {
+-        play(v, true);
+-        v->start = 2 * BLOCK_BYTES;
++    qemu_mutex_unlock(&v->lock);
++    for (i = 0; i < done / 2; i++) {
++        v->peak = MAX(v->peak, abs(s[i]));
+     }
+     return done;
+ }
+@@ -151,21 +224,17 @@ static void riscos_enable_out(HWVoiceOut *hw, bool enable)
+         }
+         return;
+     }
+-    if (enable) {
+-        if (queued(v) == 0) {
+-            play(v, false);
+-            v->start = 2 * BLOCK_BYTES;
+-        }
+-    } else {
++    qemu_mutex_lock(&v->lock);
++    if (!enable && v->len && v->put - v->take < v->slots) {
+         /* the end of the sound: a part block goes out with silence after */
+-        if (v->len) {
+-            memset(v->block + v->len, 0, BLOCK_BYTES - v->len);
+-            add_block(v);
+-        }
+-        if (!v->playing) {
+-            play(v, true);
+-        }
++        memset(v->ring + v->put % v->slots * BLOCK_BYTES + v->len, 0,
++               BLOCK_BYTES - v->len);
++        v->len = 0;
++        v->put++;
+     }
++    v->enabled = enable;
++    qemu_cond_signal(&v->cond);
++    qemu_mutex_unlock(&v->lock);
+ }
+ 
+ static int riscos_init_out(HWVoiceOut *hw, struct audsettings *as,
+@@ -196,6 +265,8 @@ static int riscos_init_out(HWVoiceOut *hw, struct audsettings *as,
+     v->limit = MAX((unsigned)((uint64_t)obt.freq * 4 * ms / 1000),
+                    3 * BLOCK_BYTES);
+     v->start = 2 * BLOCK_BYTES;
++    v->slots = v->limit / BLOCK_BYTES + 1;
++    v->ring = g_malloc(v->slots * BLOCK_BYTES);
+     e = _swix(SharedSoundBuffer_OpenStream, _INR(0, 2) | _OUT(0), 2, "QEMU",
+               BLOCK_BYTES, &v->handle);
+     if (!e) {
+@@ -208,6 +279,8 @@ static int riscos_init_out(HWVoiceOut *hw, struct audsettings *as,
+     if (e) {
+         warn_report("riscos audio: %s: no sound", e->errmess);
+         v->handle = 0;
++        g_free(v->ring);
++        v->ring = NULL;
+         return 0;
+     }
+     _swix(StreamManager_SetBuffer, _INR(0, 1), v->stream,
+@@ -216,6 +289,10 @@ static int riscos_init_out(HWVoiceOut *hw, struct audsettings *as,
+           obt.freq * 1024);
+     _swix(SharedSoundBuffer_Volume, _INR(0, 1), v->handle, 0xFFFFFFFF);
+     play(v, false);
++    qemu_mutex_init(&v->lock);
++    qemu_cond_init(&v->cond);
++    qemu_thread_create(&v->thread, "sound", riscos_thread, v,
++                       QEMU_THREAD_JOINABLE);
+     info_report("riscos audio: %d Hz, up to %u ms queued", obt.freq,
+                 v->limit / 4 * 1000 / obt.freq);
+     return 0;
+@@ -226,11 +303,19 @@ static void riscos_fini_out(HWVoiceOut *hw)
+     RiscosVoiceOut *v = (RiscosVoiceOut *)hw;
+ 
+     if (v->handle) {
++        qemu_mutex_lock(&v->lock);
++        v->quit = true;
++        qemu_cond_signal(&v->cond);
++        qemu_mutex_unlock(&v->lock);
++        qemu_thread_join(&v->thread);
+         info_report("riscos audio: %u blocks played, ran dry %u times, "
+                     "%u refused, loudest %d%%", v->added_blocks, v->underruns,
+                     v->refused, v->peak * 100 / 32768);
+         _swix(SharedSoundBuffer_CloseStream, _IN(0), v->handle);
+         v->handle = 0;
++        g_free(v->ring);
++        qemu_cond_destroy(&v->cond);
++        qemu_mutex_destroy(&v->lock);
+     }
+ }
+ 
