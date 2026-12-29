@@ -1,0 +1,25 @@
+From 4847a12163ddccf1f0b98b43bc1a30fba2ec844a Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 10:58:11 +0000
+Subject: hw/audio/screamer: don't write to a command that isn't under way
+
+Stopping or flushing an idle channel wrote its last command back into the
+Mac's memory, which may have been used for something else since.
+---
+ hw/audio/screamer.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/hw/audio/screamer.c b/hw/audio/screamer.c
+index e677525..3f00f11 100644
+--- a/hw/audio/screamer.c
++++ b/hw/audio/screamer.c
+@@ -95,6 +95,9 @@ static void screamer_say_residue(DBDMA_io *io)
+     DBDMA_channel *ch = io->channel;
+     dbdma_cmd *current = &ch->current;
+ 
++    if (!io->processing) {
++        return;     /* no command under way: its memory may be used again */
++    }
+     switch (le16_to_cpu(current->command) & COMMAND_MASK) {
+     case OUTPUT_MORE:
+     case OUTPUT_LAST:

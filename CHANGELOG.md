@@ -40,7 +40,11 @@ All the changes made to QEMU 10.2.0 and its libraries for RISC OS. The numbers i
 
 - Restart works on a Mac (59). It stopped with a black screen: what Mac OS had set in the processor's address registers was still there after the reset.
 - Age of Empires II Gold installs from its CD image and plays, on the PC test build.
-- Once in about 40 starts, Mac OS stopped early with "Apple Audio Extension: illegal instruction" (PC test build). Not explained.
+- **Known: about one start in ten or twenty stops early**, mostly with "Apple Audio Extension: illegal instruction", sometimes with a black screen. Seen on a Raspberry Pi 4 (twice, with a G3 and a G4), in the ARM build under emulation (2 of about 32 starts) and once in about 40 starts of the PC test build. Starting again works. It isn't the sound chip, the network card, a slow disc or the changes after (66); the cause isn't known.
+- **Forgetting less, finding blocks sooner** (72). Mac OS 9 invalidates a page at a time, up to 10,000 times a second while it starts, and QEMU forgot every address each time. It now forgets the pages a real processor would: 84,000 addresses to find again each second, not 715,000 (counted at the busiest part of a start, PC test build). Two blocks with the same place in the table of jumps no longer push each other out. On a Raspberry Pi 4 a G3's desktop was complete 2 min 8 s after switching on, where the build with (66) had just drawn its menu bar (one run each). Quake III is no faster for it. A billion jumps were checked, none wrong.
+- The sound chip no longer writes to a command that has finished when the Mac stops it (73).
+- **New disc... suggests 2000 MB for a Mac** (74), not 500.
+- **Quake III is about 10% slower with the sound changes in beta 3** (69, 70): 17.3 and 17.4 frames a second without (67) to (71), 15.0 to 15.6 with them; 16.0 without (69), 16.5 without (70), one run each. They keep more of QEMU's own threads awake, on the cores that the Mac's processor needs.
 - **Shorter code for what programs do most** (62): shifts, compares and the branches after them, and asking for interrupts only where a loop comes through. Age of Empires II's own code takes 17% fewer ARM instructions for the same work (counted from two profiles, not timed). `QEMU$PPCShort 0` turns it off.
 - **Changes of task cost less** (66). Mac OS 9 clears and rewrites its table of large memory areas each time, and QEMU forgot 32 pages or more for each write: about 9% of the processor's time in Quake III. It now only forgets what has changed.
 - **Discs can be changed while a Mac is on** (61). A Mac says no when it's using the CD: drag its icon to the Trash inside the Mac, then choose the next from the menu, or drop it on the window. Tried on a Raspberry Pi 4. There's no floppy drive: a floppy's image goes in the CD drive.
@@ -56,7 +60,8 @@ All the changes made to QEMU 10.2.0 and its libraries for RISC OS. The numbers i
 
 - In that demo the Mac's processor never waits for the drawing, which takes about 14 ms a picture on other cores. So only a faster emulated processor would speed it up, not faster drawing.
 - Known: Age of Empires II's opening film is black, with its sound. Quake III takes nearly two minutes to load a level.
-- Not done: Glide programs on the Mac, and the parts of OpenGL listed in `macos/risc3d-gfx/README.md`. Restart has only run on the PC test build so far. Not tried yet on RISC OS: the network, a G4, the ARMX6.
+- Not done: Glide programs on the Mac, and the parts of OpenGL listed in `macos/risc3d-gfx/README.md`. Restart has only run on the PC test build so far, and the network on a Mac hasn't been tried.
+- **On the ARMX6** a G3, and a G4 set up and started from Choices, both reach the desktop. It takes about ten minutes.
 - The G4s from the 7450 on stick at the end of "Starting Up", and the 603e and 604e show nothing, so they aren't offered.
 - For testing: `tests/ppcf` in the patched QEMU puts odd and ordinary numbers through 36 kinds of calculation with it off and on. 180 million on each were the same. `tests/ppci` does so for shifts, compares and branches, with each part of (62).
 

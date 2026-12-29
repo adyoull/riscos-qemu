@@ -1,0 +1,24 @@
+From 9ce307884def2acb3545f44bdd5bd8b0de3b36eb Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 11:00:37 +0000
+Subject: ui/riscos-front: suggest a larger new disc for a Mac
+
+---
+ ui/riscos-front/front.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/ui/riscos-front/front.c b/ui/riscos-front/front.c
+index 1182923..7c2c154 100644
+--- a/ui/riscos-front/front.c
++++ b/ui/riscos-front/front.c
+@@ -945,7 +945,9 @@ static void disc_window(void)
+     char *dot;
+ 
+     gather();
+-    snprintf(d_size, sizeof(d_size), "500");
++    /* Mac OS 9 with all its parts, and a game, don't fit in 500 */
++    snprintf(d_size, sizeof(d_size),
++             mach_kind(&cur) == KIND_MAC ? "2000" : "500");
+     /* beside a disc it has already, if there is one */
+     snprintf(d_name, sizeof(d_name), "%s", cur.disc[0]);
+     dot = strrchr(d_name, '.');

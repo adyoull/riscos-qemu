@@ -1,0 +1,415 @@
+From c1e3747a7985fce69881452332fadbdd6ae81af7 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 10:58:11 +0000
+Subject: accel/tcg, target/ppc: forget less, and find blocks sooner
+
+Mac OS 9 invalidates one page at a time, up to ten thousand times a second
+while it starts, and QEMU forgot every address each time. The processors do
+less: they forget the pages that share the place in the TLB. So do that, and
+don't clear the whole of the jump caches when only part is in use.
+
+Two blocks whose addresses have the same hash pushed each other out of the
+fast jump table. In Quake III two functions that call each other did so at
+each call. Have two places for each hash. And use the table when a block ends
+at the end of its page too.
+---
+ accel/tcg/cpu-exec.c        |  6 ++-
+ accel/tcg/cputlb.c          | 88 ++++++++++++++++++++++++++++++++++---
+ accel/tcg/tb-maint.c        | 33 ++++++++++++--
+ include/exec/cputlb.h       |  3 ++
+ include/exec/fast-jump.h    |  4 +-
+ target/i386/tcg/translate.c |  3 +-
+ target/ppc/cpu.h            |  2 +
+ target/ppc/helper_regs.c    | 22 +++++++++-
+ target/ppc/mmu_helper.c     |  3 +-
+ target/ppc/translate.c      | 30 ++++++++-----
+ 10 files changed, 167 insertions(+), 27 deletions(-)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index fc64aca..009be30 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -1089,8 +1089,10 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
+     for (int i = 0; i < CODE_PAGES; i++) {
+         cpu->code_pages[i].page = CODE_PAGE_NONE;
+     }
+-    cpu->fast_jmp = qemu_memalign(64, TB_JMP_CACHE_SIZE * sizeof(CPUFastJump));
+-    memset(cpu->fast_jmp, 0, TB_JMP_CACHE_SIZE * sizeof(CPUFastJump));
++    cpu->fast_jmp = qemu_memalign(64, TB_JMP_CACHE_SIZE * FAST_JUMP_WAYS *
++                                   sizeof(CPUFastJump));
++    memset(cpu->fast_jmp, 0, TB_JMP_CACHE_SIZE * FAST_JUMP_WAYS *
++                             sizeof(CPUFastJump));
+     tlb_init(cpu);
+ #ifndef CONFIG_USER_ONLY
+     tcg_iommu_init_notifier_list(cpu);
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index dc60025..d0d2459 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -174,9 +174,12 @@ static void code_page_clear(CPUState *cpu, CPUCodePage *p)
+                  & (uint32_t)TARGET_PAGE_MASK) == 0) {
+                 qatomic_set(&jc->array[i].tb, NULL);
+             }
+-            if (((cpu->fast_jmp[i].pc ^ p->page)
+-                 & (uint32_t)TARGET_PAGE_MASK) == 0) {
+-                qatomic_set(&cpu->fast_jmp[i].id, 0);
++            for (int w = 0; w < FAST_JUMP_WAYS; w++) {
++                CPUFastJump *e = &cpu->fast_jmp[i * FAST_JUMP_WAYS + w];
++
++                if (((e->pc ^ p->page) & (uint32_t)TARGET_PAGE_MASK) == 0) {
++                    qatomic_set(&e->id, 0);
++                }
+             }
+         }
+     }
+@@ -213,6 +216,25 @@ static void code_page_drop(CPUState *cpu, CPUCodePage *p)
+     p->page = CODE_PAGE_NONE;
+ }
+ 
++/*
++ * Forget every block found by its address, as tcg_flush_jmp_cache() does, but
++ * only looking where there may be some.
++ */
++static void code_pages_forget(CPUState *cpu)
++{
++    if (unlikely(!cpu->tb_jmp_cache)) {
++        return;
++    }
++    for (int i = 0; i < CODE_PAGES; i++) {
++        CPUCodePage *p = &cpu->code_pages[i];
++
++        if (p->page != CODE_PAGE_NONE) {
++            code_page_clear(cpu, p);
++            p->page = CODE_PAGE_NONE;
++        }
++    }
++}
++
+ static inline bool tlb_hit(uint64_t tlb_addr, vaddr addr);
+ static inline bool tlb_entry_is_empty(const CPUTLBEntry *te);
+ 
+@@ -578,7 +600,7 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
+ 
+     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+ 
+-    tcg_flush_jmp_cache(cpu);
++    code_pages_forget(cpu);
+ 
+     if (to_clean == ALL_MMUIDX_BITS) {
+         qatomic_set(&cpu->neg.tlb.c.full_flush_count,
+@@ -663,7 +685,7 @@ static void tlb_check_kept(CPUState *cpu, MMUIdxMap fixed)
+             entries++;
+         }
+     }
+-    for (int i = 0; i < 2 * TB_JMP_CACHE_SIZE; i++) {
++    for (int i = 0; i < (1 + FAST_JUMP_WAYS) * TB_JMP_CACHE_SIZE; i++) {
+         TranslationBlock *tb = NULL;
+ 
+         if (i < TB_JMP_CACHE_SIZE) {
+@@ -1003,6 +1025,62 @@ void tlb_flush_page_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
+     }
+ }
+ 
++/*
++ * Forget the pages whose numbers, modulo 32, are in @classes: for processors
++ * where forgetting one page means all that share its place in the TLB.
++ */
++void tlb_flush_page_classes(CPUState *cpu, uint32_t classes)
++{
++    assert_cpu_is_self(cpu);
++
++    qemu_spin_lock(&cpu->neg.tlb.c.lock);
++    for (MMUIdxMap work = cpu->neg.tlb.c.dirty; work; work &= work - 1) {
++        int midx = ctz32(work);
++        CPUTLBDesc *d = &cpu->neg.tlb.d[midx];
++        CPUTLBDescFast *f = cpu_tlb_fast(cpu, midx);
++        size_t n = tlb_n_entries(f);
++
++        /* Only a whole flush can make the table larger. */
++        if (d->large_page_addr != (vaddr)-1 ||
++            d->n_used_entries > n - n / 4) {
++            tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
++            cpu->neg.tlb.c.dirty &= ~(1 << midx);
++            continue;
++        }
++        tlb_stack_drop_locked(cpu, midx);
++        QEMU_BUILD_BUG_ON(CPU_TLB_DYN_MIN_BITS < 5);
++        for (uint32_t c = classes; c; c &= c - 1) {
++            for (size_t i = ctz32(c); i < n; i += 32) {
++                if (!tlb_entry_is_empty(&f->table[i])) {
++                    memset(&f->table[i], -1, sizeof(CPUTLBEntry));
++                    tlb_n_used_entries_dec(cpu, midx);
++                }
++            }
++        }
++        for (int i = 0; i < CPU_VTLB_SIZE; i++) {
++            CPUTLBEntry *te = &d->vtable[i];
++            vaddr page = MIN(MIN(te->addr_read, te->addr_write),
++                             te->addr_code);
++
++            if (!tlb_entry_is_empty(te) &&
++                (classes >> (page / TARGET_PAGE_SIZE % 32) & 1)) {
++                memset(te, -1, sizeof(*te));
++                tlb_n_used_entries_dec(cpu, midx);
++            }
++        }
++    }
++    qemu_spin_unlock(&cpu->neg.tlb.c.lock);
++
++    for (int i = 0; i < CODE_PAGES; i++) {
++        CPUCodePage *p = &cpu->code_pages[i];
++
++        if (p->page != CODE_PAGE_NONE &&
++            (classes >> (p->page / TARGET_PAGE_SIZE % 32) & 1)) {
++            code_page_drop(cpu, p);
++        }
++    }
++}
++
+ void tlb_flush_page_all_cpus_synced(CPUState *src, vaddr addr)
+ {
+     tlb_flush_page_by_mmuidx_all_cpus_synced(src, addr, ALL_MMUIDX_BITS);
+diff --git a/accel/tcg/tb-maint.c b/accel/tcg/tb-maint.c
+index 72f78cb..44df73d 100644
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -1013,7 +1013,9 @@ uint32_t fast_jump_id(uint32_t flags, uint64_t cs_base, uint32_t cflags)
+ void fast_jump_fill(CPUState *cpu, TranslationBlock *tb, uint32_t pc,
+                     uint32_t hash)
+ {
+-    CPUFastJump *e = &cpu->fast_jmp[hash];
++    CPUFastJump *e = &cpu->fast_jmp[hash * FAST_JUMP_WAYS];
++    CPUFastJump *old = e + 1;
++    uint32_t old_id = qatomic_read(&e->id);
+     uint16_t at = tb->fast_h;
+ 
+     if (!tb->fast_id) {
+@@ -1022,6 +1024,24 @@ void fast_jump_fill(CPUState *cpu, TranslationBlock *tb, uint32_t pc,
+     if (at != hash + 1) {
+         qatomic_set(&tb->fast_h, at ? FAST_JUMP_MANY : hash + 1);
+     }
++    if (old_id && (e->pc != pc || old_id != tb->fast_id)) {
++        /*
++         * Two blocks that call each other can have the same hash: keep the
++         * last one too. If another thread has cleared this one meanwhile,
++         * it may have looked at the other place before the copy was there.
++         */
++        qatomic_set(&old->id, 0);
++        smp_wmb();
++        old->pc = e->pc;
++        old->code = e->code;
++        qatomic_set(&old->id, old_id);
++        smp_mb();
++        if (qatomic_read(&e->id) != old_id) {
++            qatomic_set(&old->id, 0);
++        }
++    }
++    qatomic_set(&e->id, 0);
++    smp_wmb();
+     e->pc = pc;
+     e->code = tb->tc.ptr;
+     qatomic_set(&e->id, tb->fast_id);
+@@ -1049,12 +1069,17 @@ static void fast_jump_inval_tb(TranslationBlock *tb)
+             continue;
+         }
+         if (at != FAST_JUMP_MANY) {
+-            if (t[at - 1].code == tb->tc.ptr) {
+-                qatomic_set(&t[at - 1].id, 0);
++            for (int w = 0; w < FAST_JUMP_WAYS; w++) {
++                CPUFastJump *e = &t[(at - 1) * FAST_JUMP_WAYS + w];
++
++                if (e->code == tb->tc.ptr) {
++                    qatomic_set(&e->id, 0);
++                }
++                smp_mb();               /* fast_jump_fill() moves it on */
+             }
+             continue;
+         }
+-        for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
++        for (int i = 0; i < TB_JMP_CACHE_SIZE * FAST_JUMP_WAYS; i++) {
+             if (t[i].code == tb->tc.ptr) {
+                 qatomic_set(&t[i].id, 0);
+             }
+diff --git a/include/exec/cputlb.h b/include/exec/cputlb.h
+index ae53872..5aa0da2 100644
+--- a/include/exec/cputlb.h
++++ b/include/exec/cputlb.h
+@@ -167,6 +167,9 @@ void tlb_flush_all_cpus_synced(CPUState *src_cpu);
+ void tlb_flush_page_by_mmuidx(CPUState *cpu, vaddr addr,
+                               MMUIdxMap idxmap);
+ 
++/* Forget the pages whose numbers, modulo 32, are in @classes. */
++void tlb_flush_page_classes(CPUState *cpu, uint32_t classes);
++
+ /**
+  * tlb_flush_page_by_mmuidx_all_cpus_synced:
+  * @cpu: Originating CPU of the flush
+diff --git a/include/exec/fast-jump.h b/include/exec/fast-jump.h
+index 983d4e1..256e475 100644
+--- a/include/exec/fast-jump.h
++++ b/include/exec/fast-jump.h
+@@ -19,6 +19,8 @@
+ #include "hw/core/cpu.h"
+ 
+ #define FAST_JUMP_SHIFT 4
++#define FAST_JUMP_WAYS_SHIFT 1          /* places for each hash */
++#define FAST_JUMP_WAYS (1 << FAST_JUMP_WAYS_SHIFT)
+ 
+ typedef struct CPUFastJump {
+     uint32_t pc;
+@@ -39,7 +41,7 @@ void fast_jump_fill(CPUState *cpu, TranslationBlock *tb, uint32_t pc,
+ static inline void fast_jump_clear(CPUState *cpu)
+ {
+     if (cpu->fast_jmp) {
+-        for (int i = 0; i < FAST_JUMP_SIZE; i++) {
++        for (int i = 0; i < FAST_JUMP_SIZE * FAST_JUMP_WAYS; i++) {
+             qatomic_set(&cpu->fast_jmp[i].id, 0);
+         }
+     }
+diff --git a/target/i386/tcg/translate.c b/target/i386/tcg/translate.c
+index e0c9600..d062c62 100644
+--- a/target/i386/tcg/translate.c
++++ b/target/i386/tcg/translate.c
+@@ -500,7 +500,8 @@ static void gen_lookup_and_goto_ptr(DisasContext *s, bool same)
+             tcg_gen_xori_i32(h, h, tb_jmp_cache_variant(cs_base));
+             tcg_gen_shri_i32(t, h, TARGET_PAGE_BITS - TB_JMP_PAGE_BITS);
+             tcg_gen_deposit_i32(t, t, h, 0, TB_JMP_PAGE_BITS);
+-            tcg_gen_deposit_z_i32(t, t, FAST_JUMP_SHIFT, TB_JMP_CACHE_BITS);
++            tcg_gen_deposit_z_i32(t, t, FAST_JUMP_SHIFT + FAST_JUMP_WAYS_SHIFT,
++                              TB_JMP_CACHE_BITS);
+             tcg_gen_ld_ptr(p, tcg_env,
+                            (intptr_t)offsetof(ArchCPU, parent_obj.fast_jmp)
+                            - (intptr_t)offsetof(ArchCPU, env));
+diff --git a/target/ppc/cpu.h b/target/ppc/cpu.h
+index 8ab84e9..e15fceb 100644
+--- a/target/ppc/cpu.h
++++ b/target/ppc/cpu.h
+@@ -1366,8 +1366,10 @@ struct CPUArchState {
+     bool kvm_sw_tlb; /* non-zero if KVM SW TLB API is active */
+ #endif /* CONFIG_KVM */
+     uint32_t tlb_need_flush; /* Delayed flush needed */
++    uint32_t tlb_classes;    /* TLB_NEED_CLASSES: the pages' numbers % 32 */
+ #define TLB_NEED_LOCAL_FLUSH   0x1
+ #define TLB_NEED_GLOBAL_FLUSH  0x2
++#define TLB_NEED_CLASSES       0x4
+ #endif
+ 
+     /* Other registers */
+diff --git a/target/ppc/helper_regs.c b/target/ppc/helper_regs.c
+index 3de1ec9..ef02692 100644
+--- a/target/ppc/helper_regs.c
++++ b/target/ppc/helper_regs.c
+@@ -384,18 +384,36 @@ void check_tlb_flush(CPUPPCState *env, bool global)
+ {
+     CPUState *cs = env_cpu(env);
+ 
++    if (!CPU_NEXT(first_cpu) && !(env->tlb_need_flush & TLB_NEED_LOCAL_FLUSH) &&
++        (env->tlb_need_flush & TLB_NEED_CLASSES)) {
++        /* tlbie also asked for it everywhere, but there's only this one. */
++        env->tlb_need_flush &= ~TLB_NEED_GLOBAL_FLUSH;
++    }
++
+     /* Handle global flushes first */
+     if (global && (env->tlb_need_flush & TLB_NEED_GLOBAL_FLUSH)) {
+         env->tlb_need_flush &= ~TLB_NEED_GLOBAL_FLUSH;
+-        env->tlb_need_flush &= ~TLB_NEED_LOCAL_FLUSH;
++        env->tlb_need_flush &= ~(TLB_NEED_LOCAL_FLUSH | TLB_NEED_CLASSES);
++        env->tlb_classes = 0;
+         tlb_flush_all_cpus_synced(cs);
+         return;
+     }
+ 
+     /* Then handle local ones */
+     if (env->tlb_need_flush & TLB_NEED_LOCAL_FLUSH) {
+-        env->tlb_need_flush &= ~TLB_NEED_LOCAL_FLUSH;
++        env->tlb_need_flush &= ~(TLB_NEED_LOCAL_FLUSH | TLB_NEED_CLASSES);
++        env->tlb_classes = 0;
+         tlb_flush(cs);
++    } else if (env->tlb_need_flush & TLB_NEED_CLASSES) {
++        uint32_t classes = env->tlb_classes;
++
++        env->tlb_need_flush &= ~TLB_NEED_CLASSES;
++        env->tlb_classes = 0;
++        if (classes == UINT32_MAX) {
++            tlb_flush(cs);
++        } else {
++            tlb_flush_page_classes(cs, classes);
++        }
+     }
+ }
+ #endif /* !CONFIG_USER_ONLY */
+diff --git a/target/ppc/mmu_helper.c b/target/ppc/mmu_helper.c
+index 493f2fb..609a41b 100644
+--- a/target/ppc/mmu_helper.c
++++ b/target/ppc/mmu_helper.c
+@@ -340,7 +340,8 @@ void ppc_tlb_invalidate_one(CPUPPCState *env, target_ulong addr)
+          * account, we just mark the TLB to be flushed later (context
+          * synchronizing event or sync instruction on 32-bit).
+          */
+-        env->tlb_need_flush |= TLB_NEED_LOCAL_FLUSH;
++        env->tlb_classes |= 1u << (addr / TARGET_PAGE_SIZE % 32);
++        env->tlb_need_flush |= TLB_NEED_CLASSES;
+         break;
+     default:
+         /* Should never reach here with other MMU models */
+diff --git a/target/ppc/translate.c b/target/ppc/translate.c
+index d960dc3..1df5153 100644
+--- a/target/ppc/translate.c
++++ b/target/ppc/translate.c
+@@ -3782,7 +3782,7 @@ static void gen_fast_jump(DisasContext *ctx)
+         id = fast_jump_id(ctx->base.tb->flags, 0, cflags);
+     }
+     if (id) {
+-        TCGLabel *miss = gen_new_label();
++        TCGLabel *miss = gen_new_label(), *other = gen_new_label();
+         TCGv_i32 h = tcg_temp_new_i32(), t = tcg_temp_new_i32();
+         TCGv_ptr p = tcg_temp_new_ptr(), e = tcg_temp_new_ptr();
+ 
+@@ -3793,22 +3793,28 @@ static void gen_fast_jump(DisasContext *ctx)
+         tcg_gen_xori_i32(h, h, tb_jmp_cache_variant(0));
+         tcg_gen_shri_i32(t, h, TARGET_PAGE_BITS - TB_JMP_PAGE_BITS);
+         tcg_gen_deposit_i32(t, t, h, 0, TB_JMP_PAGE_BITS);
+-        tcg_gen_deposit_z_i32(t, t, FAST_JUMP_SHIFT, TB_JMP_CACHE_BITS);
++        tcg_gen_deposit_z_i32(t, t, FAST_JUMP_SHIFT + FAST_JUMP_WAYS_SHIFT,
++                              TB_JMP_CACHE_BITS);
+         tcg_gen_ld_ptr(p, tcg_env,
+                        (intptr_t)offsetof(ArchCPU, parent_obj.fast_jmp)
+                        - (intptr_t)offsetof(ArchCPU, env));
+         tcg_gen_ext_i32_ptr(e, t);
+         tcg_gen_add_ptr(e, e, p);
+-        tcg_gen_ld_i32(t, e, offsetof(CPUFastJump, pc));
+-        tcg_gen_brcond_i32(TCG_COND_NE, t, cpu_nip, miss);
+-        tcg_gen_ld_i32(t, e, offsetof(CPUFastJump, id));
+-        tcg_gen_brcondi_i32(TCG_COND_NE, t, id, miss);
+-        tcg_gen_ld_ptr(p, e, offsetof(CPUFastJump, code));
+-        if (fast_jump_check) {
+-            gen_helper_ppc_check_jump(tcg_env, p);
++        for (int w = 0; w < FAST_JUMP_WAYS; w++) {
++            TCGLabel *no = w == FAST_JUMP_WAYS - 1 ? miss : other;
++            int at = w * sizeof(CPUFastJump);
++
++            tcg_gen_ld_i32(t, e, at + offsetof(CPUFastJump, pc));
++            tcg_gen_brcond_i32(TCG_COND_NE, t, cpu_nip, no);
++            tcg_gen_ld_i32(t, e, at + offsetof(CPUFastJump, id));
++            tcg_gen_brcondi_i32(TCG_COND_NE, t, id, no);
++            tcg_gen_ld_ptr(p, e, at + offsetof(CPUFastJump, code));
++            if (fast_jump_check) {
++                gen_helper_ppc_check_jump(tcg_env, p);
++            }
++            tcg_gen_goto_ptr(p);
++            gen_set_label(no);
+         }
+-        tcg_gen_goto_ptr(p);
+-        gen_set_label(miss);
+     }
+ #endif
+     ptr = tcg_temp_new_ptr();
+@@ -6952,6 +6958,8 @@ static void ppc_tr_tb_stop(DisasContextBase *dcbase, CPUState *cs)
+ 
+         if (tb_cflags(ctx->base.tb) & CF_NO_GOTO_PTR) {
+             tcg_gen_exit_tb(NULL, 0);
++        } else if (is_jmp == DISAS_TOO_MANY) {
++            gen_fast_jump(ctx);             /* on to the next page */
+         } else {
+             TCGv_ptr ptr = tcg_temp_new_ptr();
+ 
