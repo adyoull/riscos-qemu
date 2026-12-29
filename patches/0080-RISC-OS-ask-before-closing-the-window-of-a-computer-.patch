@@ -1,0 +1,117 @@
+From e43eed2c07620f2a518d3ae11db13df71471e18d Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 17:53:16 +0000
+Subject: RISC OS: ask before closing the window of a computer that's on
+
+The close icon only hid the window, which is easy to take for the way to
+finish. Say that the computer's still on, and that QEMU closes by itself when
+it's shut down from inside.
+---
+ ui/riscos-front/about.h | 19 +++++++++++++------
+ ui/riscos.c             | 35 +++++++++++++++++++++++++++++++++--
+ 2 files changed, 46 insertions(+), 8 deletions(-)
+
+diff --git a/ui/riscos-front/about.h b/ui/riscos-front/about.h
+index 7a7bca3..e87684f 100644
+--- a/ui/riscos-front/about.h
++++ b/ui/riscos-front/about.h
+@@ -89,18 +89,25 @@ static inline int about_window(void)
+ }
+ 
+ /*
+- * A question about losing something, with ACTION and Cancel for buttons: 1
+- * for ACTION. Return means Cancel. So must Escape, but the Wimp has it choose
+- * the leftmost button, ACTION: so see whether that's what was pressed.
++ * A question about losing something, with ACTIONS (names with commas between)
++ * and Cancel for buttons: 3 for the first of ACTIONS, 4 for the next; else
++ * Cancel. Return means Cancel. So must Escape, but the Wimp has it choose the
++ * leftmost button, one of ACTIONS: so see whether that's what was pressed.
+  */
+-static inline int ask_first(_kernel_oserror *question, const char *action)
++static inline int ask_which(_kernel_oserror *question, const char *actions)
+ {
+     int button = 0, escape = 0;
+ 
+     _swix(Wimp_ReportError, _INR(0, 5) | _OUT(1), question,
+-          2 | 1 << 8 | 4 << 9, "QEMU", "!qemu", 1, action, &button);
++          2 | 1 << 8 | 4 << 9, "QEMU", "!qemu", 1, actions, &button);
+     _swix(OS_Byte, _INR(0, 2) | _OUT(1), 129, -113 & 0xff, 0xff, &escape);
+-    return button == 3 && (escape & 0xff) != 0xff;
++    return (escape & 0xff) != 0xff ? button : 0;
++}
++
++/* With one ACTION: 1 for that. */
++static inline int ask_first(_kernel_oserror *question, const char *action)
++{
++    return ask_which(question, action) == 3;
+ }
+ 
+ /* The guide is a web page: without a browser it would open as text. */
+diff --git a/ui/riscos.c b/ui/riscos.c
+index e3dedf4..fdf6b0f 100644
+--- a/ui/riscos.c
++++ b/ui/riscos.c
+@@ -1279,7 +1279,8 @@ static bool confirm(const char *question, const char *action)
+     _kernel_oserror e = { 0 };
+ 
+     snprintf(e.errmess, sizeof(e.errmess), "%s It may lose work. If you can, "
+-             "shut it down from inside first.", question);
++             "shut it down from inside first: QEMU then closes by itself.",
++             question);
+     return ask_first(&e, action);
+ }
+ 
+@@ -1291,8 +1292,11 @@ static unsigned quit_at;
+ 
+ static void ask_quit(void)
+ {
++    _kernel_oserror stuck = { 0, "This computer isn't answering. End it? It "
++                                 "may lose work." };
++
+     if (quitting && time_cs() - quit_at > 500 &&
+-        confirm("This computer isn't answering. End it?", "End it")) {
++        ask_first(&stuck, "End it")) {
+         char w[200] = "no 3D card";
+ 
+         if (rop_where) {
+@@ -1308,6 +1312,30 @@ static void ask_quit(void)
+     }
+ }
+ 
++/*
++ * The window's close icon, while the computer's on. Hiding it is harmless,
++ * but it's easy to take for the way to finish. True: do hide it.
++ */
++static bool ask_close(void)
++{
++    _kernel_oserror e = { 0, "This computer is still on. To finish with it, "
++                             "shut it down from inside: QEMU then closes by "
++                             "itself. Switching it off here may lose work." };
++    int r;
++
++    if (quitting) {
++        return true;
++    }
++    release_mouse();
++    keys_up();
++    r = ask_which(&e, "Hide window,Switch off");
++    if (r == 4) {
++        quitting = true, quit_at = time_cs();
++        post(EV_QUIT, 0, 0, 0, 0);
++    }
++    return r == 3;
++}
++
+ static void bar_menu_select(int item)
+ {
+     switch (item) {
+@@ -1492,6 +1520,9 @@ static void event(int reason, int *b)
+         release_mouse();
+         break;
+     case 3:
++        if (b[0] != win_full && !ask_close()) {
++            break;
++        }
+         close_window(b[0]);
+         if (b[0] == win_full) {
+             show(false);

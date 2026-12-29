@@ -1,0 +1,183 @@
+From babc97cf7dd764d756fa5f768cc21f1fae074741 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 17:26:41 +0000
+Subject: hw/usb/hcd-ohci, hw/ppc/mac_newworld: show a Mac its USB devices one
+ by one
+
+Mac OS 9 crashed in about one start in 10 to 20 on a Raspberry Pi 4. Its
+OHCI driver walks a list of endpoints to queue a transfer for one device; if
+an interrupt then finishes a transfer of another that's being set up, that
+one's temporary endpoint is freed, and when the walk goes on from there it
+follows a null pointer. The keyboard and the mouse were set up at once.
+
+Now the mouse isn't there until the keyboard has had an address for a second.
+With the walk made longer on purpose 15 starts in 28 crashed, and none in 41
+since.
+---
+ hw/ppc/mac_newworld.c |  6 +++-
+ hw/usb/hcd-ohci-pci.c |  1 +
+ hw/usb/hcd-ohci.c     | 68 +++++++++++++++++++++++++++++++++++++++++++
+ hw/usb/hcd-ohci.h     |  8 +++++
+ 4 files changed, 82 insertions(+), 1 deletion(-)
+
+diff --git a/hw/ppc/mac_newworld.c b/hw/ppc/mac_newworld.c
+index 1870b90..5ed82d5 100644
+--- a/hw/ppc/mac_newworld.c
++++ b/hw/ppc/mac_newworld.c
+@@ -422,7 +422,11 @@ static void ppc_core99_init(MachineState *machine)
+     }
+ 
+     if (machine->usb) {
+-        pci_create_simple(pci_bus, -1, "pci-ohci");
++        PCIDevice *ohci = pci_new(-1, "pci-ohci");
++
++        /* Mac OS 9 can crash if it finds two devices at once. */
++        qdev_prop_set_bit(DEVICE(ohci), "one-by-one", true);
++        pci_realize_and_unref(ohci, pci_bus, &error_fatal);
+ 
+         /* U3 needs to use USB for input because Linux doesn't support via-cuda
+         on PPC64 */
+diff --git a/hw/usb/hcd-ohci-pci.c b/hw/usb/hcd-ohci-pci.c
+index 94d1077..7bd3b4b 100644
+--- a/hw/usb/hcd-ohci-pci.c
++++ b/hw/usb/hcd-ohci-pci.c
+@@ -113,6 +113,7 @@ static const Property ohci_pci_properties[] = {
+     DEFINE_PROP_STRING("masterbus", OHCIPCIState, masterbus),
+     DEFINE_PROP_UINT32("num-ports", OHCIPCIState, num_ports, 3),
+     DEFINE_PROP_UINT32("firstport", OHCIPCIState, firstport, 0),
++    DEFINE_PROP_BOOL("one-by-one", OHCIPCIState, state.one_by_one, false),
+ };
+ 
+ static const VMStateDescription vmstate_ohci = {
+diff --git a/hw/usb/hcd-ohci.c b/hw/usb/hcd-ohci.c
+index 72a9f9f..5684561 100644
+--- a/hw/usb/hcd-ohci.c
++++ b/hw/usb/hcd-ohci.c
+@@ -315,12 +315,52 @@ void ohci_stop_endpoints(OHCIState *ohci)
+     }
+ }
+ 
++/*
++ * Mac OS 9's driver can't set up two devices at a time. Now and then it's
++ * looking through its list of endpoints for one of them when an interrupt
++ * comes, and the other's temporary endpoint is taken off that list: a crash.
++ * A real Mac seldom had two, as its mouse was plugged into the keyboard, and
++ * was that much faster. So don't show it the next until the last has had its
++ * address for a second.
++ */
++#define OHCI_SETTLED 1000               /* frames */
++
++static void ohci_attach(USBPort *port1);
++
++static void ohci_show_next(OHCIState *ohci)
++{
++    int next = ctz32(ohci->hidden);
++
++    for (int i = 0; i < next; i++) {
++        USBDevice *dev = ohci->rhport[i].port.dev;
++
++        if (dev && dev->attached && !dev->addr) {
++            ohci->settled = 0;
++            return;
++        }
++    }
++    if (++ohci->settled < OHCI_SETTLED) {
++        return;
++    }
++    ohci->settled = 0;
++    ohci->hidden &= ohci->hidden - 1;
++    if (next < ohci->num_ports) {
++        USBPort *port = &ohci->rhport[next].port;
++
++        if (port->dev && port->dev->attached) {
++            ohci_attach(port);
++        }
++    }
++}
++
+ static void ohci_roothub_reset(OHCIState *ohci)
+ {
+     OHCIPort *port;
+     int i;
+ 
+     ohci_bus_stop(ohci);
++    ohci->hidden = 0;
++    ohci->settled = 0;
+     ohci->rhdesc_a = OHCI_RHA_NPS | ohci->num_ports;
+     ohci->rhdesc_b = 0x0; /* Impl. specific */
+     ohci->rhstatus = 0;
+@@ -330,6 +370,10 @@ static void ohci_roothub_reset(OHCIState *ohci)
+         port->ctrl = 0;
+         if (port->port.dev && port->port.dev->attached) {
+             usb_port_reset(&port->port);
++            if (ohci->one_by_one && i > 0) {
++                port->ctrl = 0;
++                ohci->hidden |= 1u << i;
++            }
+         }
+     }
+     ohci_stop_endpoints(ohci);
+@@ -1212,6 +1256,10 @@ static void ohci_frame_boundary(void *opaque)
+     OHCIState *ohci = opaque;
+     struct ohci_hcca hcca;
+ 
++    if (unlikely(ohci->hidden)) {
++        ohci_show_next(ohci);
++    }
++
+     if (ohci_read_hcca(ohci, ohci->hcca, &hcca)) {
+         trace_usb_ohci_hcca_read_error(ohci->hcca);
+         ohci_die(ohci);
+@@ -1988,6 +2036,25 @@ static const VMStateDescription vmstate_ohci_eof_timer = {
+     },
+ };
+ 
++static bool ohci_hidden_needed(void *opaque)
++{
++    OHCIState *ohci = opaque;
++
++    return ohci->hidden;
++}
++
++static const VMStateDescription vmstate_ohci_hidden = {
++    .name = "ohci-core/hidden",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = ohci_hidden_needed,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(hidden, OHCIState),
++        VMSTATE_UINT32(settled, OHCIState),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
+ const VMStateDescription vmstate_ohci_state = {
+     .name = "ohci-core",
+     .version_id = 1,
+@@ -2031,6 +2098,7 @@ const VMStateDescription vmstate_ohci_state = {
+     },
+     .subsections = (const VMStateDescription * const []) {
+         &vmstate_ohci_eof_timer,
++        &vmstate_ohci_hidden,
+         NULL
+     }
+ };
+diff --git a/hw/usb/hcd-ohci.h b/hw/usb/hcd-ohci.h
+index 3cc35a5..07bb5f2 100644
+--- a/hw/usb/hcd-ohci.h
++++ b/hw/usb/hcd-ohci.h
+@@ -92,6 +92,14 @@ struct OHCIState {
+     uint32_t async_td;
+     bool async_complete;
+ 
++    /*
++     * With one_by_one, devices that are there at a reset show themselves one
++     * after another: see ohci_show_next().
++     */
++    bool one_by_one;
++    uint32_t hidden;                    /* a bit for each port */
++    uint32_t settled;                   /* frames since the last one was */
++
+     void (*ohci_die)(OHCIState *ohci);
+ };
+ 
