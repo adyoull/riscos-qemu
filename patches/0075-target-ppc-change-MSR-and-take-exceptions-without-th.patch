@@ -1,0 +1,198 @@
+From 89ef203e85347cf006428e0c310da28d6a466369 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 14:40:55 +0000
+Subject: target/ppc: change MSR and take exceptions without the big lock
+
+Mac OS changes MSR, takes exceptions and turns translation on and off tens of
+thousands of times a second. Each of those took QEMU's big lock, 73000 times a
+second in Quake III, and waited whenever the main loop had it. On a 32-bit
+PowerPC none of them concerns another thread unless an interrupt's due, so
+look first: 1500 a second are left.
+
+An interrupt raised by another thread may see an MSR that's about to change,
+so it only sets CPU_INTERRUPT_HARD; the processor's own thread clears it.
+---
+ accel/tcg/cpu-exec.c        | 22 ++++++++++++++++++----
+ hw/ppc/ppc.c                |  1 +
+ include/accel/tcg/cpu-ops.h |  5 +++++
+ target/ppc/cpu_init.c       |  3 +++
+ target/ppc/excp_helper.c    | 32 ++++++++++++++++++++++++++++++++
+ target/ppc/fpu_helper.c     |  4 ++--
+ target/ppc/helper_regs.c    | 10 ++++++++--
+ 7 files changed, 69 insertions(+), 8 deletions(-)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 009be30..36fd455 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -740,9 +740,13 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
+     if (replay_exception()) {
+         const TCGCPUOps *tcg_ops = cpu->cc->tcg_ops;
+ 
+-        bql_lock();
+-        tcg_ops->do_interrupt(cpu);
+-        bql_unlock();
++        if (tcg_ops->do_interrupt_unlocked) {
++            tcg_ops->do_interrupt(cpu);
++        } else {
++            bql_lock();
++            tcg_ops->do_interrupt(cpu);
++            bql_unlock();
++        }
+         cpu->exception_index = -1;
+ 
+         if (unlikely(cpu->singlestep_enabled)) {
+@@ -815,7 +819,17 @@ static inline bool cpu_handle_interrupt(CPUState *cpu,
+ #ifdef CONFIG_USER_ONLY
+     assert(!cpu_test_interrupt(cpu, ~0));
+ #else
+-    if (unlikely(cpu_test_interrupt(cpu, ~0))) {
++    if (qatomic_load_acquire(&cpu->interrupt_request) == CPU_INTERRUPT_EXITTB &&
++        !cpu->singlestep_enabled && replay_mode == REPLAY_MODE_NONE) {
++        /*
++         * Nothing from a device: the CPU asked itself for a new start.
++         * That's no business of the other threads, and the lock might take
++         * a while to come by.
++         */
++        cpu_reset_interrupt(cpu, CPU_INTERRUPT_EXITTB);
++        cpu->cc->tcg_ops->cpu_exec_interrupt(cpu, CPU_INTERRUPT_EXITTB);
++        *last_tb = NULL;
++    } else if (unlikely(cpu_test_interrupt(cpu, ~0))) {
+         bql_lock();
+         if (cpu_test_interrupt(cpu, CPU_INTERRUPT_DEBUG)) {
+             cpu_reset_interrupt(cpu, CPU_INTERRUPT_DEBUG);
+diff --git a/hw/ppc/ppc.c b/hw/ppc/ppc.c
+index 3e436c7..dfe8387 100644
+--- a/hw/ppc/ppc.c
++++ b/hw/ppc/ppc.c
+@@ -58,6 +58,7 @@ void ppc_set_irq(PowerPCCPU *cpu, int irq, int level)
+         env->pending_interrupts &= ~irq;
+     }
+ 
++    smp_mb();                           /* see ppc_maybe_interrupt() */
+     if (old_pending != env->pending_interrupts) {
+         ppc_maybe_interrupt(env);
+         if (kvm_enabled()) {
+diff --git a/include/accel/tcg/cpu-ops.h b/include/accel/tcg/cpu-ops.h
+index dd8ea30..128c4ee 100644
+--- a/include/accel/tcg/cpu-ops.h
++++ b/include/accel/tcg/cpu-ops.h
+@@ -187,6 +187,11 @@ struct TCGCPUOps {
+      * same function signature.
+      */
+     bool (*cpu_exec_halt)(CPUState *cpu);
++    /**
++     * @do_interrupt_unlocked: @do_interrupt only touches the CPU's own state,
++     * so it needn't have the BQL.
++     */
++    bool do_interrupt_unlocked;
+     /**
+      * @tlb_fill_align: Handle a softmmu tlb miss
+      * @cpu: cpu context
+diff --git a/target/ppc/cpu_init.c b/target/ppc/cpu_init.c
+index f1f24d3..d207b34 100644
+--- a/target/ppc/cpu_init.c
++++ b/target/ppc/cpu_init.c
+@@ -7516,6 +7516,9 @@ static const TCGCPUOps ppc_tcg_ops = {
+   .cpu_exec_halt = ppc_cpu_has_work,
+   .cpu_exec_reset = cpu_reset,
+   .do_interrupt = ppc_cpu_do_interrupt,
++#ifndef TARGET_PPC64
++  .do_interrupt_unlocked = true,
++#endif
+   .cpu_exec_enter = ppc_cpu_exec_enter,
+   .cpu_exec_exit = ppc_cpu_exec_exit,
+   .do_unaligned_access = ppc_cpu_do_unaligned_access,
+diff --git a/target/ppc/excp_helper.c b/target/ppc/excp_helper.c
+index 7ff5100..d7547b8 100644
+--- a/target/ppc/excp_helper.c
++++ b/target/ppc/excp_helper.c
+@@ -2298,6 +2298,34 @@ static int ppc_next_unmasked_interrupt(CPUPPCState *env)
+ void ppc_maybe_interrupt(CPUPPCState *env)
+ {
+     CPUState *cs = env_cpu(env);
++
++#if !defined(TARGET_PPC64)
++    /*
++     * Guests change MSR tens of thousands of times a second, and mostly it
++     * makes no difference here.  The barrier pairs with ppc_set_irq()'s:
++     * either we see its new interrupt, or it sees the MSR just written.
++     * It may see an MSR about to change, so it only ever sets HARD; clearing
++     * it is for the processor's own thread, which knows.
++     */
++    smp_mb();
++    if (tcg_enabled()) {
++        bool want = ppc_next_unmasked_interrupt(env);
++
++        if (!qemu_cpu_is_self(cs)) {
++            if (want) {
++                BQL_LOCK_GUARD();
++                cpu_interrupt(cs, CPU_INTERRUPT_HARD);
++            }
++            return;
++        }
++        if (want == cpu_test_interrupt(cs, CPU_INTERRUPT_HARD)) {
++            if (want) {
++                qatomic_set(&cs->neg.icount_decr.u16.high, -1);
++            }
++            return;
++        }
++    }
++#endif
+     BQL_LOCK_GUARD();
+ 
+     if (ppc_next_unmasked_interrupt(env)) {
+@@ -2685,6 +2713,10 @@ bool ppc_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
+ 
+     interrupt = ppc_next_unmasked_interrupt(env);
+     if (interrupt == 0) {
++#ifndef TARGET_PPC64
++        /* Left by ppc_maybe_interrupt() in another thread. */
++        cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD);
++#endif
+         return false;
+     }
+ 
+diff --git a/target/ppc/fpu_helper.c b/target/ppc/fpu_helper.c
+index ee415ee..50399a0 100644
+--- a/target/ppc/fpu_helper.c
++++ b/target/ppc/fpu_helper.c
+@@ -23,6 +23,7 @@
+ #include "fpu/softfloat.h"
+ #ifdef PPC_FP_FAST
+ #include "tcg/tcg-fpr.h"
++#include "helper_regs.h"
+ #include "hw/core/cpu.h"
+ #include "qemu/main-loop.h"
+ #endif
+@@ -363,8 +364,7 @@ static inline void float_inexact_excp(CPUPPCState *env)
+              * which must have the flags that this one started with. See
+              * ppc_cpu_exec_interrupt().
+              */
+-            BQL_LOCK_GUARD();
+-            cpu_interrupt(cs, CPU_INTERRUPT_EXITTB);
++            cpu_interrupt_exittb(cs);
+         }
+     }
+ #endif
+diff --git a/target/ppc/helper_regs.c b/target/ppc/helper_regs.c
+index ef02692..6a47d5f 100644
+--- a/target/ppc/helper_regs.c
++++ b/target/ppc/helper_regs.c
+@@ -290,8 +290,14 @@ void cpu_interrupt_exittb(CPUState *cs)
+      * unless running with TCG.
+      */
+     if (tcg_enabled()) {
+-        BQL_LOCK_GUARD();
+-        cpu_interrupt(cs, CPU_INTERRUPT_EXITTB);
++        if (qemu_cpu_is_self(cs)) {
++            /* As cpu_interrupt() would, but it doesn't need the lock. */
++            cpu_set_interrupt(cs, CPU_INTERRUPT_EXITTB);
++            qatomic_set(&cs->neg.icount_decr.u16.high, -1);
++        } else {
++            BQL_LOCK_GUARD();
++            cpu_interrupt(cs, CPU_INTERRUPT_EXITTB);
++        }
+     }
+ }
+ #endif

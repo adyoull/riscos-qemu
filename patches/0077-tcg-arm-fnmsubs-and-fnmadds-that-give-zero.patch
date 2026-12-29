@@ -1,0 +1,41 @@
+From e88de066f59ea5160dd601e77e55facf4c346d75 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 14:40:55 +0000
+Subject: tcg/arm: fnmsubs and fnmadds that give zero
+
+A result of zero went the exact way for these two, as its sign needs care.
+Mac OS mixing silence does 310000 of them a second.
+---
+ tcg/arm/fpr.c.inc | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/tcg/arm/fpr.c.inc b/tcg/arm/fpr.c.inc
+index 1176896..1d6be31 100644
+--- a/tcg/arm/fpr.c.inc
++++ b/tcg/arm/fpr.c.inc
+@@ -296,6 +296,25 @@ static void tcg_out_fpr_odd(TCGContext *s, TCGLabelFpr *l)
+             slow[0] = x87_branch(s, COND_NE);
+             tcg_out_goto(s, COND_AL, l->back - 1);      /* the VMOV */
+             x87_here(s, next);
++        } else {
++            /*
++             * Sound that's silent makes 300000 of these a second. The sign
++             * is changed after adding, so it isn't what VFMS would give.
++             */
++            vfp_cmp0(s, TCG_VEC_TMP);
++            next = x87_branch(s, COND_NE);
++            vfp_cmp0(s, a1);
++            vfp_out(s, COND_NE, VFP_VCMP0 | encode_vd(a2));
++            vfp_out(s, COND_NE, VFP_VMRS_APSR);
++            slow[0] = x87_branch(s, COND_NE);
++            vfp_cmp0(s, l->args[3]);
++            slow[1] = x87_branch(s, COND_NE);
++            vfp_d3(s, VFP_VMUL, TCG_VEC_TMP, a1, a2);
++            vfp_d3(s, FPR_OP(l->op) == FPR_NMADD ? VFP_VADD : VFP_VSUB,
++                   TCG_VEC_TMP, TCG_VEC_TMP, l->args[3]);
++            vfp_d2(s, COND_AL, VFP_VNEG, TCG_VEC_TMP, TCG_VEC_TMP);
++            tcg_out_goto(s, COND_AL, l->back - 1);      /* the VMOV */
++            x87_here(s, next);
+         }
+         break;
+     case INDEX_op_fpr_toi:

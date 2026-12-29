@@ -1,0 +1,137 @@
+From ee383edda8dd82b0e4a4ea10c4a06b5f7a28e01e Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 14:40:55 +0000
+Subject: hw/display/vga, ui/riscos: draw without the big lock
+
+Converting the screen and copying it for the desktop took most of the main
+loop's time, all of it with the lock held, so the processor stood still
+meanwhile. Neither needs it: only the main loop changes the surface. Cards
+with a hardware cursor are as they were.
+---
+ hw/display/vga.c | 42 +++++++++++++++++++++++++++++++++++-------
+ ui/riscos.c      |  6 ++++++
+ 2 files changed, 41 insertions(+), 7 deletions(-)
+
+diff --git a/hw/display/vga.c b/hw/display/vga.c
+index 59534a2..7af4be4 100644
+--- a/hw/display/vga.c
++++ b/hw/display/vga.c
+@@ -24,6 +24,8 @@
+ 
+ #include "qemu/osdep.h"
+ #include "qemu/units.h"
++#include "qemu/main-loop.h"
++#include "hw/core/cpu.h"
+ #include "system/reset.h"
+ #include "qapi/error.h"
+ #include "qemu/target-info.h"
+@@ -1482,6 +1484,9 @@ static void vga_draw_graphic(VGACommonState *s, int full_update)
+     int width, height, shift_control, bwidth, bits;
+     ram_addr_t page0, page1, region_start, region_end;
+     DirtyBitmapSnapshot *snap = NULL;
++    typeof(s->params) params;
++    uint8_t cr_mode;
++    bool unlocked;
+     int disp_width, multi_scan, multi_run;
+     int hpel;
+     uint8_t *d;
+@@ -1676,15 +1681,29 @@ static void vga_draw_graphic(VGACommonState *s, int full_update)
+                                                       DIRTY_MEMORY_VGA);
+     }
+ 
++    /*
++     * The conversion can take a while, and it only reads the video memory.
++     * Nothing changes the surface but this function, called by the main
++     * loop, so the processors may have the big lock meanwhile.  Not with a
++     * hardware cursor: it marks lines to be drawn again.
++     */
++    params = s->params;
++    cr_mode = s->cr[VGA_CRTC_MODE];
++    unlocked = surface_is_allocated(surface) && !s->cursor_draw_line &&
++               !s->cursor_invalidate && !current_cpu && bql_locked();
++    if (unlocked) {
++        bql_unlock();
++    }
++
+     for(y = 0; y < height; y++) {
+         addr = addr1;
+-        if (!(s->cr[VGA_CRTC_MODE] & 1)) {
++        if (!(cr_mode & 1)) {
+             int shift;
+             /* CGA compatibility handling */
+-            shift = 14 + ((s->cr[VGA_CRTC_MODE] >> 6) & 1);
++            shift = 14 + ((cr_mode >> 6) & 1);
+             addr = (addr & ~(1 << shift)) | ((y1 & 1) << shift);
+         }
+-        if (!(s->cr[VGA_CRTC_MODE] & 2)) {
++        if (!(cr_mode & 2)) {
+             addr = (addr & ~0x8000) | ((y1 & 2) << 14);
+         }
+         page0 = addr & s->vbe_size_mask;
+@@ -1719,29 +1738,38 @@ static void vga_draw_graphic(VGACommonState *s, int full_update)
+         } else {
+             if (y_start >= 0) {
+                 /* flush to display */
++                if (unlocked) {
++                    bql_lock();
++                }
+                 dpy_gfx_update(s->con, 0, y_start,
+                                disp_width, y - y_start);
++                if (unlocked) {
++                    bql_unlock();
++                }
+                 y_start = -1;
+             }
+         }
+         if (!multi_run) {
+-            mask = (s->cr[VGA_CRTC_MODE] & 3) ^ 3;
++            mask = (cr_mode & 3) ^ 3;
+             if ((y1 & mask) == mask)
+-                addr1 += s->params.line_offset;
++                addr1 += params.line_offset;
+             y1++;
+             multi_run = multi_scan;
+         } else {
+             multi_run--;
+         }
+         /* line compare acts on the displayed lines */
+-        if (y == s->params.line_compare) {
+-            if (s->params.hpel_split) {
++        if (y == params.line_compare) {
++            if (params.hpel_split) {
+                 hpel = VGA_HPEL_NEUTRAL;
+             }
+             addr1 = 0;
+         }
+         d += linesize;
+     }
++    if (unlocked) {
++        bql_lock();
++    }
+     if (y_start >= 0) {
+         /* flush to display */
+         dpy_gfx_update(s->con, 0, y_start,
+diff --git a/ui/riscos.c b/ui/riscos.c
+index 9f5ef10..e3dedf4 100644
+--- a/ui/riscos.c
++++ b/ui/riscos.c
+@@ -116,6 +116,11 @@ static void publish(void)
+     }
+     fb[i].w = w;
+     fb[i].h = h;
++    /*
++     * Only the main loop, that's us, changes the surface or this buffer. The
++     * processor mustn't wait for the big lock while the picture's copied.
++     */
++    bql_unlock();
+     if (surface_format(s) == PIXMAN_x8r8g8b8) {
+         for (int y = 0; y < h; y++) {
+             memcpy(fb[i].buf + y * w,
+@@ -129,6 +134,7 @@ static void publish(void)
+                                0, 0, 0, 0, 0, 0, w, h);
+         pixman_image_unref(im);
+     }
++    bql_lock();
+     pthread_mutex_lock(&fb_lock);
+     fb_back = fb_ready;
+     fb_ready = i;

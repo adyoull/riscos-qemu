@@ -1,0 +1,72 @@
+From a277a290303a9a13f1fc139fb69d835a2a755cea Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 15:05:48 +0000
+Subject: hw/ide: reset the bus at once if nothing's in flight
+
+A reset was left to the main loop. A guest that didn't watch BUSY could be a
+good deal further by the time that came: OpenBIOS, probing for drives, had
+its registers wiped and said there was no disc. With the main loop made late
+on purpose 6 starts in 31 failed so; none in 25 now.
+
+The bottom half is only for what the block layer has under way.
+---
+ hw/ide/core.c            | 22 ++++++++++++++++++++++
+ include/hw/ide/ide-bus.h |  1 +
+ 2 files changed, 23 insertions(+)
+
+diff --git a/hw/ide/core.c b/hw/ide/core.c
+index 2584af2..bc8e2ab 100644
+--- a/hw/ide/core.c
++++ b/hw/ide/core.c
+@@ -2350,6 +2350,17 @@ static void ide_bus_perform_srst(void *opaque)
+     }
+ 
+     bus->cmd &= ~IDE_CTRL_RESET;
++    bus->srst_due = false;
++}
++
++/* Would a reset have to wait for the block layer? */
++static bool ide_bus_in_flight(IDEBus *bus)
++{
++    return bus->srst_due || replay_mode != REPLAY_MODE_NONE ||
++           bus->ifs[0].pio_aiocb || bus->ifs[1].pio_aiocb ||
++           (bus->dma && bus->dma->aiocb) ||
++           !QLIST_EMPTY(&bus->ifs[0].buffered_requests) ||
++           !QLIST_EMPTY(&bus->ifs[1].buffered_requests);
+ }
+ 
+ void ide_ctrl_write(void *opaque, uint32_t addr, uint32_t val)
+@@ -2363,10 +2374,21 @@ void ide_ctrl_write(void *opaque, uint32_t addr, uint32_t val)
+     /* Device0 and Device1 each have their own control register,
+      * but QEMU models it as just one register in the controller. */
+     if (!(bus->cmd & IDE_CTRL_RESET) && (val & IDE_CTRL_RESET)) {
++        if (!ide_bus_in_flight(bus)) {
++            /*
++             * Now, not when the main loop gets round to it. That can be late,
++             * and then it's what the guest did after the reset that's lost:
++             * OpenBIOS found no disc.
++             */
++            bus->cmd = val;
++            ide_bus_perform_srst(bus);
++            return;
++        }
+         for (i = 0; i < 2; i++) {
+             s = &bus->ifs[i];
+             s->status |= BUSY_STAT;
+         }
++        bus->srst_due = true;
+         replay_bh_schedule_oneshot_event(qemu_get_aio_context(),
+                                          ide_bus_perform_srst, bus);
+     }
+diff --git a/include/hw/ide/ide-bus.h b/include/hw/ide/ide-bus.h
+index 121b455..6a9ec66 100644
+--- a/include/hw/ide/ide-bus.h
++++ b/include/hw/ide/ide-bus.h
+@@ -17,6 +17,7 @@ struct IDEBus {
+     IDEDMA *dma;
+     uint8_t unit;
+     uint8_t cmd;
++    bool srst_due;                      /* put off to a bottom half */
+     qemu_irq irq; /* bus output */
+ 
+     int error_status;
