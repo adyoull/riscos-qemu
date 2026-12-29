@@ -1,0 +1,64 @@
+From 01c692d2bcd2785c767e43c71cdac188b7a36bb1 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 01:05:56 +0000
+Subject: [PATCH] ui/riscos: leave core 0 some time, and don't make pictures
+ nobody sees
+
+A slow GPU's pictures took all of core 0's time.  Rest a quarter as long as
+each took.  And have the guest's picture made as often as it can be shown,
+not always 60 times a second.
+---
+ ui/riscos.c | 18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/ui/riscos.c b/ui/riscos.c
+index d36c937..9f5ef10 100644
+--- a/ui/riscos.c
++++ b/ui/riscos.c
+@@ -141,11 +141,14 @@ static void publish(void)
+ /* The console's refresh timer, in the main loop with the big lock held. */
+ static void look_at_media(void);
+ 
++static int frame_ms;             /* how long a slow GPU's picture takes, or 0 */
++
+ static void ro_refresh(DisplayChangeListener *l)
+ {
+     static int interval;
+     static int64_t looked;
+-    int want = visible ? 16 : 200;
++    /* no more often than the GPU can show it */
++    int want = visible ? MAX(16, qatomic_read(&frame_ms)) : 200;
+     int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+ 
+     if (now - looked >= 1000) {
+@@ -941,10 +944,16 @@ static void show(bool full)
+ 
+ static void present(void)
+ {
++    static int64_t rest;                    /* no picture before this time */
+     struct ro_frame f;
++    int64_t t = g_get_monotonic_time();
+     int x, y, w, h;
+     bool got;
+ 
++    if (t < rest) {
++        return;
++    }
++
+     pthread_mutex_lock(&fb_lock);
+     got = fb_new;
+     if (got) {
+@@ -978,6 +987,13 @@ static void present(void)
+         rop_frame(fullscreen ? ROP_FULL : ROP_DESK, &f,
+                   fullscreen ? scr_w : box_w, fullscreen ? scr_h : box_h,
+                   x, y, w, h);
++        /*
++         * A slow GPU's picture can take core 0 for 50 ms, and it's always
++         * time for the next. Sound and the desktop need some of it too.
++         */
++        t = g_get_monotonic_time() - t;
++        rest = t > 15000 ? g_get_monotonic_time() + t / 4 : 0;
++        qatomic_set(&frame_ms, t > 15000 ? MIN(t * 5 / 4000, 100) : 0);
+     }
+ }
+ 

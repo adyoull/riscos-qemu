@@ -1,0 +1,65 @@
+From 66525239a57b6e5d9c9fce085d2ccb3a36a692da Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 00:25:37 +0000
+Subject: [PATCH] audio/riscos: fill the queue before going on after running
+ dry
+
+It went on with two blocks, 46 ms.  On an ARMX6 one hold-up of 0.2 s then
+made the sound run dry again every few blocks for as long as it was watched.
+---
+ audio/riscosaudio.c | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/audio/riscosaudio.c b/audio/riscosaudio.c
+index c8d82ce..eeeb3b9 100644
+--- a/audio/riscosaudio.c
++++ b/audio/riscosaudio.c
+@@ -43,6 +43,7 @@ typedef struct {
+     bool playing;
+     unsigned added_bytes, added_blocks, refused;
+     unsigned limit;                          /* most to have queued, bytes */
++    unsigned start;                          /* play once this much is, bytes */
+     unsigned underruns;
+     int peak;                                /* loudest sample so far */
+     int len;                                 /* bytes in block[] */
+@@ -112,8 +113,12 @@ static size_t riscos_write(HWVoiceOut *hw, void *buf, size_t size)
+     }
+     q = queued(v);
+     if (v->playing && q == 0) {
+-        /* run dry: build up a little again before going on */
++        /*
++         * Run dry.  Build up all there's room for before going on: with a
++         * little, a slow computer would soon run dry again, and again.
++         */
+         play(v, false);
++        v->start = v->limit / BLOCK_BYTES * BLOCK_BYTES;
+         v->underruns++;
+     }
+     while (done < size && q + BLOCK_BYTES <= v->limit) {
+@@ -129,8 +134,9 @@ static size_t riscos_write(HWVoiceOut *hw, void *buf, size_t size)
+             q += BLOCK_BYTES;
+         }
+     }
+-    if (!v->playing && q >= 2 * BLOCK_BYTES) {
++    if (!v->playing && q >= v->start) {
+         play(v, true);
++        v->start = 2 * BLOCK_BYTES;
+     }
+     return done;
+ }
+@@ -148,6 +154,7 @@ static void riscos_enable_out(HWVoiceOut *hw, bool enable)
+     if (enable) {
+         if (queued(v) == 0) {
+             play(v, false);
++            v->start = 2 * BLOCK_BYTES;
+         }
+     } else {
+         /* the end of the sound: a part block goes out with silence after */
+@@ -188,6 +195,7 @@ static int riscos_init_out(HWVoiceOut *hw, struct audsettings *as,
+     }
+     v->limit = MAX((unsigned)((uint64_t)obt.freq * 4 * ms / 1000),
+                    3 * BLOCK_BYTES);
++    v->start = 2 * BLOCK_BYTES;
+     e = _swix(SharedSoundBuffer_OpenStream, _INR(0, 2) | _OUT(0), 2, "QEMU",
+               BLOCK_BYTES, &v->handle);
+     if (!e) {
