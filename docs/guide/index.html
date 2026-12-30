@@ -565,10 +565,12 @@ a { color:#1f5fa8; }
 <tr><td>The mouse button</td><td>Select. Adjust does nothing useful in most programs: hold <b>Ctrl</b> and click Select for a Mac's own menus</td></tr>
 <tr><td>Eject a CD</td><td>Drag its icon to the Trash inside the Mac, then choose another from the window's menu or drop it on the window. While the Mac is using a disc, QEMU won't change it.</td></tr>
 <tr><td>A floppy</td><td>There's no floppy drive. Put a floppy's image in the CD drive.</td></tr>
-<tr><td>Switch off</td><td><b>Special</b>, then <b>Shut Down</b>. QEMU closes by itself. <b>Restart</b> works too.</td></tr>
+<tr><td>Switch off</td><td><b>Special</b>, then <b>Shut Down</b>. QEMU closes by itself. <b>Restart</b> works too. If either does nothing, see the tip below.</td></tr>
 </table>
 
 <div class="box warn"><b class="label">WARNING</b>Always use Shut Down. If you don't, Mac OS checks the whole disc the next time it starts.</div>
+
+<div class="box tip"><b class="label">TIP</b>Turn Software Update off: open its control panel and untick <b>Update software automatically</b>. Once a week it asks Apple's server, which now sends it to a secure page that Mac OS 9 can't open. It then never quits, and Restart and Shut Down do nothing. If that has happened, choose <b>Reset...</b> on QEMU's menu.</div>
 
 <h4>3D games: RISC3D GFX</h4>
 

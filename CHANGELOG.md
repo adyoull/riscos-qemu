@@ -27,6 +27,10 @@ Age of Empires II's gain is all from 88. The start-ups were timed once each.
 
 - **A Mac could stop at a black screen after Restart** (91). If its keyboard or mouse had something to say at that very moment, the Mac was told so for ever after. It's a fault in QEMU's own interrupt controller, and beta 3 has it too.
 
+### Known problems
+
+- **Restart and Shut Down can do nothing in Mac OS 9 after its weekly Software Update check.** This isn't QEMU's doing. Apple's server now sends the check to a secure page that Mac OS 9 can't open, and Software Update then never quits. In the Software Update control panel, untick "Update software automatically". If it has happened already, use Reset on QEMU's menu.
+
 ### For testing
 
 - `tests/openpic-reset.py` for 91, and `tests/ppc-pixels` for 88. The second needs a piece of your own Mac OS.
