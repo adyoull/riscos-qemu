@@ -4,12 +4,12 @@
 
 ![Windows 95 in a window](docs/guide/images/windows95.png)
 
-**Status: 10.2.0-riscos1 beta 3.** Tried on a Raspberry Pi 4 and an ARMX6, mostly with Windows 95 and Mac OS 9.2.1.
+**Status: 10.2.0-riscos1 beta 4.** Tried on a Raspberry Pi 4 and an ARMX6, mostly with Windows 95 and Mac OS 9.2.1.
 
 ## What it does
 
 - **PCs from a 486 to a Pentium III,** as many as you like, set up in a Choices window.
-- **Power Macs,** with a G3 or a G4, for Mac OS 9. New in beta 3.
+- **Power Macs,** with a G3 or a G4, for Mac OS 9.
 - **Windows 95 unchanged:** no "Windows protection error" on a fast processor, and no patch needed.
 - **Uses the other cores:** with [MWC](https://github.com/adyoull/riscos-mwc) the emulated computer runs beside the desktop. It works on one core too.
 - **Graphics** through [RISC3D](https://github.com/adyoull/riscos-risc3d), and a graphics card of our own for 3D games, RISC3D GFX. Its drivers are supplied: Direct3D for Windows 95, and OpenGL and QuickDraw 3D for Mac OS 9. There's an emulated 3dfx Voodoo card too.
@@ -19,7 +19,7 @@ No operating system is supplied: you need your own.
 
 ## Speed
 
-Windows 95, with MWC 1.24 and RISC3D. Games are in frames a second. The figures are beta 2's, but for the 3dfx card and RISC3D GFX; beta 3 is the same or a little faster.
+Windows 95, with MWC 1.24 and RISC3D. Games are in frames a second. The figures are beta 2's, but for the 3dfx card and RISC3D GFX; later betas are the same or a little faster.
 
 | | Raspberry Pi 4 | ARMX6 |
 |---|---|---|
@@ -27,16 +27,16 @@ Windows 95, with MWC 1.24 and RISC3D. Games are in frames a second. The figures 
 | Age of Empires, battle, 800x600 | 48-65 | 5-9 |
 | Age of Empires II, town, 1024x768 | 39-47 | 5 |
 | Populous: The Beginning, 640x480 | 27 | 4-5 |
-| Populous, Direct3D on RISC3D GFX, new in beta 3 | 27-28 | 4 |
+| Populous, Direct3D on RISC3D GFX | 27-28 | 4 |
 | Populous, Direct3D on the 3dfx card | 20 | 3 |
 
 Mac OS 9.2.1 on a G3 with 256 MB:
 
 | | Raspberry Pi 4 | ARMX6 |
 |---|---|---|
-| Finished desktop | about 2 minutes | 6 to 10 minutes |
+| Finished desktop | about 2 minutes | about 5 minutes |
 | Quake III Arena demo, its timed demo, 640x480 | 20 | not tried |
-| Age of Empires II Gold, 800x600 | 12-21 | not tried |
+| Age of Empires II Gold, the first town, 800x600 | 34-38 | not tried |
 
 ## Requirements
 
@@ -69,7 +69,7 @@ They're in `!QEMU` already, and go in the drive by themselves when you choose th
 
 | | |
 |---|---|
-| `patches/` | the port: 91 patches on QEMU v10.2.0 |
+| `patches/` | the port: 92 patches on QEMU v10.2.0 |
 | `app/!QEMU` | the application, without its three programs and the guide |
 | `docs/guide/` | the user guide; `art/guide.py` makes it |
 | `windows/risc3d-gfx/` | the RISC3D GFX card's Windows driver |

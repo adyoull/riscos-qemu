@@ -52,7 +52,7 @@ a { color:#1f5fa8; }
 <h1>QEMU User Guide</h1>
 <p>A PC or a Power Mac in a window on RISC OS</p>
 <p>Start here if you've never used an emulator. If you have, the Technical Stuff boxes and Chapter 18 are for you.</p>
-<span class="badge">QEMU 10.2.0 beta 3</span>
+<span class="badge">QEMU 10.2.0 beta 4</span>
 </div>
 </header>
 <main>
@@ -80,7 +80,7 @@ a { color:#1f5fa8; }
 <p>QEMU lets your RISC OS computer be a PC or a Power Mac as well. Windows 95, Mac OS 9 and the games and programs of their time run in a window on your desktop, beside everything else.</p>
 <p>You don't need to know how they work inside. If you can drag a file and follow a set-up program, you can use it.</p><h4>About this guide</h4><p>The guide comes with QEMU: choose <b>User guide</b> from the menu on its icon bar icon, and it opens in your web browser. The file is <code>!QEMU.Guide.index/html</code>, if you'd rather open it yourself.</p>
 <p>You don't need to read it in order. If you already have a disc image with Windows on it, read <a href="#ch3">Chapter 3</a> and then go to <a href="#ch5">Chapter 5</a>.</p>
-<p>Most of the pictures are of QEMU on a Raspberry Pi 4 and an ARMX6.</p><h4>This is a beta</h4><p>This is the third public version, beta 3. It has mostly been used with Windows 95, and with Mac OS 9.2.1, on those two machines. Where something hasn't been tried, this guide says so.</p><h4>What we assume you know</h4><p>The three mouse buttons (<b>Select</b> on the left, <b>Menu</b> in the middle, <b>Adjust</b> on the right), how to drag files, and that you have your own copy of the system you want to run.</p><h4>The boxes in this guide</h4><div class="box tip"><b class="label">TIP</b>A quicker or easier way to do something.</div><div class="box rem"><b class="label">REMEMBER</b>Worth keeping in mind.</div><div class="box warn"><b class="label">WARNING</b>Get this wrong and you could lose work.</div><div class="box tech"><b class="label">TECHNICAL STUFF</b>How it works underneath. You can skip these.</div><div class="box try"><b class="label">TRY IT</b>A short exercise to do as you read.</div>
+<p>Most of the pictures are of QEMU on a Raspberry Pi 4 and an ARMX6.</p><h4>This is a beta</h4><p>This is the fourth public version, beta 4. It has mostly been used with Windows 95, and with Mac OS 9.2.1, on those two machines. Where something hasn't been tried, this guide says so.</p><h4>What we assume you know</h4><p>The three mouse buttons (<b>Select</b> on the left, <b>Menu</b> in the middle, <b>Adjust</b> on the right), how to drag files, and that you have your own copy of the system you want to run.</p><h4>The boxes in this guide</h4><div class="box tip"><b class="label">TIP</b>A quicker or easier way to do something.</div><div class="box rem"><b class="label">REMEMBER</b>Worth keeping in mind.</div><div class="box warn"><b class="label">WARNING</b>Get this wrong and you could lose work.</div><div class="box tech"><b class="label">TECHNICAL STUFF</b>How it works underneath. You can skip these.</div><div class="box try"><b class="label">TRY IT</b>A short exercise to do as you read.</div>
 
 <h2 class="part" id="part1">Part I: Getting Started<small>What QEMU does, installing it, and its Choices window</small></h2>
 
@@ -121,7 +121,7 @@ a { color:#1f5fa8; }
 <h4>Installing</h4>
 
 <ol class="steps">
-<li>Unzip <code>QEMU-10.2.0-riscos1-beta3.zip</code> with SparkFS or another program that keeps RISC OS file types.</li>
+<li>Unzip <code>QEMU-10.2.0-riscos1-beta4.zip</code> with SparkFS or another program that keeps RISC OS file types.</li>
 <li>Drag <b>!QEMU</b> to wherever you keep your applications. If you have an older one, quit it first and replace it: your computers, their settings and their discs are kept.</li>
 <li>Install !SharedLibs and !MesaLibs with PackMan, if you haven't got them. Install !RISC3D and MWC too if you can: each has its own instructions.</li>
 </ol>
@@ -514,9 +514,9 @@ a { color:#1f5fa8; }
 
 <h3 class="chapter" id="ch12"><span>12</span> A Power Mac</h3>
 
-<p>Choose a PowerPC processor and the computer is a Power Mac, for Mac OS 9. It's new in this beta, and has been used with Mac OS 9.2.1. Mac OS isn't supplied: you need its CD, or an ISO of it.</p>
+<p>Choose a PowerPC processor and the computer is a Power Mac, for Mac OS 9. It has been used with Mac OS 9.2.1. Mac OS isn't supplied: you need its CD, or an ISO of it.</p>
 
-<div class="box rem"><b class="label">REMEMBER</b>A Mac is hard work for the machine. On a Raspberry Pi 4 it takes about two minutes to start. On the ARMX6 it takes six to ten, and is too slow to be of much use.</div>
+<div class="box rem"><b class="label">REMEMBER</b>A Mac is hard work for the machine. On a Raspberry Pi 4 it takes about two minutes to start. On the ARMX6 it takes about five, and is too slow to be of much use.</div>
 
 <h4>1. Set up the Mac</h4>
 
@@ -588,7 +588,7 @@ a { color:#1f5fa8; }
 <table>
 <tr><th>On a Raspberry Pi 4</th><th>Frames a second</th></tr>
 <tr><td>Quake III Arena demo, its own timed demo, 640x480</td><td>about 20</td></tr>
-<tr><td>Age of Empires II Gold, 800x600</td><td>12-21</td></tr>
+<tr><td>Age of Empires II Gold, 800x600</td><td>34-38 in the first town</td></tr>
 </table>
 
 <h4>What doesn't work yet</h4>
@@ -644,7 +644,7 @@ a { color:#1f5fa8; }
 <tr><td>Populous, village, 640x480</td><td>27</td><td>4-5</td></tr>
 <tr><td>The same, with RISC3D GFX</td><td>27-28</td><td>4</td></tr>
 <tr><td>The same, with the 3dfx card</td><td>20</td><td>3</td></tr>
-<tr><td>Mac OS 9.2.1 ready to use</td><td>about 2 minutes</td><td>6 to 10 minutes</td></tr>
+<tr><td>Mac OS 9.2.1 ready to use</td><td>about 2 minutes</td><td>about 5 minutes</td></tr>
 <tr><td>Quake III Arena demo in Mac OS 9, 640x480</td><td>about 20</td><td>not tried</td></tr>
 </table>
 
