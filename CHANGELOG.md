@@ -2,6 +2,33 @@
 
 All the changes made to QEMU 10.2.0 and its libraries for RISC OS. The numbers in brackets are the files in `patches/`: (21) is `0021-...patch`.
 
+## Since beta 3 (not released)
+
+### Faster: Power Macs
+
+- **Changing task keeps what's known about memory** (86). Mac OS 9 switches between two sets of memory settings thousands of times in a start-up, one with its ROM and its 68000 emulator in place and one without. Each switch used to forget over a thousand pages, and all of the emulator's translated code had to be found again. Each set now keeps its own.
+- **Loading and storing several registers at once** checks its address by a shorter way (87).
+- **Games that draw in 256 colours by themselves** (88). QuickDraw converts each picture to the screen's colours, even when they're the same, and that was about two thirds of all the work in Age of Empires II. QEMU knows that loop now and does each row itself, with NEON. Only Mac OS 9.2.1's loop is known. `QEMU$PPCPixels 0` turns it off.
+- **Reading and writing the other machine's memory** no longer calls a function for each word when the address is aligned (89). For PCs too.
+- **The table of known pages stays small** when it's only ever emptied in part (90). Without this, 86 was slower on an ARMX6.
+
+| | Beta 3 | Now |
+|---|---|---|
+| Pi 4, Age of Empires II, the town at the start, pictures a second | 25 | 36 |
+| Pi 4, Quake III's timed demo, frames a second | 19.8 | 20.2 |
+| Pi 4, Mac OS 9 to its complete desktop | 136 s | 119 s |
+| ARMX6, the same | 353 s | 278 s |
+
+Age of Empires II's gain is all from 88. The start-ups were timed once each.
+
+### Fixed
+
+- **A Mac could stop at a black screen after Restart** (91). If its keyboard or mouse had something to say at that very moment, the Mac was told so for ever after. It's a fault in QEMU's own interrupt controller, and beta 3 has it too.
+
+### For testing
+
+- `tests/openpic-reset.py` for 91, and `tests/ppc-pixels` for 88. The second needs a piece of your own Mac OS.
+
 ## 10.2.0-riscos1-beta3 (29 December 2026)
 
 Power Macs as well as PCs, a graphics card of our own for 3D games on both, two faults put right on RISC OS on Linux, much better sound in DOS programs, and an easier way to change discs. Your PCs, their settings and their discs carry on as they are: replace `!QEMU` with the new one.

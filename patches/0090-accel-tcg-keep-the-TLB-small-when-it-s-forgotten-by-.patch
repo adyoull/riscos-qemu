@@ -1,0 +1,84 @@
+From 39f7aac2975af252b35270de0aed64ec050cb737 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 13:16:08 +0000
+Subject: accel/tcg: keep the TLB small when it's forgotten by class
+
+Now that Mac OS 9 hardly ever empties the TLB, it grew, and each tlbie had
+1/32 of a very large table to look at.  On a Cortex-A9 that took a third of
+the Mac's time, and it waited for the screen's thread, which went through
+the table too.
+---
+ accel/tcg/cputlb.c     | 15 +++++++++++++--
+ accel/tcg/tlb-bounds.h |  6 ++++++
+ include/hw/core/cpu.h  |  2 ++
+ 3 files changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 8488225..f51010e 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -374,6 +374,10 @@ static void tlb_mmu_resize_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast,
+         new_size = MAX(ceil, 1 << CPU_TLB_DYN_MIN_BITS);
+     }
+ 
++    if (desc->by_class) {
++        new_size = MIN(new_size, 1 << CPU_TLB_CLASS_MAX_BITS);
++    }
++
+     if (new_size == old_size) {
+         if (window_expired) {
+             tlb_window_reset(desc, now, desc->n_used_entries);
+@@ -1034,15 +1038,22 @@ void tlb_flush_page_classes(CPUState *cpu, uint32_t classes)
+     assert_cpu_is_self(cpu);
+ 
+     qemu_spin_lock(&cpu->neg.tlb.c.lock);
++    if (unlikely(!cpu->neg.tlb.d[0].by_class)) {
++        for (int i = 0; i < NB_MMU_MODES; i++) {
++            cpu->neg.tlb.d[i].by_class = true;
++        }
++    }
+     for (MMUIdxMap work = cpu->neg.tlb.c.dirty; work; work &= work - 1) {
+         int midx = ctz32(work);
+         CPUTLBDesc *d = &cpu->neg.tlb.d[midx];
+         CPUTLBDescFast *f = cpu_tlb_fast(cpu, midx);
+         size_t n = tlb_n_entries(f);
+ 
+-        /* Only a whole flush can make the table larger. */
++        /* Only a whole flush can change the table's size. */
+         if (d->large_page_addr != (vaddr)-1 ||
+-            d->n_used_entries > n - n / 4) {
++            n > 1 << CPU_TLB_CLASS_MAX_BITS ||
++            (d->n_used_entries > n - n / 4 &&
++             n < 1 << CPU_TLB_CLASS_MAX_BITS)) {
+             tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
+             cpu->neg.tlb.c.dirty &= ~(1 << midx);
+             continue;
+diff --git a/accel/tcg/tlb-bounds.h b/accel/tcg/tlb-bounds.h
+index f83d9ac..24f7a76 100644
+--- a/accel/tcg/tlb-bounds.h
++++ b/accel/tcg/tlb-bounds.h
+@@ -9,5 +9,11 @@
+ #define CPU_TLB_DYN_MIN_BITS 6
+ #define CPU_TLB_DYN_MAX_BITS (32 - TARGET_PAGE_BITS)
+ #define CPU_TLB_DYN_DEFAULT_BITS 8
++/*
++ * With tlb_flush_page_classes() there are few whole flushes, so nothing makes
++ * the table smaller again, and each one looks at 1/32 of it. The processors
++ * that do that have 256 places at most.
++ */
++#define CPU_TLB_CLASS_MAX_BITS 10
+ 
+ #endif /* ACCEL_TCG_TLB_BOUNDS_H */
+diff --git a/include/hw/core/cpu.h b/include/hw/core/cpu.h
+index 6cfc8d7..91423af 100644
+--- a/include/hw/core/cpu.h
++++ b/include/hw/core/cpu.h
+@@ -305,6 +305,8 @@ typedef struct CPUTLBDesc {
+     /* maximum number of entries observed in the window */
+     size_t window_max_entries;
+     size_t n_used_entries;
++    /* Forgotten by class (tlb_flush_page_classes), so kept small. */
++    bool by_class;
+     /*
+      * A table that stays at one large size, where tlb_flush_changed() is
+      * used: the entries that may not be empty, and a bit for each of those.

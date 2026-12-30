@@ -1,0 +1,99 @@
+From 747daffe779bc50d0f77547affc640fa564a8afd Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 12:42:43 +0000
+Subject: bswap: look for an aligned address first
+
+Built without unaligned access, as for RISC OS, each ldl_be_p() and its like
+was a real call to memcpy() for four bytes: in the page table walk, lmw, the
+devices' registers, everywhere.  Nearly all the addresses are aligned.
+---
+ include/qemu/bswap.h | 33 +++++++++++++++++++++++++++++++++
+ 1 file changed, 33 insertions(+)
+
+diff --git a/include/qemu/bswap.h b/include/qemu/bswap.h
+index 39ba640..f0750e5 100644
+--- a/include/qemu/bswap.h
++++ b/include/qemu/bswap.h
+@@ -245,11 +245,38 @@ static inline void stb_p(void *ptr, uint8_t v)
+  * may intercept memcpy() in a way that defeats the compiler optimization,
+  * though, so we use __builtin_memcpy() to give ourselves the best chance
+  * of good performance.
++ *
++ * Without unaligned access (RISC OS has the alignment check on) the compiler
++ * makes a real call to memcpy() of each, for four bytes. Nearly all of these
++ * addresses are aligned, so look first.
+  */
++#if defined(__arm__) && !defined(__ARM_FEATURE_UNALIGNED)
++typedef uint16_t __attribute__((may_alias)) ldst_u16;
++typedef int16_t __attribute__((may_alias)) ldst_s16;
++typedef uint32_t __attribute__((may_alias)) ldst_u32;
++typedef uint64_t __attribute__((may_alias, aligned(4))) ldst_u64;
++#define LD_ALIGNED(ptr, type)                                           \
++    do {                                                                \
++        if (likely(!((uintptr_t)(ptr) & (__alignof__(type) - 1)))) {    \
++            return *(const type *)(ptr);                                \
++        }                                                               \
++    } while (0)
++#define ST_ALIGNED(ptr, type, v)                                        \
++    do {                                                                \
++        if (likely(!((uintptr_t)(ptr) & (__alignof__(type) - 1)))) {    \
++            *(type *)(ptr) = (v);                                       \
++            return;                                                     \
++        }                                                               \
++    } while (0)
++#else
++#define LD_ALIGNED(ptr, type)
++#define ST_ALIGNED(ptr, type, v)
++#endif
+ 
+ static inline int lduw_he_p(const void *ptr)
+ {
+     uint16_t r;
++    LD_ALIGNED(ptr, ldst_u16);
+     __builtin_memcpy(&r, ptr, sizeof(r));
+     return r;
+ }
+@@ -257,12 +284,14 @@ static inline int lduw_he_p(const void *ptr)
+ static inline int ldsw_he_p(const void *ptr)
+ {
+     int16_t r;
++    LD_ALIGNED(ptr, ldst_s16);
+     __builtin_memcpy(&r, ptr, sizeof(r));
+     return r;
+ }
+ 
+ static inline void stw_he_p(void *ptr, uint16_t v)
+ {
++    ST_ALIGNED(ptr, ldst_u16, v);
+     __builtin_memcpy(ptr, &v, sizeof(v));
+ }
+ 
+@@ -274,24 +303,28 @@ static inline void st24_he_p(void *ptr, uint32_t v)
+ static inline int ldl_he_p(const void *ptr)
+ {
+     int32_t r;
++    LD_ALIGNED(ptr, ldst_u32);
+     __builtin_memcpy(&r, ptr, sizeof(r));
+     return r;
+ }
+ 
+ static inline void stl_he_p(void *ptr, uint32_t v)
+ {
++    ST_ALIGNED(ptr, ldst_u32, v);
+     __builtin_memcpy(ptr, &v, sizeof(v));
+ }
+ 
+ static inline uint64_t ldq_he_p(const void *ptr)
+ {
+     uint64_t r;
++    LD_ALIGNED(ptr, ldst_u64);
+     __builtin_memcpy(&r, ptr, sizeof(r));
+     return r;
+ }
+ 
+ static inline void stq_he_p(void *ptr, uint64_t v)
+ {
++    ST_ALIGNED(ptr, ldst_u64, v);
+     __builtin_memcpy(ptr, &v, sizeof(v));
+ }
+ 

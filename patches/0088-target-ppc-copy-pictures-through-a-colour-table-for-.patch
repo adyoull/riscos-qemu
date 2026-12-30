@@ -1,0 +1,474 @@
+From bc8fe80ff12aa12b2828c3a8bf664f3b1a096895 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 12:17:05 +0000
+Subject: target/ppc: copy pictures through a colour table for Mac OS 9
+
+A game that draws in 256 colours itself and copies that to the screen
+spends most of its time in one small loop of QuickDraw's: 43 instructions
+for four pixels.  Know the loop by two checksums and do the row here.  Most
+colours usually stay as they are, all but three in Age of Empires II, so
+that's a copy with NEON.  QEMU$PPCPixels 0 turns it off.
+---
+ include/qemu/neon-loops.h |   4 +
+ target/ppc/helper.h       |   3 +
+ target/ppc/meson.build    |   1 +
+ target/ppc/pixels.c       | 246 ++++++++++++++++++++++++++++++++++++++
+ target/ppc/pixels.h       |  11 ++
+ target/ppc/translate.c    |  44 +++++++
+ util/neon-loops.c         |  30 +++++
+ 7 files changed, 339 insertions(+)
+ create mode 100644 target/ppc/pixels.c
+ create mode 100644 target/ppc/pixels.h
+
+diff --git a/include/qemu/neon-loops.h b/include/qemu/neon-loops.h
+index 3b17843..8a7a736 100644
+--- a/include/qemu/neon-loops.h
++++ b/include/qemu/neon-loops.h
+@@ -14,6 +14,10 @@ bool neon_loops(void);
+ /* n pixels, x8r8g8b8 to r5g6b5, the low bits dropped */
+ void neon_8888_to_565(uint16_t *d, const uint32_t *s, int n);
+ 
++/* Copies n bytes, a multiple of 4, but each from[i] becomes to[i]. 1 to 4 */
++void neon_copy_but(uint8_t *d, const uint8_t *s, int n, const uint8_t *from,
++                   const uint8_t *to, int changes);
++
+ /* Sound samples are pairs of int64_t (left, right), 32 bits of them used. */
+ void neon_s16_to_samples(int64_t *d, const int16_t *s, int pairs);
+ void neon_samples_to_s16(int16_t *d, const int64_t *s, int pairs);
+diff --git a/target/ppc/helper.h b/target/ppc/helper.h
+index 4820133..fe8feac 100644
+--- a/target/ppc/helper.h
++++ b/target/ppc/helper.h
+@@ -1,5 +1,8 @@
+ DEF_HELPER_FLAGS_1(ppc_lookup_tb_ptr, TCG_CALL_NO_WG_SE, cptr, env)
+ DEF_HELPER_2(ppc_check_jump, void, env, ptr)
++#if !defined(TARGET_PPC64) && !defined(CONFIG_USER_ONLY)
++DEF_HELPER_1(ppc_pixels, i32, env)
++#endif
+ DEF_HELPER_FLAGS_3(raise_exception_err, TCG_CALL_NO_WG, noreturn, env, i32, i32)
+ DEF_HELPER_FLAGS_2(raise_exception, TCG_CALL_NO_WG, noreturn, env, i32)
+ DEF_HELPER_FLAGS_4(TW, TCG_CALL_NO_WG, void, env, tl, tl, i32)
+diff --git a/target/ppc/meson.build b/target/ppc/meson.build
+index 41bfeb7..7dfc61f 100644
+--- a/target/ppc/meson.build
++++ b/target/ppc/meson.build
+@@ -45,6 +45,7 @@ ppc_system_ss.add(files(
+ ))
+ ppc_system_ss.add(when: 'CONFIG_TCG', if_true: files(
+   'mmu_helper.c',
++  'pixels.c',
+ ), if_false: files(
+   'tcg-stub.c',
+ ))
+diff --git a/target/ppc/pixels.c b/target/ppc/pixels.c
+new file mode 100644
+index 0000000..b5eceae
+--- /dev/null
++++ b/target/ppc/pixels.c
+@@ -0,0 +1,246 @@
++/*
++ * Mac OS 9's inner loop for copying a picture through a table of colours,
++ * done here instead of one emulated instruction at a time.
++ *
++ * QuickDraw does this for each long word of a row: take four 8-bit pixels
++ * apart, look each up in a table of 256 words, and put the results together.
++ * That's 43 PowerPC instructions, and a game that draws 256 colours itself
++ * and copies them to the screen can spend most of its time there.
++ *
++ * The translator knows the loop by its length and two checksums (none of it
++ * is here), and calls helper_ppc_pixels() at its top. That does as many long
++ * words as it can without a page fault, and leaves the registers as the loop
++ * would have. When something is out of the ordinary it does nothing, and the
++ * loop's own code runs.
++ *
++ * Copyright (C) 2026 Andrew Youll
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bswap.h"
++#include "cpu.h"
++#include "qemu/neon-loops.h"
++#include "exec/helper-proto.h"
++#include "exec/target_page.h"
++#include "accel/tcg/probe.h"
++#include "exec/tlb-flags.h"
++#include "pixels.h"
++
++#ifndef TARGET_PPC64
++
++/* Is the loop at @code, with @len bytes left on its page? */
++bool ppc_pixels_here(const void *code, unsigned len)
++{
++    uint32_t a = 0x811c9dc5, b = 5381;
++
++    if (HOST_BIG_ENDIAN || len < PPC_PIXELS_BYTES) {
++        return false;
++    }
++    for (int i = 0; i < PPC_PIXELS_BYTES; i += 4) {
++        uint32_t w = ldl_be_p(code + i);
++
++        a = (a ^ w) * 0x01000193;
++        b = b * 33 + w;
++    }
++    return a == 0x916d68d1 && b == 0x1d45da13;
++}
++
++static void *plain_ram(CPUPPCState *env, target_ulong addr, unsigned size,
++                       MMUAccessType type, int mmu_idx, uintptr_t ra)
++{
++    void *host;
++    int flags = probe_access_flags(env, addr, size, type, mmu_idx, true,
++                                   &host, ra);
++
++    if (likely(!flags)) {
++        return host;
++    }
++    /* Only the first write since something looked at the page? */
++    return flags == TLB_NOTDIRTY
++           ? probe_access(env, addr, size, type, mmu_idx, ra) : NULL;
++}
++
++static unsigned page_left(target_ulong addr)
++{
++    return -(addr | TARGET_PAGE_MASK);
++}
++
++#define TABLE_BYTES 1024                /* the wrong way round, all of it */
++
++/* The table can be on two pages, and they needn't be together in memory. */
++static const uint32_t *find_table(CPUPPCState *env, target_ulong addr,
++                                  uint32_t *copy, int mmu_idx, uintptr_t ra)
++{
++    unsigned left = page_left(addr);
++    const void *a, *b;
++
++    if (left >= TABLE_BYTES) {
++        return plain_ram(env, addr, TABLE_BYTES, MMU_DATA_LOAD, mmu_idx, ra);
++    }
++    a = plain_ram(env, addr, left, MMU_DATA_LOAD, mmu_idx, ra);
++    b = a ? plain_ram(env, addr + left, TABLE_BYTES - left, MMU_DATA_LOAD,
++                      mmu_idx, ra) : NULL;
++    if (!b || b == a + left) {
++        return b ? a : NULL;
++    }
++    memcpy(copy, a, left);
++    memcpy(copy + left / 4, b, TABLE_BYTES - left);
++    return copy;
++}
++
++/*
++ * Mostly a colour stays as it is, all but the odd second white or black.
++ * Says how many change, and which to what, or -1 for more than MAX_CHANGES.
++ */
++#define MAX_CHANGES 4
++
++static int find_changes(const uint32_t *t, uint8_t *from, uint8_t *to)
++{
++    int n = 0;
++
++    for (int i = 0; i < 256; i++) {
++        if (t[i] != (uint32_t)i << 24) {
++            if (n == MAX_CHANGES || (t[i] & 0xffffff)) {
++                return -1;
++            }
++            from[n] = i;
++            to[n++] = t[i] >> 24;
++        }
++    }
++    return n;
++}
++
++/* Four pixels, as the bytes of the result are in memory */
++static uint32_t look_up(const uint32_t *t, uint32_t w)
++{
++    return t[w >> 24] >> 24 | t[w >> 16 & 0xff] >> 16 |
++           t[w >> 8 & 0xff] >> 8 | t[w & 0xff];
++}
++
++static uint32_t cr_of(CPUPPCState *env, int32_t v)
++{
++    return (v < 0 ? CRF_LT : v > 0 ? CRF_GT : CRF_EQ) | (env->so ? CRF_SO : 0);
++}
++
++/*
++ * At the top of the loop:
++ *   r9 the long word, r30 the one before, r8 what that gave; r3 the next one's
++ *   address, r6 where the result goes; r31 how many more there are after this;
++ *   r5 which bits to change, r29 which for the last; r11 the table;
++ *   r4 pixels in a long word, less one; r12 bits in one, r10 32 less that.
++ * Returns 0: nothing done, 1: go on at the top, 2: the row is done.
++ */
++uint32_t helper_ppc_pixels(CPUPPCState *env)
++{
++    uintptr_t ra = GETPC();
++    int mmu_idx = ppc_env_mmu_index(env, false);
++    target_ulong *r = env->gpr;
++    target_ulong src = r[3], dst = r[6], table = r[11];
++    uint32_t w = r[9], prev = r[30], out = r[8], mask = r[5], r0 = r[0];
++    int32_t more = r[31];
++    unsigned n, i;
++    const uint32_t *s, *t;
++    uint32_t copy[TABLE_BYTES / 4];
++    uint32_t *d;
++    int changes = -1;
++    uint8_t from[MAX_CHANGES], to[MAX_CHANGES];
++
++    if (r[4] != 3 || r[12] != 8 || r[10] != 24 ||
++        more < 0 || more > 0x7fff || ((src | dst | table) & 3) ||
++        FIELD_EX64(env->msr, MSR, LE)) {
++        return 0;
++    }
++    n = MIN(more + 1, MIN(page_left(src), page_left(dst)) / 4);
++    t = find_table(env, table, copy, mmu_idx, ra);
++    s = t ? plain_ram(env, src, n * 4, MMU_DATA_LOAD, mmu_idx, ra) : NULL;
++    d = s ? plain_ram(env, dst, n * 4, MMU_DATA_STORE, mmu_idx, ra) : NULL;
++    if (!d) {
++        return 0;
++    }
++
++    /* Worth finding out for a longish piece that isn't copied onto itself */
++    if (n >= 32 && (d + n <= s || s + n <= d)) {
++        changes = find_changes(t, from, to);
++        if (changes > 0 && !neon_loops()) {
++            changes = -1;
++        }
++    }
++
++    for (i = 0; i < n; i++) {
++        if (w != prev) {
++            uint32_t le = look_up(t, w);
++
++            prev = w;
++            out = bswap32(le);
++            r0 = (w & 0xff) * 4;
++            env->ctr = 0;
++            if (likely(mask == UINT32_MAX)) {
++                *d = le;
++                goto stored;
++            }
++        }
++        if (mask == UINT32_MAX) {
++            *d = bswap32(out);
++        } else {
++            uint32_t v = (bswap32(*d) & ~mask) | (out & mask);
++
++            *d = bswap32(v);
++            r0 = v;
++        }
++    stored:
++        d++;
++        if (changes >= 0) {
++            /* All that have no mask, short of the last here */
++            int k = MIN((int)(n - i) - 2, more - 1);
++
++            if (k > 0 && out == bswap32(look_up(t, prev))) {
++#ifdef __arm__
++                if (changes) {
++                    neon_copy_but((uint8_t *)d, (const uint8_t *)s, k * 4,
++                                  from, to, changes);
++                } else
++#endif
++                {
++                    memcpy(d, s, k * 4);
++                }
++                for (int j = k; j-- > 0; ) {
++                    if (s[j] != bswap32(prev)) {
++                        prev = bswap32(s[k - 1]);
++                        out = bswap32(d[k - 1]);
++                        r0 = (prev & 0xff) * 4;
++                        env->ctr = 0;
++                        break;
++                    }
++                }
++                s += k;
++                d += k;
++                i += k;
++                more -= k;
++                mask = UINT32_MAX;
++            }
++            changes = -1;
++        }
++        if (i < n - 1) {
++            w = bswap32(*s++);
++            mask = more == 1 ? r[29] : UINT32_MAX;
++            more--;
++        }
++    }
++
++    env->crf[6] = (mask == UINT32_MAX ? CRF_EQ : CRF_LT)
++                  | (env->so ? CRF_SO : 0);
++    r[0] = r0;
++    r[8] = out;
++    r[30] = prev;
++    r[9] = bswap32(*s);
++    r[3] = src + n * 4;
++    r[6] = dst + n * 4;
++    r[5] = more == 1 ? r[29] : UINT32_MAX;
++    r[7] = more - 1;
++    r[31] = (int16_t)(more - 1);
++    env->crf[0] = cr_of(env, r[31]);
++    return (int32_t)r[31] < 0 ? 2 : 1;
++}
++
++#endif /* !TARGET_PPC64 */
+diff --git a/target/ppc/pixels.h b/target/ppc/pixels.h
+new file mode 100644
+index 0000000..d470a53
+--- /dev/null
++++ b/target/ppc/pixels.h
+@@ -0,0 +1,11 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef PPC_PIXELS_H
++#define PPC_PIXELS_H
++
++/* See pixels.c */
++#define PPC_PIXELS_FIRST 0x38e0ffff     /* li r7,-1 */
++#define PPC_PIXELS_BYTES 364
++
++bool ppc_pixels_here(const void *code, unsigned len);
++
++#endif
+diff --git a/target/ppc/translate.c b/target/ppc/translate.c
+index 1df5153..ced60c8 100644
+--- a/target/ppc/translate.c
++++ b/target/ppc/translate.c
+@@ -39,6 +39,7 @@
+ #include "../../accel/tcg/tb-hash.h"
+ #include "qemu/atomic128.h"
+ #include "spr_common.h"
++#include "pixels.h"
+ #include "power8-pmu.h"
+ 
+ #include "qemu/qemu-print.h"
+@@ -97,6 +98,7 @@ static TCGv gen_get_fpscr(void)
+ }
+ static TCGv_i32 cpu_access_type;
+ 
++static bool pixels_on;                  /* see pixels.c */
+ static bool fast_jump_on = true, fast_jump_check;
+ #ifdef PPC_SHORT
+ /* Shorter code for what's done most (QEMU$PPCShort: the sum of these) */
+@@ -201,6 +203,8 @@ void ppc_translate_init(void)
+     if (e && !atoi(e)) {
+         fast_jump_on = false;
+     }
++    e = qemu_setting("PPCPixels");
++    pixels_on = !(e && !atoi(e));
+     e = qemu_setting("JumpCheck");
+     fast_jump_check = e && atoi(e);
+     ppc_translate_regs();
+@@ -229,6 +233,7 @@ struct DisasContext {
+     bool pr, hv, dr, le_mode;
+     bool lazy_tlb_flush;
+     bool fast_jump;                     /* see gen_fast_jump */
++    bool pixels;                        /* see gen_pixels */
+ #ifdef PPC_FP_FAST
+     bool fp_fast;                       /* see ppc_fp_fast() */
+     TCGv_vec fp_due;                    /* for fp_last, not stored yet */
+@@ -6765,6 +6770,7 @@ static void ppc_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
+     ctx->fp_fast = (hflags >> HFLAGS_FPFAST) & 1;
+     ctx->fp_due = NULL;
+ #endif
++    ctx->pixels = false;
+     ctx->fast_jump = fast_jump_on && tb_cflags(ctx->base.tb) == cs->tcg_cflags;
+     ctx->spr_cb = env->spr_cb;
+     ctx->pr = (hflags >> HFLAGS_PR) & 1;
+@@ -6846,6 +6852,33 @@ static bool is_prefix_insn(DisasContext *ctx, uint32_t insn)
+     return opc1(insn) == 1;
+ }
+ 
++#if !defined(TARGET_PPC64) && !defined(CONFIG_USER_ONLY)
++/* If this is the loop that pixels.c knows, let it try first. */
++static void gen_pixels(DisasContext *ctx)
++{
++    vaddr pc = ctx->base.pc_first;
++    TCGLabel *own;
++    TCGv_i32 done;
++
++    if (!pixels_on || ctx->singlestep_enabled || !ctx->base.host_addr[0] ||
++        (tb_cflags(ctx->base.tb) & (CF_USE_ICOUNT | CF_NO_GOTO_PTR)) ||
++        !ppc_pixels_here(ctx->base.host_addr[0], -(pc | TARGET_PAGE_MASK))) {
++        return;
++    }
++    ctx->pixels = true;
++    ctx->base.only_forward = false;     /* it may go on at the top */
++    own = gen_new_label();
++    done = tcg_temp_new_i32();
++    gen_helper_ppc_pixels(done, tcg_env);
++    tcg_gen_brcondi_i32(TCG_COND_EQ, done, 0, own);
++    tcg_gen_movcond_i32(TCG_COND_EQ, cpu_nip, done, tcg_constant_i32(1),
++                        tcg_constant_i32(pc),
++                        tcg_constant_i32(pc + PPC_PIXELS_BYTES));
++    gen_lookup_and_goto_ptr(ctx);
++    gen_set_label(own);
++}
++#endif
++
+ static void ppc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
+ {
+     DisasContext *ctx = container_of(dcbase, DisasContext, base);
+@@ -6862,6 +6895,11 @@ static void ppc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
+     ctx->cia = pc = ctx->base.pc_next;
+     insn = translator_ldl_swap(env, dcbase, pc, need_byteswap(ctx));
+     ctx->base.pc_next = pc += 4;
++#if !defined(TARGET_PPC64) && !defined(CONFIG_USER_ONLY)
++    if (insn == PPC_PIXELS_FIRST && ctx->cia == ctx->base.pc_first) {
++        gen_pixels(ctx);
++    }
++#endif
+ 
+     if (!is_prefix_insn(ctx, insn)) {
+         ctx->opcode = insn;
+@@ -6995,4 +7033,10 @@ void ppc_translate_code(CPUState *cs, TranslationBlock *tb,
+     DisasContext ctx;
+ 
+     translator_loop(cs, tb, max_insns, pc, host_pc, &ppc_tr_ops, &ctx.base);
++#if !defined(TARGET_PPC64) && !defined(CONFIG_USER_ONLY)
++    if (ctx.pixels && tb->size < PPC_PIXELS_BYTES) {
++        /* A change to any of the loop must end this block. */
++        tb->size = PPC_PIXELS_BYTES;
++    }
++#endif
+ }
+diff --git a/util/neon-loops.c b/util/neon-loops.c
+index 97b9f8b..012b849 100644
+--- a/util/neon-loops.c
++++ b/util/neon-loops.c
+@@ -48,6 +48,36 @@ void neon_8888_to_565(uint16_t *d, const uint32_t *s, int n)
+     }
+ }
+ 
++/* A place not needed is a change of the first kind again. */
++void neon_copy_but(uint8_t *d, const uint8_t *s, int n, const uint8_t *from,
++                   const uint8_t *to, int changes)
++{
++    int b = changes > 1, c = changes > 2 ? 2 : 0, e = changes > 3 ? 3 : 0;
++    uint8x16_t f0 = vdupq_n_u8(from[0]), t0 = vdupq_n_u8(to[0]);
++    uint8x16_t f1 = vdupq_n_u8(from[b]), t1 = vdupq_n_u8(to[b]);
++    uint8x16_t f2 = vdupq_n_u8(from[c]), t2 = vdupq_n_u8(to[c]);
++    uint8x16_t f3 = vdupq_n_u8(from[e]), t3 = vdupq_n_u8(to[e]);
++
++    for (; n >= 16; n -= 16, d += 16, s += 16) {
++        uint8x16_t v = vld1q_u8(s), r;
++
++        __builtin_prefetch(s + 128);
++        r = vbslq_u8(vceqq_u8(v, f0), t0, v);
++        r = vbslq_u8(vceqq_u8(v, f1), t1, r);
++        r = vbslq_u8(vceqq_u8(v, f2), t2, r);
++        r = vbslq_u8(vceqq_u8(v, f3), t3, r);
++        vst1q_u8(d, r);
++    }
++    for (; n > 0; n--, d++, s++) {
++        *d = *s;
++        for (int i = 0; i < changes; i++) {
++            if (*s == from[i]) {
++                *d = to[i];
++            }
++        }
++    }
++}
++
+ void neon_s16_to_samples(int64_t *d, const int16_t *s, int pairs)
+ {
+     for (; pairs >= 2; pairs -= 2, d += 4, s += 4) {

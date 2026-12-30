@@ -1,0 +1,321 @@
+From b2667a28f785c487e3a0b6c1d7536e9cfce8a6fc Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 11:45:27 +0000
+Subject: target/ppc: keep the TLB's entries for two address spaces
+
+Mac OS 9 changes the segment registers and two BATs, those for the ROM and
+the 68K emulator, each time it goes to some of its tasks and back.  It's
+nearly always the same two address spaces, thousands of times in a start-up,
+and each change dropped 1280 pages one by one, then the rest of the TLB, and
+the blocks found through them.  32-bit processors have no hypervisor, so
+those MMU indexes can hold the other space's entries.
+
+A start-up, PC build: 26 million page flushes and 22000 whole ones before,
+none and 82 after; 4.5 million TLB fills, now 0.5 million; 31 million searches
+for a block, now 4.6 million.
+---
+ target/ppc/cpu.h         | 35 +++++++++++++---
+ target/ppc/cpu_init.c    |  4 +-
+ target/ppc/helper_regs.c | 13 ++++--
+ target/ppc/helper_regs.h |  2 +-
+ target/ppc/machine.c     |  4 +-
+ target/ppc/mmu_helper.c  | 91 ++++++++++++++++++++++++++++++++--------
+ 6 files changed, 117 insertions(+), 32 deletions(-)
+
+diff --git a/target/ppc/cpu.h b/target/ppc/cpu.h
+index e15fceb..136f9e1 100644
+--- a/target/ppc/cpu.h
++++ b/target/ppc/cpu.h
+@@ -1287,6 +1287,12 @@ DEXCR_ASPECT(PHIE, 6)
+ #define BHRB_MAX_NUM_ENTRIES_LOG2 (5)
+ #define BHRB_MAX_NUM_ENTRIES      (1 << BHRB_MAX_NUM_ENTRIES_LOG2)
+ 
++typedef struct PPCSpace {
++    target_ulong dbat[2][8];
++    target_ulong ibat[2][8];
++    target_ulong sr[32];
++} PPCSpace;
++
+ struct CPUArchState {
+     /* Most commonly used resources during translated code execution first */
+     target_ulong gpr[32];  /* general purpose registers */
+@@ -1347,12 +1353,14 @@ struct CPUArchState {
+     target_ulong DBAT[2][8];
+     target_ulong IBAT[2][8];
+     /*
+-     * What the BATs were when the TLB's entries were made, if bats_changed:
+-     * changes made with translation off wait until it's turned on again.
++     * What the BATs and segment registers were when the entries in each bank
++     * of the TLB were made: see ppc_change_space(). Changes made with
++     * translation off wait until it's turned on again: space_changed says
++     * that there may be some.
+      */
+-    target_ulong DBAT_tlb[2][8];
+-    target_ulong IBAT_tlb[2][8];
+-    bool bats_changed;
++    PPCSpace space[2];
++    int space_bank;             /* the one in use; 0 without ppc_has_banks() */
++    bool space_changed;
+     /* PowerPC TLB registers (for 4xx, e500 and 60x software driven TLBs) */
+     int32_t nb_tlb;  /* Total number of TLB */
+     int tlb_per_way; /* Speed-up helper: used to avoid divisions at run time */
+@@ -1762,6 +1770,23 @@ int ppc_dcr_write(ppc_dcr_t *dcr_env, int dcrn, uint32_t val);
+ 
+ /* MMU modes definitions */
+ #define MMU_USER_IDX 0
++/* 32-bit processors with no hypervisor have MMU indexes left over */
++static inline bool ppc_has_banks(const CPUPPCState *env)
++{
++    return env->mmu_model == POWERPC_MMU_32B && !env->has_hv_mode;
++}
++
++/* Both banks of the TLB are empty */
++static inline void ppc_init_space(CPUPPCState *env)
++{
++    memcpy(env->space[0].ibat, env->IBAT, sizeof(env->IBAT));
++    memcpy(env->space[0].dbat, env->DBAT, sizeof(env->DBAT));
++    memcpy(env->space[0].sr, env->sr, sizeof(env->sr));
++    env->space[1] = env->space[0];
++    env->space_bank = 0;
++    env->space_changed = false;
++}
++
+ static inline int ppc_env_mmu_index(CPUPPCState *env, bool ifetch)
+ {
+ #ifdef CONFIG_USER_ONLY
+diff --git a/target/ppc/cpu_init.c b/target/ppc/cpu_init.c
+index d207b34..4724668 100644
+--- a/target/ppc/cpu_init.c
++++ b/target/ppc/cpu_init.c
+@@ -7292,9 +7292,7 @@ static void ppc_cpu_reset_hold(Object *obj, ResetType type)
+        the last system left in them would send it somewhere else */
+     memset(env->IBAT, 0, sizeof(env->IBAT));
+     memset(env->DBAT, 0, sizeof(env->DBAT));
+-    memset(env->IBAT_tlb, 0, sizeof(env->IBAT_tlb));
+-    memset(env->DBAT_tlb, 0, sizeof(env->DBAT_tlb));
+-    env->bats_changed = false;
++    ppc_init_space(env);
+ 
+     if (tcg_enabled()) {
+         cpu_breakpoint_remove_all(cs, BP_CPU);
+diff --git a/target/ppc/helper_regs.c b/target/ppc/helper_regs.c
+index 6a47d5f..f1d8c16 100644
+--- a/target/ppc/helper_regs.c
++++ b/target/ppc/helper_regs.c
+@@ -235,6 +235,11 @@ static uint32_t hreg_compute_hflags_value(CPUPPCState *env)
+         immu_idx = dmmu_idx;
+         immu_idx |= msr & (1 << MSR_IR) ? 0 : 2;
+         dmmu_idx |= msr & (1 << MSR_DR) ? 0 : 2;
++        if (env->space_bank) {
++            /* No hypervisor: 4 and 5 are 0 and 1 of the other space */
++            immu_idx |= msr & (1 << MSR_IR) ? 4 : 0;
++            dmmu_idx |= msr & (1 << MSR_DR) ? 4 : 0;
++        }
+     }
+     hflags |= immu_idx << HFLAGS_IMMU_IDX;
+     hflags |= dmmu_idx << HFLAGS_DMMU_IDX;
+@@ -356,12 +361,14 @@ int hreg_store_msr(CPUPPCState *env, target_ulong value, int alter_hv)
+     }
+ #endif
+     env->msr = value;
+-    hreg_compute_hflags(env);
+ #if !defined(CONFIG_USER_ONLY)
+-    if (unlikely(env->bats_changed) &&
++    if (unlikely(env->space_changed) &&
+         (value & (R_MSR_IR_MASK | R_MSR_DR_MASK))) {
+-        ppc_flush_changed_bats(env);
++        ppc_change_space(env);
+     }
++#endif
++    hreg_compute_hflags(env);
++#if !defined(CONFIG_USER_ONLY)
+     ppc_maybe_interrupt(env);
+ 
+     if (unlikely(FIELD_EX64(env->msr, MSR, POW))) {
+diff --git a/target/ppc/helper_regs.h b/target/ppc/helper_regs.h
+index 01709ea..3951734 100644
+--- a/target/ppc/helper_regs.h
++++ b/target/ppc/helper_regs.h
+@@ -32,7 +32,7 @@ int hreg_store_msr(CPUPPCState *env, target_ulong value, int alter_hv);
+ static inline void check_tlb_flush(CPUPPCState *env, bool global) { }
+ #else
+ void check_tlb_flush(CPUPPCState *env, bool global);
+-void ppc_flush_changed_bats(CPUPPCState *env);
++void ppc_change_space(CPUPPCState *env);
+ #endif
+ 
+ #endif /* HELPER_REGS_H */
+diff --git a/target/ppc/machine.c b/target/ppc/machine.c
+index 5094059..d32fcf0 100644
+--- a/target/ppc/machine.c
++++ b/target/ppc/machine.c
+@@ -258,9 +258,7 @@ static int cpu_post_load(void *opaque, int version_id)
+         env->IBAT[1][i + 4] = env->spr[SPR_IBAT4U + 2 * i + 1];
+     }
+     /* the TLB is empty */
+-    memcpy(env->IBAT_tlb, env->IBAT, sizeof(env->IBAT));
+-    memcpy(env->DBAT_tlb, env->DBAT, sizeof(env->DBAT));
+-    env->bats_changed = false;
++    ppc_init_space(env);
+ 
+     if (!cpu->vhyp) {
+         ppc_store_sdr1(env, env->spr[SPR_SDR1]);
+diff --git a/target/ppc/mmu_helper.c b/target/ppc/mmu_helper.c
+index 609a41b..6a56a5a 100644
+--- a/target/ppc/mmu_helper.c
++++ b/target/ppc/mmu_helper.c
+@@ -152,9 +152,10 @@ static void booke206_flush_tlb(CPUPPCState *env, int flags,
+ #else
+ #define BAT_MMUIDX 0x03
+ #endif
++#define BANK_MMUIDX 0x03                 /* bank 0; bank 1 is 4 further on */
+ 
+ static inline void do_invalidate_BAT(CPUPPCState *env, target_ulong BATu,
+-                                     target_ulong mask)
++                                     target_ulong mask, MMUIdxMap idxmap)
+ {
+     CPUState *cs = env_cpu(env);
+     target_ulong base, end, page;
+@@ -172,7 +173,7 @@ static inline void do_invalidate_BAT(CPUPPCState *env, target_ulong BATu,
+                   " to " TARGET_FMT_lx " (" TARGET_FMT_lx ")\n",
+                   base, end, mask);
+     for (page = base; page != end; page += TARGET_PAGE_SIZE) {
+-        tlb_flush_page_by_mmuidx(cs, page, BAT_MMUIDX);
++        tlb_flush_page_by_mmuidx(cs, page, idxmap);
+     }
+     qemu_log_mask(CPU_LOG_MMU, "Flush done\n");
+ }
+@@ -187,11 +188,11 @@ static inline void dump_store_bat(CPUPPCState *env, char ID, int ul, int nr,
+ }
+ 
+ /* The pages that a BAT covers, if it's valid in either mode */
+-static void flush_bat(CPUPPCState *env, target_ulong batu)
++static void flush_bat(CPUPPCState *env, target_ulong batu, MMUIdxMap idxmap)
+ {
+ #if !defined(FLUSH_ALL_TLBS)
+     if (batu & (BATU32_VS | BATU32_VP)) {
+-        do_invalidate_BAT(env, batu, (batu << 15) & 0x0FFE0000UL);
++        do_invalidate_BAT(env, batu, (batu << 15) & 0x0FFE0000UL, idxmap);
+     }
+ #else
+     tlb_flush(env_cpu(env));
+@@ -199,15 +200,15 @@ static void flush_bat(CPUPPCState *env, target_ulong batu)
+ }
+ 
+ static void flush_changed_bats(CPUPPCState *env, target_ulong bat[2][8],
+-                               target_ulong tlb[2][8])
++                               target_ulong tlb[2][8], MMUIdxMap idxmap)
+ {
+     int i;
+ 
+     for (i = 0; i < env->nb_BATs && i < 8; i++) {
+         if (bat[0][i] != tlb[0][i] || bat[1][i] != tlb[1][i]) {
+-            flush_bat(env, tlb[0][i]);
++            flush_bat(env, tlb[0][i], idxmap);
+             if (bat[0][i] != tlb[0][i]) {
+-                flush_bat(env, bat[0][i]);
++                flush_bat(env, bat[0][i], idxmap);
+             }
+             tlb[0][i] = bat[0][i];
+             tlb[1][i] = bat[1][i];
+@@ -215,17 +216,65 @@ static void flush_changed_bats(CPUPPCState *env, target_ulong bat[2][8],
+     }
+ }
+ 
++/* The indexes of the bank in use, when translation is on */
++static MMUIdxMap bank_mmuidx(CPUPPCState *env)
++{
++    return ppc_has_banks(env) ? BANK_MMUIDX << (env->space_bank * 4)
++                              : BAT_MMUIDX;
++}
++
++static bool space_same(CPUPPCState *env, const PPCSpace *s)
++{
++    return !memcmp(env->sr, s->sr, sizeof(s->sr)) &&
++           !memcmp(env->IBAT, s->ibat, sizeof(s->ibat)) &&
++           !memcmp(env->DBAT, s->dbat, sizeof(s->dbat));
++}
++
++/* Drop from the bank in use what's no longer so. */
++static void update_bank(CPUPPCState *env)
++{
++    PPCSpace *s = &env->space[env->space_bank];
++    MMUIdxMap idxmap = bank_mmuidx(env);
++
++    env->space_changed = false;
++    if (memcmp(env->sr, s->sr, sizeof(s->sr))) {
++        /* A segment is 256 MB: don't look for its pages. */
++        tlb_flush_by_mmuidx(env_cpu(env), idxmap);
++        memcpy(s->sr, env->sr, sizeof(s->sr));
++        memcpy(s->ibat, env->IBAT, sizeof(s->ibat));
++        memcpy(s->dbat, env->DBAT, sizeof(s->dbat));
++        return;
++    }
++    flush_changed_bats(env, env->IBAT, s->ibat, idxmap);
++    flush_changed_bats(env, env->DBAT, s->dbat, idxmap);
++}
++
+ /*
+- * Mac OS 9 clears and rewrites the BATs each time it changes tasks, mostly
+- * with the values they had, and does it with translation off. The TLB can't
+- * gain or use an entry made from a BAT until translation is on again, so only
+- * what's different by then needs flushing.
++ * Mac OS 9 rewrites the BATs and segment registers each time it changes
++ * tasks, mostly with the values they had, and does it with translation off.
++ * The TLB can't gain or use an entry made from them until translation is on
++ * again, so only what they are by then matters.
++ *
++ * And that's mostly one of two address spaces: some tasks have other segments
++ * and do without the BATs for the ROM and the 68K emulator. It goes from one
++ * to the other thousands of times in a start-up. So the TLB has two banks,
++ * for the last two spaces, and most changes are only a change of bank.
++ * A bank is a pair of MMU indexes, those that a hypervisor has on other
++ * processors: see hreg_compute_hflags_value().
+  */
+-void ppc_flush_changed_bats(CPUPPCState *env)
++void ppc_change_space(CPUPPCState *env)
+ {
+-    env->bats_changed = false;
+-    flush_changed_bats(env, env->IBAT, env->IBAT_tlb);
+-    flush_changed_bats(env, env->DBAT, env->DBAT_tlb);
++    env->space_changed = false;
++    if (space_same(env, &env->space[env->space_bank])) {
++        return;
++    }
++    if (ppc_has_banks(env)) {
++        env->space_bank ^= 1;
++        if (space_same(env, &env->space[env->space_bank])) {
++            return;
++        }
++    }
++    update_bank(env);
+ }
+ 
+ static void store_bat(CPUPPCState *env, target_ulong bat[2][8], int ul,
+@@ -242,9 +291,10 @@ static void store_bat(CPUPPCState *env, target_ulong bat[2][8], int ul,
+     } else if (ul == 1) {
+         bat[1][nr] = value;
+     }
+-    env->bats_changed = true;
++    env->space_changed = true;
+     if (on) {
+-        ppc_flush_changed_bats(env);
++        /* No change of bank: this block goes on with the one it has. */
++        update_bank(env);
+     }
+ }
+ 
+@@ -390,6 +440,13 @@ void helper_store_sr(CPUPPCState *env, target_ulong srnum, target_ulong value)
+ #endif
+     if (env->sr[srnum] != value) {
+         env->sr[srnum] = value;
++        if (ppc_has_banks(env)) {
++            env->space_changed = true;
++            if (env->msr & (R_MSR_IR_MASK | R_MSR_DR_MASK)) {
++                update_bank(env);
++            }
++            return;
++        }
+         /*
+          * Invalidating 256MB of virtual memory in 4kB pages is way
+          * longer than flushing the whole TLB.
