@@ -12,6 +12,8 @@ Mac OS X 10.2 on a Pi 4, from Start to the Finder's window: 189 seconds, and 202
 
 ### Windows 98
 
+Tried with Windows 98 Second Edition on a Pi 4: it logs on about 80 seconds after Start, Internet Explorer loads pages, the Populous demo plays with Direct3D, and Shut Down closes QEMU.
+
 - **RISC3D GFX does 3D with DirectX 6**, the version that Windows 98 Second Edition has. The driver only knew DirectX 7's way of naming pictures, so Direct3D failed at once. It now numbers the textures itself, follows the picture that's drawn on through each flip, and passes on their palettes. For this, install the driver again from its disc. The card has room for 4096 palettes instead of 2048 (100).
 - **The FreeDOS floppy installs Windows 98 so that it finds PCI cards** (`SETUP /P J`): the network card and RISC3D GFX. Without it Windows expects a kind of Plug and Play BIOS that QEMU's isn't. The guide says how to put right a Windows 98 that's installed already.
 - **Stand by isn't offered any more** (99). It was the first choice in the Shut Down box, and left a black screen that nothing could wake.
