@@ -2,6 +2,12 @@
 
 All the changes made to QEMU 10.2.0 and its libraries for RISC OS. The numbers in brackets are the files in `patches/`: (21) is `0021-...patch`.
 
+## Not released yet
+
+### Faster: Power Macs, mostly Mac OS X
+
+- **Known pages and blocks are kept when a segment register changes or a page is invalidated** (97). Mac OS X does one or the other about 380,000 times while it starts, and each time QEMU forgot things that were wanted again at once. They're now only marked, and checked when they're next used. That takes page translations in a start-up from 15.9 million to about 2 million, and searches for blocks from 42 million to about 7 million. Not timed on RISC OS yet. `QEMU$KeepLookups 0` turns it off.
+
 ## 10.2.0-riscos1-beta5 (31 December 2026)
 
 Windows 98 works, and Mac OS X starts sooner. Replace `!QEMU` with the new one: your computers, their settings and their discs carry on as they are.
