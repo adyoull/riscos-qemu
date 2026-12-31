@@ -44,7 +44,9 @@ void go(void){ u32 cur=0,tot=0,nf=0;
   for(int i=0;i<k;i++){ int d=rnd()%4?cur:cur^1; u32 pg=rnd()%N; u32*e=&pt[d][pg]; switch(rnd()%7){ case 0: case 1: *e=(P+rnd()%N*4096)|3; break; case 2: *e&=~1; break; case 3: *e=(P+rnd()%N*4096)|1; break; case 4: *e&=~0x20; break; case 5: *e&=~0x40; break; case 6: { u32 q=rnd()%N,t=*e; *e=pt[d][q]; pt[d][q]=t; if(d==cur)multi=1; } } if(d==cur)ch[nc++]=pg; }
   switch(rnd()%6){ case 0: cur^=1; cr3((u32)pd[cur]); break; case 1: if(!multi){ for(int i=0;i<nc;i++)asm volatile("invlpg (%0)"::"r"(V+ch[i]*4096):"memory"); break; } /* fall through */
    case 2: if(rnd()%16==0){ static u32 alt[2][1024] __attribute__((aligned(4096))); for(int i=0;i<1024;i++)alt[cur][i]=pt[cur][i]; /* another table with the same words, then a different word in it */ pd[cur][V>>22]=(u32)alt[cur]|3; cr3((u32)pd[cur]); u32 pg=rnd()%(N-1); alt[cur][pg]=(P+rnd()%N*4096)|3; cr3((u32)pd[cur]); if(acc(0,V+pg*4096+0x100,0)!=val[(alt[cur][pg]-P)>>12])bad("table",pg,0,0); for(int i=0;i<1024;i++)pt[cur][i]=alt[cur][i]; pd[cur][V>>22]=(u32)pt[cur]|3; }
-   default: cr3((u32)pd[cur]); }
+   default: cr3((u32)pd[cur]);
+    /* Nothing's in the TLB now, so these need no flush of their own: Windows 98 does it. */
+    for(int i=rnd()%4;i>0;i--)pt[cur][rnd()%N]=rnd()%4?(P+rnd()%N*4096)|3:0; }
   int m=rnd()%40; for(int i=0;i<m;i++){ u32 pg=rnd()%(N-1),e=pt[cur][pg],a=V+pg*4096,ph=((e&~0xfff)-P)>>12,op=rnd()%4,f=faults,x; tot++;
    if(op==0){ x=acc(0,a+0x100,0); if(e&1){ if(faults!=f||x!=val[ph])bad("read",a,x,val[ph]); if(!(pt[cur][pg]&0x20))bad("A read",a,e,pt[cur][pg]); } else if(faults==f)bad("no fault",a,e,x); }
    else if(op==1){ x=acc(1,a+0x100,val[ph]); int ok=(e&3)==3; if(ok){ if(faults!=f)bad("write",a,e,ferr); if((pt[cur][pg]&0x60)!=0x60)bad("D",a,e,pt[cur][pg]); } else if(faults==f)bad("write no fault",a,e,x); }

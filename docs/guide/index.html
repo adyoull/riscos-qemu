@@ -261,7 +261,7 @@ a { color:#1f5fa8; }
 
 <ul>
 <li><b>Analyzing Your Computer:</b> tick the CD-ROM drive, network adapter and sound card. The bar can stop for half a minute at a time.</li>
-<li><b>Startup Disk:</b> choose <b>No</b>. Making one failed when it was tried, and it would wipe the floppy image.</li>
+<li><b>Startup Disk:</b> choose <b>No</b>. Making one failed when it was tried, and it would wipe the floppy image. Windows 98 doesn't ask first: click <b>Cancel</b> at <b>Insert Disk</b>, then <b>OK</b>.</li>
 </ul>
 
 <figure><img src="images/install-setup.png" alt="Setup looking at the hardware"><figcaption>Setup looks at the computer's hardware.</figcaption></figure>
@@ -307,11 +307,11 @@ a { color:#1f5fa8; }
 
 <div class="box tip"><b class="label">TIP</b>When it all works, shut Windows down and copy the hard disc image. If anything goes wrong later, you won't have to do this again.</div>
 
-<div class="box warn"><b class="label">WARNING</b>Windows 95 has been installed this way once, with OSR 2.5 and FreeDOS. Other versions of Windows 95 haven't been tried. We've taken Windows 98's Setup only as far as its Welcome screen, and one user has started Windows 98 from a disc made with DOSBox. If you try one, please say how it went.</div>
+<div class="box warn"><b class="label">WARNING</b>Windows 95 has been installed this way once, with OSR 2.5 and FreeDOS. Other versions of Windows 95 haven't been tried. Windows 98 Second Edition has been installed the same way too, on QEMU on a PC with the same changes; the last part of its Setup has been run on a Raspberry Pi 4 as well. If you try one, please say how it went.</div>
 
 <h4>Other systems</h4>
 
-<p>Set <b>Start from</b> to CD if the CD can start a PC, or Floppy if it needs a floppy. When it has finished, set it back to Hard disc.</p>
+<p>Set <b>Start from</b> to CD if the CD can start a PC, or Floppy if it needs a floppy. When it has finished, set it back to Hard disc. A Windows 98 CD that can start a PC shows a menu for ten seconds: press <code>2</code>, then Return. If you don't, it tries the hard disc, and an empty one leaves a blank screen.</p>
 <p>The FreeDOS floppy is useful by itself too. For DOS programs that use a mouse, type <code>CTMOUSE</code> first.</p>
 
 <h4>Already have a disc image?</h4>

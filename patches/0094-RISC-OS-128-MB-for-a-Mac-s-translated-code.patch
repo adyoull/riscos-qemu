@@ -1,0 +1,67 @@
+From 61bd64df9dc1706c073db1a5f44dca82185ab1d8 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 00:35:52 +0000
+Subject: RISC OS: 128 MB for a Mac's translated code
+
+Mac OS X runs far more code than Mac OS 9 or Windows, and 64 MB was filled
+again and again. Power Macs made in Choices now have 128 MB. RISC OS takes
+all of it at once, so ask for half as much, down to 32 MB, if there isn't
+room, rather than stop.
+---
+ tcg/region.c              | 17 +++++++++++++++++
+ ui/riscos-front/machine.c |  6 ++++--
+ 2 files changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/tcg/region.c b/tcg/region.c
+index 57602d0..6751879 100644
+--- a/tcg/region.c
++++ b/tcg/region.c
+@@ -773,7 +773,24 @@ void tcg_region_init(size_t tb_size, int splitwx, unsigned max_threads)
+         tb_size = MAX_CODE_GEN_BUFFER_SIZE;
+     }
+ 
++#ifdef __riscos__
++    /* All of it is taken at once here: ask for less if there isn't room. */
++    for (;;) {
++        Error *err = NULL;
++
++        have_prot = alloc_code_gen_buffer(tb_size, splitwx, &err);
++        if (have_prot >= 0) {
++            break;
++        }
++        if (tb_size <= 32 * MiB) {
++            error_propagate(&error_fatal, err);
++        }
++        error_free(err);
++        tb_size /= 2;
++    }
++#else
+     have_prot = alloc_code_gen_buffer(tb_size, splitwx, &error_fatal);
++#endif
+     assert(have_prot >= 0);
+ 
+     /* Request large pages for the buffer and the splitwx.  */
+diff --git a/ui/riscos-front/machine.c b/ui/riscos-front/machine.c
+index e5671f8..f0dfb37 100644
+--- a/ui/riscos-front/machine.c
++++ b/ui/riscos-front/machine.c
+@@ -378,7 +378,8 @@ int mach_args(const Machine *m, char **argv, int max, char *buf, size_t size,
+         add(&a, "%s", mach_displays[m->display].opt);
+     }
+     add(&a, "-accel");
+-    add(&a, "tcg,tb-size=64");
++    /* Mac OS X runs far more code than the others. */
++    add(&a, mac ? "tcg,tb-size=128" : "tcg,tb-size=64");
+     for (int i = 0; i < DISCS; i++) {
+         if (m->disc[i][0] && !(mac && i == DISC_FLOPPY)) {
+             mach_to_unix(u, sizeof(u), m->disc[i]);
+@@ -582,7 +583,8 @@ int mach_import(Machine *m, const char *text)
+                    (!strcmp(o, "-M") && !strcmp(v, "mac99,via=pmu")) ||
+                    (!strcmp(o, "-device") && m->network &&
+                     !strcmp(v, "sungem,netdev=net")) ||
+-                   (!strcmp(o, "-accel") && !strcmp(v, "tcg,tb-size=64")) ||
++                   (!strcmp(o, "-accel") && (!strcmp(v, "tcg,tb-size=64") ||
++                                             !strcmp(v, "tcg,tb-size=128"))) ||
+                    (!strcmp(o, "-rtc") && !strcmp(v, "base=localtime")) ||
+                    (!strcmp(o, "-nic") && !strcmp(v, "none")) ||
+                    (!strcmp(o, "-device") && m->network &&

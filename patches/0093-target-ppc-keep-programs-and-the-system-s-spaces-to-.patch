@@ -1,0 +1,68 @@
+From 01317c612564abe9ab76a736bc3615438fa81514 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 00:35:52 +0000
+Subject: target/ppc: keep programs' and the system's spaces to their own banks
+
+Mac OS X changes space on the way into its kernel and on the way out, and a
+program's space and the kernel's for that program are used in turn. With a
+strict change of bank each time, both kinds ended up in both banks, and as
+the bank is part of a block's flags, a lot of code was translated twice. The
+translation buffer filled 21 times in a start-up instead of 8.
+
+Note which kind of code used a bank last, and give a new space the bank of
+its own kind. On a PC, Mac OS X 10.2's start-up went from 94 s of processor
+time to 65 s. Mac OS 9 isn't changed: all of it runs its two spaces much as
+before.
+---
+ target/ppc/cpu.h        |  1 +
+ target/ppc/mmu_helper.c | 14 ++++++++++++++
+ 2 files changed, 15 insertions(+)
+
+diff --git a/target/ppc/cpu.h b/target/ppc/cpu.h
+index 136f9e1..4dc729d 100644
+--- a/target/ppc/cpu.h
++++ b/target/ppc/cpu.h
+@@ -1360,6 +1360,7 @@ struct CPUArchState {
+      */
+     PPCSpace space[2];
+     int space_bank;             /* the one in use; 0 without ppc_has_banks() */
++    bool space_user[2];         /* used by programs, not the system, last */
+     bool space_changed;
+     /* PowerPC TLB registers (for 4xx, e500 and 60x software driven TLBs) */
+     int32_t nb_tlb;  /* Total number of TLB */
+diff --git a/target/ppc/mmu_helper.c b/target/ppc/mmu_helper.c
+index 6a56a5a..c6bef14 100644
+--- a/target/ppc/mmu_helper.c
++++ b/target/ppc/mmu_helper.c
+@@ -261,6 +261,11 @@ static void update_bank(CPUPPCState *env)
+  * for the last two spaces, and most changes are only a change of bank.
+  * A bank is a pair of MMU indexes, those that a hypervisor has on other
+  * processors: see hreg_compute_hflags_value().
++ *
++ * Mac OS X has two spaces for each program, its own and the kernel's while it
++ * works for that program. Those two are used in turn, so each kind keeps to its
++ * bank: the bank is part of the blocks' code, and any that ran from both would
++ * be translated twice.
+  */
+ void ppc_change_space(CPUPPCState *env)
+ {
+@@ -269,10 +274,19 @@ void ppc_change_space(CPUPPCState *env)
+         return;
+     }
+     if (ppc_has_banks(env)) {
++        int was = env->space_bank;
++        bool user = FIELD_EX64(env->msr, MSR, PR);
++
+         env->space_bank ^= 1;
+         if (space_same(env, &env->space[env->space_bank])) {
++            env->space_user[env->space_bank] = user;
+             return;
+         }
++        if (env->space_user[was] == user &&
++            env->space_user[env->space_bank] != user) {
++            env->space_bank = was;
++        }
++        env->space_user[env->space_bank] = user;
+     }
+     update_bank(env);
+ }

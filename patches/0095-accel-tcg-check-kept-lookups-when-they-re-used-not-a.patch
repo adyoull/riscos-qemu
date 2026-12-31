@@ -1,0 +1,505 @@
+From 1abe9372d2b210135d991a38ee2170dcfea032c3 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 01:03:17 +0000
+Subject: accel/tcg: check kept lookups when they're used, not at the CR3 write
+
+"keep address and block lookups when CR3 is written" compared everything
+with the page tables at the write and trusted what still held. But a system
+may change a table after the flush, before it uses the page, without another
+flush: nothing can be in the TLB then. Windows 98 does. Explorer stopped
+with an illegal operation at the last stage of its Setup, and on every start
+after that.
+
+So a CR3 write only marks what's kept. A marked TLB entry misses, and its
+two words are compared with the tables in the slow path, before a full walk.
+A marked block is found by tb_lookup() alone, which looks at its pages'
+words in the same way. That's when a processor would read them.
+
+QEMU$KeepLookups 2 now checks each thing as it's used again.
+
+Reported by Doug Webb.
+---
+ accel/tcg/cpu-exec.c        |  12 +-
+ accel/tcg/cputlb.c          | 247 +++++++++++++++++++++++++-----------
+ accel/tcg/tb-jmp-cache.h    |  15 +++
+ accel/tcg/tb-maint.c        |   4 +-
+ include/exec/cputlb.h       |   4 +-
+ include/hw/core/cpu.h       |   2 +
+ target/i386/tcg/tb-lookup.c |   3 +-
+ 7 files changed, 208 insertions(+), 79 deletions(-)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 36fd455..d98017e 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -239,13 +239,23 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
+     jc = cpu->tb_jmp_cache;
+ 
+     tb = qatomic_read(&jc->array[hash].tb);
+-    if (likely(tb &&
++    if (likely(tb && !tb_jmp_kept(tb) &&
+                jc->array[hash].pc == s.pc &&
+                tb->cs_base == s.cs_base &&
+                tb->flags == s.flags &&
+                tb_cflags(tb) == s.cflags)) {
+         goto hit;
+     }
++    if (tb_jmp_kept(tb) && jc->array[hash].pc == s.pc) {
++        TranslationBlock *kept = tb;
++
++        tb = (TranslationBlock *)((uintptr_t)tb & ~TB_JMP_KEPT);
++        if (tb->cs_base == s.cs_base && tb->flags == s.flags &&
++            tb_cflags(tb) == s.cflags && tb_jmp_cache_revive(cpu, s.pc, tb) &&
++            qatomic_cmpxchg(&jc->array[hash].tb, kept, tb) == kept) {
++            goto hit;
++        }
++    }
+ 
+     tb = tb_htable_lookup(cpu, s);
+     if (tb == NULL) {
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index f51010e..e8804dd 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -216,6 +216,41 @@ static void code_page_drop(CPUState *cpu, CPUCodePage *p)
+     p->page = CODE_PAGE_NONE;
+ }
+ 
++/*
++ * No block that starts here is to be found until code_page_same() says that
++ * the page is where it was: see tb_jmp_cache_revive().
++ */
++static void code_page_mark(CPUState *cpu, CPUCodePage *p)
++{
++    CPUJumpCache *jc = cpu->tb_jmp_cache;
++    int i0 = tb_jmp_cache_hash_page(p->page);
++
++    for (uint64_t groups = p->groups; groups; groups &= groups - 1) {
++        int i = i0 + ctz64(groups) * CODE_PAGE_GROUP, n = CODE_PAGE_GROUP;
++
++        for (; n--; i++) {
++            if ((((uint32_t)jc->array[i].pc ^ p->page)
++                 & (uint32_t)TARGET_PAGE_MASK) == 0) {
++                TranslationBlock *tb = qatomic_read(&jc->array[i].tb);
++
++                /* If another thread clears it now, it's an invalid one. */
++                if (tb) {
++                    qatomic_cmpxchg(&jc->array[i].tb, tb, (TranslationBlock *)
++                                    ((uintptr_t)tb | TB_JMP_KEPT));
++                }
++            }
++            for (int w = 0; w < FAST_JUMP_WAYS; w++) {
++                CPUFastJump *e = &cpu->fast_jmp[i * FAST_JUMP_WAYS + w];
++
++                if (((e->pc ^ p->page) & (uint32_t)TARGET_PAGE_MASK) == 0) {
++                    qatomic_set(&e->id, 0);
++                }
++            }
++        }
++    }
++    p->marked = true;
++}
++
+ /*
+  * Forget every block found by its address, as tcg_flush_jmp_cache() does, but
+  * only looking where there may be some.
+@@ -265,6 +300,7 @@ static CPUCodePage *code_page_note(CPUState *cpu, vaddr page)
+         p->ptep = NULL;
+         p->groups = 0;
+         p->crossed = false;
++        p->marked = false;
+         if (known) {
+             p->pde = full->extra.two_level.pde;
+             p->pte = full->extra.two_level.pte;
+@@ -291,6 +327,7 @@ void tb_jmp_cache_note(CPUState *cpu, vaddr pc, uint32_t hash,
+     }
+     p = code_page_note(cpu, (uint32_t)(pc & TARGET_PAGE_MASK));
+     p->groups |= 1ull << (hash % TB_JMP_PAGE_SIZE / CODE_PAGE_GROUP);
++    p->marked = false;
+ }
+ 
+ /**
+@@ -661,72 +698,61 @@ static bool tlb_entry_unchanged(const CPUTLBEntry *te,
+                           full->extra.two_level.ptep, -1);
+ }
+ 
+-/* QEMU$KeepLookups 2: is everything that was kept still right? */
+-static void tlb_check_kept(CPUState *cpu, MMUIdxMap fixed)
++/* QEMU$KeepLookups 2: is @page still at @ram, or @phys if that's -1? */
++static void check_kept(CPUState *cpu, uint32_t page, ram_addr_t ram,
++                       hwaddr phys)
+ {
+-    CPUJumpCache *jc = cpu->tb_jmp_cache;
+     MemTxAttrs attrs;
+-    static unsigned flushes, entries, blocks;
+-
+-    for (int m = 0; m < NB_MMU_MODES; m++) {
+-        CPUTLBDescFast *fast = cpu_tlb_fast(cpu, m);
+-
+-        for (size_t i = 0; !(fixed >> m & 1) && i < tlb_n_entries(fast); i++) {
+-            CPUTLBEntry *te = &fast->table[i];
+-            CPUTLBEntryFull *full = &cpu->neg.tlb.d[m].fulltlb[i];
+-            uint32_t page = MIN(MIN(te->addr_read, te->addr_write),
+-                                te->addr_code) & TARGET_PAGE_MASK;
+-            hwaddr pa;
++    hwaddr pa = cpu_get_phys_page_attrs_debug(cpu, page, &attrs);
++    hwaddr xlat, len = 1;
++    MemoryRegion *mr;
++    static unsigned n;
+ 
+-            if (tlb_entry_is_empty(te)) {
+-                continue;
+-            }
+-            pa = cpu_get_phys_page_attrs_debug(cpu, page, &attrs);
+-            if (pa == -1 || (pa & TARGET_PAGE_MASK) != full->phys_addr) {
+-                error_report("kept TLB entry %x is wrong", page);
+-                abort();
+-            }
+-            entries++;
+-        }
++    if (pa != -1 && ram != -1) {
++        mr = address_space_translate(cpu->as, pa, &xlat, &len, false, attrs);
++        phys = memory_region_is_ram(mr) &&
++               !((memory_region_get_ram_addr(mr) + xlat) >> TARGET_PAGE_BITS ^
++                 ram >> TARGET_PAGE_BITS) ? pa : -2;
++    }
++    if (pa == -1 || (pa ^ phys) & TARGET_PAGE_MASK) {
++        error_report("kept %s %x is wrong", ram == -1 ? "page" : "block on",
++                     page);
++        abort();
+     }
+-    for (int i = 0; i < (1 + FAST_JUMP_WAYS) * TB_JMP_CACHE_SIZE; i++) {
+-        TranslationBlock *tb = NULL;
++    if (++n % 100000 == 0) {
++        info_report("%u kept and right", n);
++    }
++}
+ 
+-        if (i < TB_JMP_CACHE_SIZE) {
+-            tb = jc->array[i].tb;
+-        } else if (cpu->fast_jmp[i - TB_JMP_CACHE_SIZE].id) {
+-            tb = tcg_tb_lookup((uintptr_t)
+-                               cpu->fast_jmp[i - TB_JMP_CACHE_SIZE].code + 4);
+-        }
+-        for (int k = 0; tb && k < 2; k++) {
+-            tb_page_addr_t was = k ? tb_page_addr1(tb) : tb_page_addr0(tb);
+-            uint32_t page = ((uint32_t)tb->pc & TARGET_PAGE_MASK)
+-                            + k * TARGET_PAGE_SIZE;
+-            hwaddr pa, xlat, len = 1;
+-            MemoryRegion *mr;
++/* Is what's kept in @te only there to be looked at again? */
++static inline bool tlb_entry_marked(const CPUTLBEntry *te)
++{
++    uintptr_t a = te->addr_read;
+ 
+-            if (was == -1) {
+-                continue;
+-            }
+-            pa = cpu_get_phys_page_attrs_debug(cpu, page, &attrs);
+-            mr = address_space_translate(cpu->as, pa, &xlat, &len, false,
+-                                         attrs);
+-            if (pa == -1 || !memory_region_is_ram(mr) ||
+-                ((memory_region_get_ram_addr(mr) + xlat) ^ was)
+-                & TARGET_PAGE_MASK) {
+-                error_report("kept block at %x is wrong", (uint32_t)tb->pc);
+-                abort();
+-            }
+-            blocks++;
+-        }
++    if (a == -1) {
++        a = te->addr_code != -1 ? te->addr_code : te->addr_write;
+     }
+-    if (++flushes % 256 == 0) {
+-        info_report("%u flushes: %u entries, %u blocks kept and right",
+-                    flushes, entries, blocks);
+-        entries = blocks = 0;
++    return a != -1 && (a & TLB_INVALID_MASK);
++}
++
++static inline void tlb_entry_mark_locked(CPUTLBEntry *te, uintptr_t mark)
++{
++    te->addr_read = te->addr_read == -1 ? -1
++                    : (te->addr_read & ~TLB_INVALID_MASK) | mark;
++    te->addr_code = te->addr_code == -1 ? -1
++                    : (te->addr_code & ~TLB_INVALID_MASK) | mark;
++    if (te->addr_write != -1) {
++        qatomic_set(&te->addr_write,
++                    (te->addr_write & ~TLB_INVALID_MASK) | mark);
+     }
+ }
+ 
++/*
++ * Nothing is in the TLB after a flush. A system may change a page table then,
++ * without another flush, before it uses the page: Windows 98 does. So what
++ * is kept is only marked here, and compared with the tables when it's wanted,
++ * which is when a real processor would read them.
++ */
+ void tlb_flush_changed(CPUState *cpu, const uint32_t *pd, MMUIdxMap fixed,
+                        bool check)
+ {
+@@ -734,6 +760,8 @@ void tlb_flush_changed(CPUState *cpu, const uint32_t *pd, MMUIdxMap fixed,
+     MMUIdxMap work;
+ 
+     assert_cpu_is_self(cpu);
++    cpu->kept_pd = pd;
++    cpu->kept_check = check;
+ 
+     qemu_spin_lock(&cpu->neg.tlb.c.lock);
+     for (work = cpu->neg.tlb.c.dirty & ALL_MMUIDX_BITS & ~fixed; work;
+@@ -756,9 +784,12 @@ void tlb_flush_changed(CPUState *cpu, const uint32_t *pd, MMUIdxMap fixed,
+         for (unsigned int i = 0; i < desc->n_used; i++) {
+             unsigned int index = desc->used[i];
+             CPUTLBEntry *te = &fast->table[index];
++            CPUTLBEntryFull *full = &desc->fulltlb[index];
+ 
+-            if (!tlb_entry_is_empty(te) &&
+-                tlb_entry_unchanged(te, &desc->fulltlb[index], pd)) {
++            /* Not used since the last time: is it worth keeping? */
++            if (!tlb_entry_is_empty(te) && full->extra.two_level.ptep &&
++                (!tlb_entry_marked(te) || tlb_entry_unchanged(te, full, pd))) {
++                tlb_entry_mark_locked(te, TLB_INVALID_MASK);
+                 desc->used[kept++] = index;
+             } else {
+                 memset(te, -1, sizeof(*te));
+@@ -767,29 +798,86 @@ void tlb_flush_changed(CPUState *cpu, const uint32_t *pd, MMUIdxMap fixed,
+         }
+         desc->n_used = kept;
+         desc->n_used_entries = kept;
+-        for (int i = 0; i < CPU_VTLB_SIZE; i++) {
+-            CPUTLBEntry *te = &desc->vtable[i];
+-
+-            if (!tlb_entry_is_empty(te) &&
+-                !tlb_entry_unchanged(te, &desc->vfulltlb[i], pd)) {
+-                memset(te, -1, sizeof(*te));
+-            }
+-        }
++        memset(desc->vtable, -1, sizeof(desc->vtable));
+     }
+     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+ 
+     for (int i = 0; i < CODE_PAGES; i++) {
+         CPUCodePage *p = &cpu->code_pages[i];
+-        uint32_t page = p->page;
+ 
+-        if (page != CODE_PAGE_NONE &&
+-            !two_level_same(pd, page, p->pde, p->pte, p->ptep, ~PTE_DIRTY)) {
++        if (p->page == CODE_PAGE_NONE || p->marked) {
++            continue;
++        }
++        if (p->ptep) {
++            code_page_mark(cpu, p);
++        } else {
+             code_page_drop(cpu, p);
+         }
+     }
+-    if (unlikely(check)) {
+-        tlb_check_kept(cpu, fixed);
++}
++
++/* The entry at @index may be for @page, but marked: is it still right? */
++static bool tlb_revive(CPUState *cpu, size_t mmu_idx, size_t index,
++                       MMUAccessType access_type, vaddr page)
++{
++    CPUTLBDesc *desc = &cpu->neg.tlb.d[mmu_idx];
++    CPUTLBEntry *te = &cpu_tlb_fast(cpu, mmu_idx)->table[index];
++    CPUTLBEntryFull *full = &desc->fulltlb[index];
++    uint32_t cmp = tlb_read_idx(te, access_type);
++
++    if (!desc->used || !cpu->kept_pd ||
++        (cmp & (uint32_t)(TARGET_PAGE_MASK | TLB_INVALID_MASK))
++        != ((uint32_t)page | TLB_INVALID_MASK) || cmp == (uint32_t)-1 ||
++        !two_level_same(cpu->kept_pd, page, full->extra.two_level.pde,
++                        full->extra.two_level.pte,
++                        full->extra.two_level.ptep, -1)) {
++        return false;
++    }
++    qemu_spin_lock(&cpu->neg.tlb.c.lock);
++    tlb_entry_mark_locked(te, 0);
++    qemu_spin_unlock(&cpu->neg.tlb.c.lock);
++    if (unlikely(cpu->kept_check)) {
++        check_kept(cpu, page, -1, full->phys_addr);
++    }
++    return true;
++}
++
++static CPUCodePage *code_page_same(CPUState *cpu, uint32_t page,
++                                   tb_page_addr_t ram)
++{
++    CPUCodePage *p = code_page_find(cpu, page);
++
++    if (!p) {
++        return NULL;
++    }
++    if (!two_level_same(cpu->kept_pd, page, p->pde, p->pte, p->ptep,
++                        ~PTE_DIRTY)) {
++        code_page_drop(cpu, p);
++        return NULL;
++    }
++    if (unlikely(cpu->kept_check)) {
++        check_kept(cpu, page, ram, -1);
++    }
++    return p;
++}
++
++/* @tb is marked in the jump cache: can it be used for @pc again? */
++bool tb_jmp_cache_revive(CPUState *cpu, vaddr pc, TranslationBlock *tb)
++{
++    uint32_t page = pc & TARGET_PAGE_MASK;
++    CPUCodePage *p;
++
++    if (!cpu->kept_pd ||
++        (tb_page_addr1(tb) != -1 &&
++         !code_page_same(cpu, page + TARGET_PAGE_SIZE, tb_page_addr1(tb)))) {
++        return false;
++    }
++    p = code_page_same(cpu, page, tb_page_addr0(tb));
++    if (!p) {
++        return false;
+     }
++    p->marked = false;
++    return true;
+ }
+ 
+ void tlb_flush_by_mmuidx_all_cpus_synced(CPUState *src_cpu, MMUIdxMap idxmap)
+@@ -885,7 +973,13 @@ static void tlb_flush_page_locked(CPUState *cpu, int midx, vaddr page)
+                   midx, lp_addr, lp_mask);
+         tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
+     } else {
+-        if (tlb_flush_entry_locked(tlb_entry(cpu, midx, page), page)) {
++        CPUTLBEntry *te = tlb_entry(cpu, midx, page);
++
++        if (tlb_entry_marked(te)) {
++            /* Whichever page it's for: that only costs a look at the tables. */
++            memset(te, -1, sizeof(*te));
++            tlb_n_used_entries_dec(cpu, midx);
++        } else if (tlb_flush_entry_locked(te, page)) {
+             tlb_n_used_entries_dec(cpu, midx);
+         }
+         tlb_flush_vtlb_page_locked(cpu, midx, page);
+@@ -1330,7 +1424,8 @@ static void tlb_reset_dirty_range_locked(CPUTLBEntryFull *full, CPUTLBEntry *ent
+     const uintptr_t addr = ent->addr_write;
+     int flags = addr | full->slow_flags[MMU_DATA_STORE];
+ 
+-    flags &= TLB_INVALID_MASK | TLB_MMIO | TLB_DISCARD_WRITE | TLB_NOTDIRTY;
++    /* TLB_INVALID_MASK doesn't matter: it may be a marked one. */
++    flags &= TLB_MMIO | TLB_DISCARD_WRITE | TLB_NOTDIRTY;
+     if (flags == 0) {
+         uintptr_t host = (addr & TARGET_PAGE_MASK) + ent->addend;
+         if ((host - start) < length) {
+@@ -1576,7 +1671,8 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
+      * Only evict the old entry to the victim tlb if it's for a
+      * different page; otherwise just overwrite the stale data.
+      */
+-    if (!tlb_hit_page_anyprot(te, addr_page) && !tlb_entry_is_empty(te)) {
++    if (!tlb_hit_page_anyprot(te, addr_page) && !tlb_entry_is_empty(te) &&
++        !tlb_entry_marked(te)) {
+         unsigned vidx = desc->vindex++ % CPU_VTLB_SIZE;
+         CPUTLBEntry *tv = &desc->vtable[vidx];
+ 
+@@ -1784,6 +1880,9 @@ static bool victim_tlb_hit(CPUState *cpu, size_t mmu_idx, size_t index,
+     size_t vidx;
+ 
+     assert_cpu_is_self(cpu);
++    if (tlb_revive(cpu, mmu_idx, index, access_type, page)) {
++        return true;
++    }
+     for (vidx = 0; vidx < CPU_VTLB_SIZE; ++vidx) {
+         CPUTLBEntry *vtlb = &cpu->neg.tlb.d[mmu_idx].vtable[vidx];
+         uint64_t cmp = tlb_read_idx(vtlb, access_type);
+diff --git a/accel/tcg/tb-jmp-cache.h b/accel/tcg/tb-jmp-cache.h
+index 0f42f5b..dd8f956 100644
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -31,6 +31,13 @@ typedef struct CPUJumpCache {
+     } array[TB_JMP_CACHE_SIZE];
+ } CPUJumpCache;
+ 
++/*
++ * In 'tb', with tlb_flush_changed(): kept over a flush, and not to be used
++ * before tb_jmp_cache_revive().
++ */
++#define TB_JMP_KEPT 1
++#define tb_jmp_kept(TB) (((uintptr_t)(TB) & TB_JMP_KEPT) != 0)
++
+ /* See tlb_flush_changed(). */
+ #define CODE_PAGES 1024
+ #define CODE_PAGE_NONE 1                /* not the address of a page */
+@@ -42,13 +49,21 @@ typedef struct CPUCodePage {
+     const uint32_t *ptep;               /* NULL: can't be kept */
+     uint64_t groups;                    /* where its blocks may be */
+     bool crossed;                       /* one from the page before ends here */
++    bool marked;                        /* none can be found as it is */
+ } CPUCodePage;
+ 
+ /* For each block put in the jump cache, just after it was found or made. */
+ #ifdef CONFIG_SOFTMMU
+ void tb_jmp_cache_note(CPUState *cpu, vaddr pc, uint32_t hash,
+                        TranslationBlock *tb);
++bool tb_jmp_cache_revive(CPUState *cpu, vaddr pc, TranslationBlock *tb);
+ #else
++static inline bool tb_jmp_cache_revive(CPUState *cpu, vaddr pc,
++                                       TranslationBlock *tb)
++{
++    return false;
++}
++
+ static inline void tb_jmp_cache_note(CPUState *cpu, vaddr pc, uint32_t hash,
+                                      TranslationBlock *tb)
+ {
+diff --git a/accel/tcg/tb-maint.c b/accel/tcg/tb-maint.c
+index 44df73d..e776ccb 100644
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -1106,7 +1106,9 @@ static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
+         CPU_FOREACH(cpu) {
+             CPUJumpCache *jc = cpu->tb_jmp_cache;
+ 
+-            if (qatomic_read(&jc->array[h].tb) == tb) {
++            uintptr_t was = (uintptr_t)qatomic_read(&jc->array[h].tb);
++
++            if ((was & ~(uintptr_t)TB_JMP_KEPT) == (uintptr_t)tb) {
+                 qatomic_set(&jc->array[h].tb, NULL);
+             }
+         }
+diff --git a/include/exec/cputlb.h b/include/exec/cputlb.h
+index 5aa0da2..af3070b 100644
+--- a/include/exec/cputlb.h
++++ b/include/exec/cputlb.h
+@@ -138,8 +138,8 @@ void tlb_flush(CPUState *cpu);
+  *
+  * As tlb_flush(), when nothing but the page directory's address and the
+  * contents of the page tables may have changed, on a CPU with x86's
+- * two-level tables. Everything made from the words that are still there now
+- * is kept, so that it needn't be found again.
++ * two-level tables. What was made from the page tables is kept, but it's only
++ * used again if the same words are still there at its first use after this.
+  */
+ void tlb_flush_changed(CPUState *cpu, const uint32_t *pd, MMUIdxMap fixed,
+                        bool check);
+diff --git a/include/hw/core/cpu.h b/include/hw/core/cpu.h
+index 91423af..e82871a 100644
+--- a/include/hw/core/cpu.h
++++ b/include/hw/core/cpu.h
+@@ -567,6 +567,8 @@ struct CPUState {
+     struct CPUJumpCache *tb_jmp_cache;
+     struct CPUFastJump *fast_jmp;       /* see exec/fast-jump.h */
+     struct CPUCodePage *code_pages;     /* pages with something in these */
++    const uint32_t *kept_pd;            /* see tlb_flush_changed() */
++    bool kept_check;
+ 
+     GArray *gdb_regs;
+     int gdb_num_regs;
+diff --git a/target/i386/tcg/tb-lookup.c b/target/i386/tcg/tb-lookup.c
+index f9ac54e..00286e0 100644
+--- a/target/i386/tcg/tb-lookup.c
++++ b/target/i386/tcg/tb-lookup.c
+@@ -50,7 +50,8 @@ const void *HELPER(x86_lookup_tb_ptr)(CPUX86State *env)
+     hash = ((tmp >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS))
+             & TB_JMP_PAGE_MASK) | (tmp & TB_JMP_ADDR_MASK);
+     tb = qatomic_read(&jc->array[hash].tb);
+-    if (unlikely(!tb) || unlikely((uint32_t)jc->array[hash].pc != pc)) {
++    if (unlikely(!tb) || unlikely(tb_jmp_kept(tb))
++        || unlikely((uint32_t)jc->array[hash].pc != pc)) {
+         goto slow;
+     }
+     if (unlikely((uint32_t)tb->cs_base != cs_base

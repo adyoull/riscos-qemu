@@ -69,7 +69,7 @@ They're in `!QEMU` already, and go in the drive by themselves when you choose th
 
 | | |
 |---|---|
-| `patches/` | the port: 92 patches on QEMU v10.2.0 |
+| `patches/` | the port: 95 patches on QEMU v10.2.0 |
 | `app/!QEMU` | the application, without its three programs and the guide |
 | `docs/guide/` | the user guide; `art/guide.py` makes it |
 | `windows/risc3d-gfx/` | the RISC3D GFX card's Windows driver |

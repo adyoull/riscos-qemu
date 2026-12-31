@@ -2,6 +2,20 @@
 
 All the changes made to QEMU 10.2.0 and its libraries for RISC OS. The numbers in brackets are the files in `patches/`: (21) is `0021-...patch`.
 
+## Not released yet
+
+### Faster: Mac OS X on Power Macs
+
+- **Programs and the system keep to their own set of known pages** (93). Mac OS X uses a program's memory settings and the kernel's in turn, and beta 4's two sets swapped places all the time, so much of the code was translated twice. That made Mac OS X slower on beta 4 than on beta 3.
+- **Power Macs have 128 MB for translated code instead of 64** (94), as Mac OS X runs far more code than Mac OS 9. It applies to Macs you make, or save again, in Choices. If there isn't room for it, QEMU makes do with less instead of stopping.
+
+Mac OS X 10.2 on a Pi 4, from Start to the Finder's window: about 300 seconds before, about 210 now, timed once each. Mac OS 9 starts as fast as before.
+
+### Fixed
+
+- **Windows 98 works** (95). Explorer stopped with an illegal operation at the last stage of Setup and each time Windows started, leaving an empty screen. QEMU keeps the addresses it has looked up when Windows reloads its page table (43), but it checked them too early: Windows 98 changes the table again before it uses it. They're now checked when they're used. Beta 4 can be made to work with `Set QEMU$KeepLookups 0` before starting it. Thanks to Doug Webb for the report.
+- **The FreeDOS floppy can install Windows 98.** Setup overwrote FreeDOS's disc buffers after its Welcome screen, and damaged the hard disc. The floppy's DOS now stays out of high memory (`DOS=LOW`).
+
 ## 10.2.0-riscos1-beta4 (30 December 2026)
 
 Power Macs start sooner, and games that draw in 256 colours run faster on them. Replace `!QEMU` with the new one: your computers, their settings and their discs carry on as they are.
