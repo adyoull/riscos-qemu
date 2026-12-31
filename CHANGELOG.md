@@ -2,7 +2,9 @@
 
 All the changes made to QEMU 10.2.0 and its libraries for RISC OS. The numbers in brackets are the files in `patches/`: (21) is `0021-...patch`.
 
-## Not released yet
+## 10.2.0-riscos1-beta5 (31 December 2026)
+
+Windows 98 works, and Mac OS X starts sooner. Replace `!QEMU` with the new one: your computers, their settings and their discs carry on as they are.
 
 ### Faster: Mac OS X on Power Macs
 

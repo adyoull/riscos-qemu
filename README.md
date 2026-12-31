@@ -4,7 +4,7 @@
 
 ![Windows 95 in a window](docs/guide/images/windows95.png)
 
-**Status: 10.2.0-riscos1 beta 4.** Tried on a Raspberry Pi 4 and an ARMX6, mostly with Windows 95 and Mac OS 9.2.1.
+**Status: 10.2.0-riscos1 beta 5.** Tried on a Raspberry Pi 4 and an ARMX6, mostly with Windows 95 and Mac OS 9.2.1. Windows 98 Second Edition works on the Pi 4 too.
 
 ## What it does
 
@@ -69,7 +69,7 @@ They're in `!QEMU` already, and go in the drive by themselves when you choose th
 
 | | |
 |---|---|
-| `patches/` | the port: 95 patches on QEMU v10.2.0 |
+| `patches/` | the port: 96 patches on QEMU v10.2.0 |
 | `app/!QEMU` | the application, without its three programs and the guide |
 | `docs/guide/` | the user guide; `art/guide.py` makes it |
 | `windows/risc3d-gfx/` | the RISC3D GFX card's Windows driver |

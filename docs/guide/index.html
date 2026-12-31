@@ -52,7 +52,7 @@ a { color:#1f5fa8; }
 <h1>QEMU User Guide</h1>
 <p>A PC or a Power Mac in a window on RISC OS</p>
 <p>Start here if you've never used an emulator. If you have, the Technical Stuff boxes and Chapter 18 are for you.</p>
-<span class="badge">QEMU 10.2.0 beta 4</span>
+<span class="badge">QEMU 10.2.0 beta 5</span>
 </div>
 </header>
 <main>
@@ -80,7 +80,7 @@ a { color:#1f5fa8; }
 <p>QEMU lets your RISC OS computer be a PC or a Power Mac as well. Windows 95, Mac OS 9 and the games and programs of their time run in a window on your desktop, beside everything else.</p>
 <p>You don't need to know how they work inside. If you can drag a file and follow a set-up program, you can use it.</p><h4>About this guide</h4><p>The guide comes with QEMU: choose <b>User guide</b> from the menu on its icon bar icon, and it opens in your web browser. The file is <code>!QEMU.Guide.index/html</code>, if you'd rather open it yourself.</p>
 <p>You don't need to read it in order. If you already have a disc image with Windows on it, read <a href="#ch3">Chapter 3</a> and then go to <a href="#ch5">Chapter 5</a>.</p>
-<p>Most of the pictures are of QEMU on a Raspberry Pi 4 and an ARMX6.</p><h4>This is a beta</h4><p>This is the fourth public version, beta 4. It has mostly been used with Windows 95, and with Mac OS 9.2.1, on those two machines. Where something hasn't been tried, this guide says so.</p><h4>What we assume you know</h4><p>The three mouse buttons (<b>Select</b> on the left, <b>Menu</b> in the middle, <b>Adjust</b> on the right), how to drag files, and that you have your own copy of the system you want to run.</p><h4>The boxes in this guide</h4><div class="box tip"><b class="label">TIP</b>A quicker or easier way to do something.</div><div class="box rem"><b class="label">REMEMBER</b>Worth keeping in mind.</div><div class="box warn"><b class="label">WARNING</b>Get this wrong and you could lose work.</div><div class="box tech"><b class="label">TECHNICAL STUFF</b>How it works underneath. You can skip these.</div><div class="box try"><b class="label">TRY IT</b>A short exercise to do as you read.</div>
+<p>Most of the pictures are of QEMU on a Raspberry Pi 4 and an ARMX6.</p><h4>This is a beta</h4><p>This is the fifth public version, beta 5. It has mostly been used with Windows 95, and with Mac OS 9.2.1, on those two machines. Where something hasn't been tried, this guide says so.</p><h4>What we assume you know</h4><p>The three mouse buttons (<b>Select</b> on the left, <b>Menu</b> in the middle, <b>Adjust</b> on the right), how to drag files, and that you have your own copy of the system you want to run.</p><h4>The boxes in this guide</h4><div class="box tip"><b class="label">TIP</b>A quicker or easier way to do something.</div><div class="box rem"><b class="label">REMEMBER</b>Worth keeping in mind.</div><div class="box warn"><b class="label">WARNING</b>Get this wrong and you could lose work.</div><div class="box tech"><b class="label">TECHNICAL STUFF</b>How it works underneath. You can skip these.</div><div class="box try"><b class="label">TRY IT</b>A short exercise to do as you read.</div>
 
 <h2 class="part" id="part1">Part I: Getting Started<small>What QEMU does, installing it, and its Choices window</small></h2>
 
@@ -121,7 +121,7 @@ a { color:#1f5fa8; }
 <h4>Installing</h4>
 
 <ol class="steps">
-<li>Unzip <code>QEMU-10.2.0-riscos1-beta4.zip</code> with SparkFS or another program that keeps RISC OS file types.</li>
+<li>Unzip <code>QEMU-10.2.0-riscos1-beta5.zip</code> with SparkFS or another program that keeps RISC OS file types.</li>
 <li>Drag <b>!QEMU</b> to wherever you keep your applications. If you have an older one, quit it first and replace it: your computers, their settings and their discs are kept.</li>
 <li>Install !SharedLibs and !MesaLibs with PackMan, if you haven't got them. Install !RISC3D and MWC too if you can: each has its own instructions.</li>
 </ol>
@@ -597,7 +597,7 @@ a { color:#1f5fa8; }
 
 <ul>
 <li>Only the G3s and G4s in Choices are offered. Others have been tried, and don't start Mac OS.</li>
-<li>Mac OS X hasn't been tried.</li>
+<li>Mac OS X 10.2 starts on a Raspberry Pi 4, but it's slow: about three and a half minutes to the Finder. It isn't supported yet.</li>
 <li>Glide games, and a few parts of OpenGL.</li>
 <li>Age of Empires II's opening film is black, with its sound.</li>
 <li>Quake III takes nearly two minutes to load a level.</li>
