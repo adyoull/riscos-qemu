@@ -64,6 +64,7 @@ int WINAPI WinMain(HINSTANCE h, HINSTANCE p, LPSTR cmd, int n)
     IDirect3D7 *d3; DDSURFACEDESC2 d = { sizeof d }; DDSCAPS2 cp = { DDSCAPS_BACKBUFFER }; HWND w; MSG m; DWORD set = 0, set2 = 0;
     IDirectDrawSurface7 *t565, *t8, *t1555, *t4444, *t8888, *off, *zb, *sys; IDirectDrawPalette *pal = 0; IDirectDrawClipper *clip; PALETTEENTRY pe[256];
     HRESULT (WINAPI *make)(GUID *, void **, REFIID, IUnknown *) = (void *)GetProcAddress(LoadLibraryA("ddraw"), "DirectDrawCreateEx");
+    if (!make) { MessageBoxA(0, "DirectX 7 needed", "squares", 0); return 1; }
     RegisterClassA(&c); w = CreateWindowA("squares", "squares", WS_POPUP | WS_VISIBLE, 0, 0, 640, 480, 0, 0, h, 0);
     TRY(make(NULL, (void **)&dd, &IID_IDirectDraw7, NULL));
     TRY(IDirectDraw7_SetCooperativeLevel(dd, w, DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN));

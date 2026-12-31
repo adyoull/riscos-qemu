@@ -307,11 +307,12 @@ a { color:#1f5fa8; }
 
 <div class="box tip"><b class="label">TIP</b>When it all works, shut Windows down and copy the hard disc image. If anything goes wrong later, you won't have to do this again.</div>
 
-<div class="box warn"><b class="label">WARNING</b>Windows 95 has been installed this way once, with OSR 2.5 and FreeDOS. Other versions of Windows 95 haven't been tried. Windows 98 Second Edition has been installed the same way too, on QEMU on a PC with the same changes; the last part of its Setup has been run on a Raspberry Pi 4 as well. If you try one, please say how it went.</div>
+<div class="box warn"><b class="label">WARNING</b>Windows 95 has been installed this way once, with OSR 2.5 and FreeDOS. Other versions of Windows 95 haven't been tried. Windows 98 Second Edition has been installed the same way too, on QEMU on a PC with the same changes, and its sound, network card and RISC3D GFX card work there; the last part of its Setup has been run on a Raspberry Pi 4 as well. If you try one, please say how it went.</div>
 
 <h4>Other systems</h4>
 
-<p>Set <b>Start from</b> to CD if the CD can start a PC, or Floppy if it needs a floppy. When it has finished, set it back to Hard disc. A Windows 98 CD that can start a PC shows a menu for ten seconds: press <code>2</code>, then Return. If you don't, it tries the hard disc, and an empty one leaves a blank screen.</p>
+<p>Set <b>Start from</b> to CD if the CD can start a PC, or Floppy if it needs a floppy. When it has finished, set it back to Hard disc. A Windows 98 CD that can start a PC shows a menu for ten seconds: press <code>2</code>, then Return. If you don't, it tries the hard disc, and an empty one leaves a blank screen. Setup from that menu doesn't set Windows up for PCI cards, though, so the FreeDOS floppy is better for Windows 98.</p>
+<p><b>If Windows 98 is installed already and hasn't found the network card:</b> open <b>Control Panel</b>, <b>System</b>, <b>Device Manager</b>, <b>System devices</b> and <b>Plug and Play BIOS</b>. Choose <b>Driver</b>, <b>Update Driver</b>, then to display a list, <b>Show all hardware</b> and <b>PCI bus</b>. After a restart Windows finds the cards one after another.</p>
 <p>The FreeDOS floppy is useful by itself too. For DOS programs that use a mouse, type <code>CTMOUSE</code> first.</p>
 
 <h4>Already have a disc image?</h4>
@@ -480,7 +481,7 @@ a { color:#1f5fa8; }
 <li>Windows finds a <b>Standard PCI Graphics Adapter</b>. Press <b>Next</b>: the driver's disc is already in the floppy drive, unless you've put another there or Start from is set to Floppy.</li>
 <li>When it has found <b>RISC3D GFX</b>, press <b>Finish</b>. If it asks for the disc, press <b>OK</b>, type <code>a:\</code> and press <b>OK</b> again.</li>
 <li>Say <b>Yes</b> to restarting.</li>
-<li>Install DirectX 7 or the version that came with the game. Then choose Direct3D in the game's own settings.</li>
+<li>In Windows 95, install DirectX 7 or the version that came with the game. Windows 98 Second Edition has DirectX 6 already, which is enough for games of its time. Then choose Direct3D in the game's own settings.</li>
 </ol>
 
 <div class="box tip"><b class="label">TIP</b>If Windows finds nothing, do step 5 in <a href="#ch5">Chapter 5</a> first.</div>
@@ -491,7 +492,7 @@ a { color:#1f5fa8; }
 
 <div class="box rem"><b class="label">REMEMBER</b>A game has to use Direct3D for the card to help it. Choose 65,536 colours or more: 3D doesn't work in 256.</div>
 
-<div class="box tech"><b class="label">TECHNICAL STUFF</b>The driver works in Windows 95; it should in Windows 98, but hasn't been tried there. Transforming and lighting are left to Direct3D, in the computer. There are no compressed textures, stencils or bump maps.</div>
+<div class="box tech"><b class="label">TECHNICAL STUFF</b>The driver works in Windows 95, and in Windows 98 Second Edition with its own DirectX 6. Transforming and lighting are left to Direct3D, in the computer. There are no compressed textures, stencils or bump maps.</div>
 
 <h4>The 3dfx Voodoo card</h4>
 

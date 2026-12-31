@@ -1,0 +1,30 @@
+From ae7a6e3ac74cee85dc4bdbbf08fe38f3fd6449ed Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:10:42 +0000
+Subject: hw/acpi/piix4: no sleep unless it's asked for
+
+Windows 98 offers Stand by in its Shut Down box, and as the first choice. The
+machine then sleeps with a black screen, and only a wake-up from the monitor,
+which there isn't in a window's front end, brings it back.
+
+disable_s3 and disable_s4 are 1 by default now, so that it isn't offered.
+-global PIIX4_PM.disable_s3=0 gives it back.
+---
+ hw/acpi/piix4.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/hw/acpi/piix4.c b/hw/acpi/piix4.c
+index 7a18f18..657e58c 100644
+--- a/hw/acpi/piix4.c
++++ b/hw/acpi/piix4.c
+@@ -605,8 +605,8 @@ static void piix4_send_gpe(AcpiDeviceIf *adev, AcpiEventStatusBits ev)
+ 
+ static const Property piix4_pm_properties[] = {
+     DEFINE_PROP_UINT32("smb_io_base", PIIX4PMState, smb_io_base, 0),
+-    DEFINE_PROP_UINT8(ACPI_PM_PROP_S3_DISABLED, PIIX4PMState, disable_s3, 0),
+-    DEFINE_PROP_UINT8(ACPI_PM_PROP_S4_DISABLED, PIIX4PMState, disable_s4, 0),
++    DEFINE_PROP_UINT8(ACPI_PM_PROP_S3_DISABLED, PIIX4PMState, disable_s3, 1),
++    DEFINE_PROP_UINT8(ACPI_PM_PROP_S4_DISABLED, PIIX4PMState, disable_s4, 1),
+     DEFINE_PROP_UINT8(ACPI_PM_PROP_S4_VAL, PIIX4PMState, s4_val, 2),
+     DEFINE_PROP_BOOL(ACPI_PM_PROP_ACPI_PCIHP_BRIDGE, PIIX4PMState,
+                      acpi_pci_hotplug.use_acpi_hotplug_bridge, true),

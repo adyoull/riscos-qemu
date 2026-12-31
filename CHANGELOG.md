@@ -6,7 +6,19 @@ All the changes made to QEMU 10.2.0 and its libraries for RISC OS. The numbers i
 
 ### Faster: Power Macs, mostly Mac OS X
 
-- **Known pages and blocks are kept when a segment register changes or a page is invalidated** (97). Mac OS X does one or the other about 380,000 times while it starts, and each time QEMU forgot things that were wanted again at once. They're now only marked, and checked when they're next used. That takes page translations in a start-up from 15.9 million to about 2 million, and searches for blocks from 42 million to about 7 million. Not timed on RISC OS yet. `QEMU$KeepLookups 0` turns it off.
+- **Known pages and blocks are kept when a segment register changes or a page is invalidated** (97). Mac OS X does one or the other about 380,000 times while it starts, and each time QEMU forgot things that were wanted again at once. They're now only marked, and checked when they're next used. That takes page translations in a start-up from 15.9 million to about 2 million, and searches for blocks from 42 million to about 7 million. `QEMU$KeepLookups 0` turns it off.
+
+Mac OS X 10.2 on a Pi 4, from Start to the Finder's window: 189 seconds, and 202 with it turned off, timed once each. Mac OS 9 and Age of Empires II run as before.
+
+### Windows 98
+
+- **RISC3D GFX does 3D with DirectX 6**, the version that Windows 98 Second Edition has. The driver only knew DirectX 7's way of naming pictures, so Direct3D failed at once. It now numbers the textures itself, follows the picture that's drawn on through each flip, and passes on their palettes. For this, install the driver again from its disc. The card has room for 4096 palettes instead of 2048 (100).
+- **The FreeDOS floppy installs Windows 98 so that it finds PCI cards** (`SETUP /P J`): the network card and RISC3D GFX. Without it Windows expects a kind of Plug and Play BIOS that QEMU's isn't. The guide says how to put right a Windows 98 that's installed already.
+- **Stand by isn't offered any more** (99). It was the first choice in the Shut Down box, and left a black screen that nothing could wake.
+
+### Fixed
+
+- **A restored computer has the right colours** when its screen has 256 (98). They were all wrong until the program set them again.
 
 ## 10.2.0-riscos1-beta5 (31 December 2026)
 

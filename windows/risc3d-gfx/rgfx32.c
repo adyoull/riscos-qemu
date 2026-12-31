@@ -30,6 +30,11 @@ struct _DDHAL_CREATESURFACEEXDATA { DWORD flags; LPDDRAWI_DIRECTDRAW_LCL dd; LPD
 struct _DDHAL_DESTROYDDLOCALDATA { DWORD flags; LPDDRAWI_DIRECTDRAW_LCL dd; HRESULT ret; };
 struct _DDHAL_GETDRIVERSTATEDATA { DWORD flags, context; DWORD *states; DWORD length; HRESULT ret; };
 struct _D3DHAL_VALIDATETEXTURESTAGESTATEDATA { ULONG_PTR context; DWORD flags; ULONG_PTR reserved; DWORD passes; HRESULT ret; };
+/* DirectX 6 and before */
+struct _D3DHAL_TEXTURECREATEDATA { ULONG_PTR context; LPDDRAWI_DDRAWSURFACE_INT surf; DWORD handle; HRESULT ret; };
+struct _D3DHAL_TEXTUREDESTROYDATA { ULONG_PTR context; DWORD handle; HRESULT ret; };
+struct _D3DHAL_TEXTURESWAPDATA { ULONG_PTR context; DWORD handle1, handle2; HRESULT ret; };
+struct _D3DHAL_TEXTUREGETSURFDATA { ULONG_PTR context; LPDDRAWI_DDRAWSURFACE_INT surf; DWORD handle; HRESULT ret; };
 #define TEST_BLANK      0x80000006      /* WaitForVerticalBlank: only asks */
 #define NO_CONTEXTS     0x201           /* ContextCreate's error */
 /* A callback table's flags say which of its entries are 32-bit: one bit for
@@ -63,6 +68,8 @@ _Static_assert(sizeof(DDHALMODEINFO) == MD_SIZE && sizeof(Shared) == SH_SIZE, "s
 static Shared *sh;
 static HINSTANCE instance;
 static DWORD said_hello;                /* the memory's address, once QEMU has it */
+static BOOL dx7;                        /* DirectX 7 or later is asking */
+static BOOL look;                       /* DirectX 6: palettes may have changed */
 
 /* ---- no C library --------------------------------------------------------- */
 
@@ -246,16 +253,308 @@ static DWORD WINAPI destroy_dd_local(LPDDHAL_DESTROYDDLOCALDATA d)
     return DDHAL_DRIVER_HANDLED;
 }
 
+/* ---- DirectX 6 ------------------------------------------------------------- */
+
+/*
+ * Before DirectX 7 surfaces have no handles: a driver makes its own, for the
+ * textures it's told of, and isn't told of what's drawn on until it's drawn
+ * on. A flip there exchanges two surfaces' memory, so what's drawn on goes by
+ * its address, and a texture by its surface, which keeps its number.
+ */
+#define FIRST   0x8000
+#define TARGETS 64                      /* the first are for what's drawn on, */
+#define OLDS    4000                    /* the rest for textures */
+#define CTXS    17                      /* QEMU's contexts, from 1 */
+static struct {
+    LPDDRAWI_DDRAWSURFACE_INT surf;     /* a texture's */
+    DWORD uses;                         /* as a texture */
+    DWORD at;                           /* the address QEMU knows, or 0 */
+    DWORD stamp;                        /* its palette's contents */
+    LPDDRAWI_DDRAWPALETTE_GBL pal;
+} old[OLDS];
+static struct { LPDDRAWI_DDRAWSURFACE_LCL s, z; DWORD hs, hz; } target[CTXS];
+
+static int old_number(DWORD handle)
+{
+    return handle >= FIRST && handle < FIRST + OLDS && old[handle - FIRST].uses ? (int)(handle - FIRST) : -1;
+}
+
+static int old_free(void)
+{
+    static int last = TARGETS;
+    int n;
+
+    for (n = TARGETS; n < OLDS; n++) {
+        last = last + 1 < OLDS ? last + 1 : TARGETS;
+        if (!old[last].uses) {
+            return last;
+        }
+    }
+    return -1;
+}
+
+/* A texture's number, or -1 */
+static int old_find(LPDDRAWI_DDRAWSURFACE_LCL s)
+{
+    DWORD i = s->dwReserved1;
+
+    return i < OLDS && old[i].uses && old[i].surf->lpLcl == s ? (int)i : -1;
+}
+
+static void old_gone(int i)
+{
+    Request q = { Q_GONE, { FIRST + i } };
+
+    if (old[i].at) {
+        ask(&q);
+    }
+    old[i].at = 0;
+    old[i].pal = NULL;
+}
+
+static void old_tell(int i)
+{
+    LPDDRAWI_DDRAWSURFACE_LCL s = old[i].surf->lpLcl;
+
+    if (old[i].at != s->lpGbl->fpVidMem) {
+        old_gone(i);
+        old[i].at = s->lpGbl->fpVidMem;
+        if (old[i].at) {
+            tell_all(s, FIRST + i);
+        }
+    }
+}
+
+static DWORD old_target(LPDDRAWI_DDRAWSURFACE_LCL s)
+{
+    DWORD at = s ? s->lpGbl->fpVidMem : 0;
+    int i, k = -1;
+
+    if (!at) {
+        return 0;
+    }
+    i = old_find(s);
+    if (i >= 0 && old[i].at == at) {
+        return FIRST + i;               /* a texture, too */
+    }
+    for (i = 0; i < TARGETS; i++) {
+        if (old[i].at == at) {
+            return FIRST + i;
+        }
+        k = old[i].at ? k : i;
+    }
+    if (k < 0) {
+        return 0;
+    }
+    i = k;
+    old[i].at = at;
+    tell_surface(s, FIRST + i, 0);
+    return FIRST + i;
+}
+
+/* The display is Windows' again: none of its memory is what's drawn on */
+static void old_targets_gone(void)
+{
+    int i;
+
+    for (i = 0; i < TARGETS; i++) {
+        old_gone(i);
+    }
+    for (i = 0; i < CTXS; i++) {
+        target[i].hs = target[i].hz = ~0;
+    }
+}
+
+static void commands(DWORD context, void *cmd, DWORD size)
+{
+    Request q = { Q_DRAW, { context, (DWORD)cmd, size } };
+
+    ask(&q);
+}
+
+/* What's changed since the last drawing */
+static void old_look(DWORD context)
+{
+    static struct { DWORD op, handle, to; } way;
+    static struct { DWORD op, pal, flags, surf, op2, pal2; WORD first, n; DWORD c[256]; } p;
+    DWORD hs, hz;
+    int i;
+
+    if (look) {
+        look = FALSE;
+        for (i = TARGETS; i < OLDS; i++) {
+            LPDDRAWI_DDRAWPALETTE_GBL g;
+
+            if (!old[i].uses) {
+                continue;
+            }
+            old_tell(i);
+            if (!old[i].at || !old[i].surf->lpLcl->lpDDPalette) {
+                continue;
+            }
+            g = old[i].surf->lpLcl->lpDDPalette->lpLcl->lpGbl;
+            if (g != old[i].pal || g->dwContentsStamp != old[i].stamp) {
+                old[i].pal = g;
+                old[i].stamp = g->dwContentsStamp;
+                p.op = 30 | 1 << 16;    /* D3DDP2OP_SETPALETTE, and _UPDATEPALETTE */
+                p.op2 = 31 | 1 << 16;
+                p.pal = p.pal2 = 1 + i;
+                p.flags = g->dwFlags;
+                p.surf = FIRST + i;
+                p.first = 0;
+                p.n = 256;
+                memcpy(p.c, g->lpColorTable, sizeof p.c);
+                commands(context, &p, sizeof p);
+            }
+        }
+    }
+    if (context < CTXS && target[context].s) {
+        hs = old_target(target[context].s);
+        hz = old_target(target[context].z);
+        if (hs != target[context].hs || hz != target[context].hz) {
+            way.op = 41 | 1 << 16;      /* D3DDP2OP_SETRENDERTARGET */
+            way.handle = target[context].hs = hs;
+            way.to = target[context].hz = hz;
+            commands(context, &way, sizeof way);
+        }
+    }
+}
+
+static DWORD WINAPI destroy_surface(LPDDHAL_DESTROYSURFACEDATA d)
+{
+    DWORD at = d->lpDDSurface->lpGbl->fpVidMem;
+    int i;
+
+    TRACE(at);
+    if (!dx7 && at) {
+        i = old_find(d->lpDDSurface);
+        if (i >= 0) {
+            old_gone(i);
+        }
+        for (i = 0; i < TARGETS; i++) {
+            if (old[i].at == at) {
+                old_gone(i);
+            }
+        }
+        for (i = 0; i < CTXS; i++) {
+            if (target[i].z == d->lpDDSurface) {
+                target[i].z = NULL;
+            }
+            if (target[i].s == d->lpDDSurface) {
+                target[i].s = NULL;
+            }
+        }
+        look = TRUE;
+    }
+    return DDHAL_DRIVER_NOTHANDLED;
+}
+
+static DWORD WINAPI texture_create(LPD3DHAL_TEXTURECREATEDATA d)
+{
+    int i;
+
+    TRACE(d->surf);
+    hello();
+    d->ret = DDERR_OUTOFMEMORY;
+    i = old_find(d->surf->lpLcl);
+    if (i < 0) {
+        i = old_free();
+    }
+    if (i >= 0) {
+        d->surf->lpLcl->dwReserved1 = i;
+        old[i].surf = d->surf;
+        old[i].uses++;
+        old_tell(i);
+        d->handle = FIRST + i;
+        d->ret = DD_OK;
+        look = TRUE;
+    }
+    return DDHAL_DRIVER_HANDLED;
+}
+
+static DWORD WINAPI texture_destroy(LPD3DHAL_TEXTUREDESTROYDATA d)
+{
+    int i = old_number(d->handle);
+
+    TRACE(d->handle);
+    if (i >= 0 && !--old[i].uses) {
+        old_gone(i);
+        old[i].surf = NULL;
+    }
+    d->ret = DD_OK;
+    return DDHAL_DRIVER_HANDLED;
+}
+
+static DWORD WINAPI texture_swap(LPD3DHAL_TEXTURESWAPDATA d)
+{
+    int i = old_number(d->handle1), k = old_number(d->handle2);
+
+    TRACE(d->handle1);
+    if (i >= 0 && k >= 0) {
+        LPDDRAWI_DDRAWSURFACE_INT t = old[i].surf;
+
+        old_gone(i);
+        old_gone(k);
+        old[i].surf = old[k].surf;
+        old[k].surf = t;
+        old[i].surf->lpLcl->dwReserved1 = i;
+        old[k].surf->lpLcl->dwReserved1 = k;
+        old_tell(i);
+        old_tell(k);
+        look = TRUE;
+    }
+    d->ret = DD_OK;
+    return DDHAL_DRIVER_HANDLED;
+}
+
+static DWORD WINAPI texture_get_surf(LPD3DHAL_TEXTUREGETSURFDATA d)
+{
+    int i = old_number(d->handle);
+
+    d->surf = i >= 0 ? old[i].surf : NULL;
+    d->ret = DD_OK;
+    return DDHAL_DRIVER_HANDLED;
+}
+
+static DWORD WINAPI scene_capture(LPD3DHAL_SCENECAPTUREDATA d)
+{
+    look = TRUE;
+    d->ddrval = DD_OK;
+    return DDHAL_DRIVER_HANDLED;
+}
+
+static DWORD WINAPI set_render_target(LPD3DHAL_SETRENDERTARGETDATA d)
+{
+    TRACE(d->lpDDS);
+    if (!dx7 && d->dwhContext < CTXS) {
+        target[d->dwhContext].s = ((LPDDRAWI_DDRAWSURFACE_INT)d->lpDDS)->lpLcl;
+        target[d->dwhContext].z = d->lpDDSZ ? ((LPDDRAWI_DDRAWSURFACE_INT)d->lpDDSZ)->lpLcl : NULL;
+    }
+    d->ddrval = DD_OK;
+    return DDHAL_DRIVER_HANDLED;
+}
+
+/* ---- */
+
 static DWORD WINAPI set_color_key(LPDDHAL_SETCOLORKEYDATA d)
 {
     LPDDRAWI_DDRAWSURFACE_LCL s = d->surf;
 
     TRACE(d->flags);
-    if (d->flags & DDCKEY_SRCBLT && said_hello && s->lpSurfMore && s->lpSurfMore->dwSurfaceHandle &&
+    if (dx7 && d->flags & DDCKEY_SRCBLT && said_hello && s->lpSurfMore && s->lpSurfMore->dwSurfaceHandle &&
         s->lpGbl->fpVidMem) {
         s->ddckCKSrcBlt = d->key;
         s->dwFlags |= DDRAWISURF_HASCKEYSRCBLT;
         tell_all(s, s->lpSurfMore->dwSurfaceHandle);
+    } else if (!dx7 && d->flags & DDCKEY_SRCBLT) {
+        int i;
+
+        s->ddckCKSrcBlt = d->key;
+        s->dwFlags |= DDRAWISURF_HASCKEYSRCBLT;
+        i = old_find(s);
+        if (i >= 0 && old[i].at) {
+            tell_all(s, FIRST + i);
+        }
     }
     d->ret = DD_OK;
     return DDHAL_DRIVER_HANDLED;
@@ -452,6 +751,7 @@ static BOOL too_soon(void)
 static DWORD WINAPI flip(LPDDHAL_FLIPDATA d)
 {
     TRACE(d->lpSurfTarg->lpGbl->fpVidMem);
+    look = TRUE;
     if (!(d->dwFlags & 0x8) && too_soon()) {    /* (8: don't wait for the display) */
         d->ddRVal = DDERR_WASSTILLDRAWING;
         return DDHAL_DRIVER_HANDLED;
@@ -490,6 +790,7 @@ static DWORD WINAPI set_exclusive_mode(LPDDHAL_SETEXCLUSIVEMODEDATA d)
 {
     TRACE(d->dwEnterExcl);
     if (!d->dwEnterExcl) {
+        old_targets_gone();
         show(0);                        /* back to Windows' own picture */
     }
     d->ddRVal = DD_OK;
@@ -500,6 +801,7 @@ static DWORD WINAPI flip_to_gdi_surface(LPDDHAL_FLIPTOGDISURFACEDATA d)
 {
     TRACE(d->to_gdi);
     if (d->to_gdi) {
+        old_targets_gone();
         show(0);
     }
     d->ret = DD_OK;
@@ -515,12 +817,26 @@ static DWORD handle_of(LPDDRAWI_DDRAWSURFACE_LCL s)
 
 static DWORD WINAPI context_create(LPD3DHAL_CONTEXTCREATEDATA d)
 {
-    Request q = { Q_CONTEXT, { handle_of(d->lpDDSLcl), handle_of(d->lpDDSZLcl) } };
+    Request q = { Q_CONTEXT, { dx7 ? handle_of(d->lpDDSLcl) : 0, dx7 ? handle_of(d->lpDDSZLcl) : 0 } };
+    LPDDRAWI_DDRAWSURFACE_LCL s = NULL, z = NULL;
 
-    TRACE(q.a[0]);
     hello();
+    if (!dx7) {
+        s = d->lpDDS ? ((LPDDRAWI_DDRAWSURFACE_INT)d->lpDDS)->lpLcl : NULL;
+        z = d->lpDDSZ ? ((LPDDRAWI_DDRAWSURFACE_INT)d->lpDDSZ)->lpLcl : NULL;
+        q.a[0] = old_target(s);
+        q.a[1] = old_target(z);
+    }
+    TRACE(q.a[0]);
     ask(&q);
     d->dwhContext = q.a[13];
+    if (!dx7 && q.a[13] < CTXS) {
+        target[q.a[13]].s = s;
+        target[q.a[13]].z = z;
+        target[q.a[13]].hs = q.a[0];
+        target[q.a[13]].hz = q.a[1];
+        look = TRUE;
+    }
     d->ddrval = q.a[13] ? DD_OK : NO_CONTEXTS;
     return DDHAL_DRIVER_HANDLED;
 }
@@ -530,6 +846,9 @@ static DWORD WINAPI context_destroy(LPD3DHAL_CONTEXTDESTROYDATA d)
     Request q = { Q_CONTEXT_GONE, { d->dwhContext } };
 
     TRACE(q.a[0]);
+    if (d->dwhContext < CTXS) {
+        target[d->dwhContext].s = target[d->dwhContext].z = NULL;
+    }
     ask(&q);
     d->ddrval = DD_OK;
     return DDHAL_DRIVER_HANDLED;
@@ -564,6 +883,9 @@ static DWORD WINAPI draw_primitives2(LPD3DHAL_DRAWPRIMITIVES2DATA d)
     } };
 
     TRACE(d->dwCommandLength);
+    if (!dx7) {
+        old_look(d->dwhContext);
+    }
     if (!size) {
         size = d->dwVertexSize;
     }
@@ -666,6 +988,12 @@ static D3DHAL_GLOBALDRIVERDATA d3d_global = {
 static D3DHAL_CALLBACKS d3d_callbacks = {
     .dwSize = sizeof(D3DHAL_CALLBACKS),
     .ContextCreate = context_create, .ContextDestroy = context_destroy, .ContextDestroyAll = context_destroy_all,
+    .SceneCapture = scene_capture, .TextureCreate = texture_create, .TextureDestroy = texture_destroy,
+    .TextureSwap = texture_swap, .TextureGetSurf = texture_get_surf,
+};
+
+static const D3DHAL_CALLBACKS2 d3d_callbacks2 = {
+    sizeof(D3DHAL_CALLBACKS2), BIT(D3DHAL_CALLBACKS2, SetRenderTarget), .SetRenderTarget = set_render_target,
 };
 
 static const D3DHAL_CALLBACKS3 d3d_callbacks3 = {
@@ -712,6 +1040,7 @@ static BOOL same(const GUID *a, const GUID *b)
 static DWORD WINAPI get_driver_info(LPDDHAL_GETDRIVERINFODATA d)
 {
     static const struct { const GUID *guid; const void *data; DWORD size; } answers[] = {
+        { &GUID_D3DCallbacks2, &d3d_callbacks2, sizeof d3d_callbacks2 },
         { &GUID_D3DCallbacks3, &d3d_callbacks3, sizeof d3d_callbacks3 },
         { &GUID_Miscellaneous2Callbacks, &misc2, sizeof misc2 },
         { &GUID_D3DExtendedCaps, &more_caps, sizeof more_caps },
@@ -720,6 +1049,9 @@ static DWORD WINAPI get_driver_info(LPDDHAL_GETDRIVERINFODATA d)
     DWORD i;
 
     d->ddRVal = DDERR_CURRENTLYNOTAVAIL;
+    if (same(&d->guidInfo, &GUID_Miscellaneous2Callbacks)) {
+        dx7 = TRUE;                     /* nothing older knows of it */
+    }
     if (same(&d->guidInfo, &GUID_D3DParseUnknownCommandCallback)) {
         d->ddRVal = DD_OK;              /* Direct3D's own function: not needed */
         return DDHAL_DRIVER_HANDLED;
@@ -821,6 +1153,7 @@ DWORD WINAPI DriverInit(DWORD context)
 #define SURF(entry, function) sh->surf.entry = function; sh->surf.dwFlags |= BIT(DDHAL_DDSURFACECALLBACKS, entry)
     sh->surf.dwSize = sizeof sh->surf;
     sh->surf.dwFlags = 0;
+    SURF(DestroySurface, destroy_surface);
     SURF(Flip, flip);
     SURF(Lock, lock);
     SURF(Unlock, unlock);

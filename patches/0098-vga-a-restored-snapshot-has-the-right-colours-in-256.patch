@@ -1,0 +1,26 @@
+From 64a5dc9753ab1bdab894560018a16d0b664c0352 Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 16:00:12 +0000
+Subject: vga: a restored snapshot has the right colours in 256-colour screens
+
+Whether the palette has 8 bits a colour or 6 isn't saved, so after loadvm a
+256-colour screen that uses 8 was shown with every colour shifted, until the
+system set its mode again. Take it from the VBE enable register, which is.
+---
+ hw/display/vga.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/hw/display/vga.c b/hw/display/vga.c
+index 7af4be4..33b0700 100644
+--- a/hw/display/vga.c
++++ b/hw/display/vga.c
+@@ -2151,6 +2151,9 @@ static int vga_common_post_load(void *opaque, int version_id)
+ 
+     /* force refresh */
+     s->graphic_mode = -1;
++    /* This isn't saved by itself. */
++    s->dac_8bit = (s->vbe_regs[VBE_DISPI_INDEX_ENABLE] &
++                   VBE_DISPI_8BIT_DAC) != 0;
+     vbe_update_vgaregs(s);
+     vga_update_memory_access(s);
+     return 0;
